@@ -37,7 +37,7 @@ endif
 onnaq: $(QRUN) onnaq.c $(RUNH)
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(QRUN) -lm
 
-onnaq.mips: onnaqmain.c onnaq.c nnaeng.c nnacpu.c $(RUNH) be_mxu3.c be_mxu3.h mxu3.h
+onnaq.mips: onnaqmain.c onnaq.c nnaeng.c nnacpu.c $(RUNH) be_mxu3.c be_mxu3.h mxu3.h hal_ivs_nna_pin.h
 	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ onnaqmain.c nnaeng.c nnacpu.c be_mxu3.c -lm
 
 mxu3test.mips: mxu3test.c mxu3.h
@@ -47,10 +47,10 @@ test_cpu: test_cpu.c nnacpu.c nnacpu.h
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ test_cpu.c nnacpu.c -lm
 
 # vrqtest, vaddtest: onnaq.c built in (its .bin loader), with its NNA driver and camera backend
-vrqtest.mips: vrqtest.c onnaq.c nnaeng.c nnacpu.c $(RUNH) be_mxu3.c be_mxu3.h mxu3.h
+vrqtest.mips: vrqtest.c onnaq.c nnaeng.c nnacpu.c $(RUNH) be_mxu3.c be_mxu3.h mxu3.h hal_ivs_nna_pin.h
 	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ vrqtest.c nnaeng.c nnacpu.c be_mxu3.c -lm
 
-vaddtest.mips: vaddtest.c onnaq.c nnaeng.c nnacpu.c $(RUNH) be_mxu3.c be_mxu3.h mxu3.h
+vaddtest.mips: vaddtest.c onnaq.c nnaeng.c nnacpu.c $(RUNH) be_mxu3.c be_mxu3.h mxu3.h hal_ivs_nna_pin.h
 	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ vaddtest.c nnaeng.c nnacpu.c be_mxu3.c -lm
 
 vrqbench.mips: vrqbench.c nnacpu.c nnacpu.h mxu3.h
