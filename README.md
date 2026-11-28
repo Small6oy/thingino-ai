@@ -174,4 +174,8 @@ inside raptor. Roadmap and gates: [docs/tasks.md](docs/tasks.md).
 
 ## License
 
-TBD. Intended open; models trained on open data only.
+Code: MIT ([LICENSE](LICENSE)), Copyright (C) 2026 Thingino Project. A file's own
+`SPDX-License-Identifier` line wins where it says otherwise (`tools/nna/t41l2/t41l2.c`, a Linux
+kernel module, is GPL-2.0). The runtimes raptor-hal vendors (`tools/ojzdl/`, `tools/onna/`) are MIT
+file by file, like raptor-hal's own sources. Models are released separately with their own licence
+(thingino-ai-models); datasets keep theirs (see above).
