@@ -80,9 +80,10 @@ full-val (6,223 images) is listed where published.
   [`model-yoloxn3-v1`](https://github.com/Small6oy/thingino-ai/releases/tag/model-yoloxn3-v1)
   (full-val 6,223 images: `0.523 / 0.751 / 0.460`, mean `0.578`; T41 MSE int8 holds on 1,500 frames:
   `0.537 / 0.711 / 0.477`).
-- `yolox_s` (8.95M params) trained **3h 17m faster** and used ~45 % less Phase 0 VRAM than `yolox_m`
-  while matching/slightly edging out `yolox_m` on the 3,000-image val split (`0.585` vs `0.579`),
-  making `DISTILL=yolox_s` a strong default teacher for `yoloxn`.
+- `yolox_s` (8.95M params) is the cheaper teacher with about the same accuracy: **3h 17m faster** and
+  ~45 % less Phase 0 VRAM than `yolox_m`, with mean T31 AP50 within noise on the 3,000-image val split
+  (`0.585` vs `0.579`; person `0.528` vs `0.532`, T41 float ONNX `0.568` vs `0.573`). Run D has no
+  full-val score yet, so `yolox_m` (Run C, `model-yoloxn3-v1`) stays the reference teacher.
 
 ## Commands
 
