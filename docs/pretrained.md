@@ -62,7 +62,9 @@ With dense 3x3 layers up to `K=1728` inputs per output channel, T31's `int16` ac
 T31 upper-clamp emulation (`x - relu(x - t)`) triples the ONNA op count (`330` ops / `234` W blocks vs
 `112` ops / `86` W blocks). Exporting the Phase 1 float checkpoint (`float_last.pt`) directly with plain
 ReLU (`export_t41(..., clip=False, feature_method='MSE')`) is both much more accurate and `1.66x` faster
-on T41 silicon.
+on T41 silicon. `build_model.py --t41-from float` does this (the T31 model still comes from QAT), and
+`scripts/train-open-3class.sh yoloxt` passes it by default. For a finished run, the same command with
+`--t41-from float` added re-exports only: training resumes at its end.
 
 3-class (`person,pet,vehicle`, 416x320, `--distill yolox_m`, `open3-yoloxt-kd-yolox_m-r2`) results:
 

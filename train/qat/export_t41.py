@@ -43,7 +43,9 @@ def _params(net):
 
 class FloatDetector(torch.nn.Module):
     """PyTorch twin of the exported ONNX (for accuracy checks). forward(img 0..255).
-    clip=False drops the upper clamp (for comparison only: AP collapses)."""
+    clip=False drops the upper clamp. A QAT-trained network relies on its T31 ceilings, so for one of
+    those AP collapses without them; a float-stage network never had them (build_model.py
+    --t41-from float), so plain ReLU is its true form."""
 
     def __init__(self, net, clip=True):
         super().__init__()
@@ -197,7 +199,7 @@ def export_t41(net, in_h, in_w, out_dir, calib_frames=None, check_frames=None, f
     calib_frames: list of HxWx3 uint8 RGB already at in_h x in_w (the converter's calibration set).
     check_frames: frames for the ONNX == FloatDetector check (onnxruntime, if installed).
     clip: 'add' (default, T31 upper clamp for QAT checkpoints) or False (plain ReLU, for T41-only
-    float-stage checkpoints such as --arch yoloxt float_last.pt)."""
+    float-stage checkpoints such as --arch yoloxt float_last.pt; build_model.py --t41-from float)."""
     import onnx
     os.makedirs(out_dir, exist_ok=True)
     net = net.eval().cpu()
@@ -312,7 +314,7 @@ def build_onnx_graph(net, in_h, in_w, clip='add'):
             if c.act is None:
                 y = 'h%d' % net.strides[net.head_layers.index(i)]; outs.append(y)
             nodes.append(helper.make_node('Conv', [names[bot[0]], const(tag + '.w', W), const(tag + '.b', B)], [y], name=tag, **attrs))
-            if c.act is not None and not clip:             # experiment: plain ReLU, no upper clamp
+            if c.act is not None and not clip:             # plain ReLU, no upper clamp (float-stage nets)
                 nodes.append(helper.make_node('Relu', [y], [tag + '.act'], name=tag + '_relu'))
                 y = tag + '.act'
                 if t == 74:
