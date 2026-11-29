@@ -17,20 +17,21 @@ One open-weights **person / pet / vehicle** detector (`yoloxn3`: YOLOX-Nano dist
 |---|---|---|
 | Runs on | CPU (MXU2), **ojzdl** (or Ingenic JZDL) | NNA (int8), **onna** (or Ingenic venus) |
 | Time per frame | ~131 ms in `rvd` (~93 ms for `persondet` v2) | ~57 ms on Wyze Cam v4 (~67 ms on Noorio T110) |
-| CPU at 1 fps | ~8.4 % on `persondet` (single core) | ~4.8–5.1 % of 2 cores (~9.8–10.2 % of 1 core, whole `rvd`) |
+| CPU at 1 fps | ~8.4 % for `persondet` (single core; not yet measured for `yoloxn3`) | ~4.8–5.1 % of 2 cores (~9.8–10.2 % of 1 core, whole `rvd`) |
 | Model file / memory | 0.86 MB (2.8 MB heap in `ojzdl`) | 1.22 MB (`0 B` `nmem`, ~13.0 MB `rvd` RSS in `onna`) |
 | Exactness on the camera | bit-identical to PyTorch and `libjzdl` | bit-identical to Ingenic's PC int8 executor and `venus` |
-| AP50 person / pet / vehicle | 0.523 / 0.751 / 0.460 (full val, mean 0.578) | 0.561 / 0.734 / 0.490 (600-image int8 MSE eval; `t31_exact` 0.561 / 0.735 / 0.499) |
+| AP50 person / pet / vehicle | 0.523 / 0.751 / 0.460 (full val, mean 0.578) | 0.561 / 0.734 / 0.490 (int8, MSE calibration; `t31_exact` 0.561 / 0.735 / 0.499) |
 
 For comparison, Ingenic's stock `persondet` scores 0.250 on person only, and our first 3-class
 `persondet` v1 model scored 0.341 mean AP50 across the full validation set. Full catalog numbers are
 in [models/catalog.json](models/catalog.json).
 
-Live T41 1 fps numbers above were measured in `rvd` (`detect_interval_ms = 1000`, `ONNA=1`, dual
-streams active: 2560×1440 @ 15–18 fps + 640×360 @ 15 fps) on both a Wyze Cam v4 (53.3 ms network,
-3.5 ms resize, 0.2 ms decode, 4.8 % total CPU / 9.8 % of 1 core for all of `rvd`, 13.0 MiB RSS) and a
-Noorio T110 (63.4 ms network, 3.4 ms resize, 0.3 ms decode, 5.1 % total CPU / 10.2 % of 1 core for
-all of `rvd`, 12.9 MiB RSS).
+Live T41 1 fps numbers above were measured by a contributor
+([#94](https://github.com/Small6oy/thingino-ai/pull/94), recorded in [docs/done.md](docs/done.md))
+in `rvd` (`detect_interval_ms = 1000`, `ONNA=1`, dual streams active: 2560×1440 @ 15–18 fps +
+640×360 @ 15 fps) on both a Wyze Cam v4 (53.3 ms network, 3.5 ms resize, 0.2 ms decode, 4.8 % total
+CPU / 9.8 % of 1 core for all of `rvd`, 13.0 MiB RSS) and a Noorio T110 (63.4 ms network, 3.4 ms
+resize, 0.3 ms decode, 5.1 % total CPU / 10.2 % of 1 core for all of `rvd`, 12.9 MiB RSS).
 
 Both open runtimes are wired into `rvd` via open upstream `raptor-hal` PRs
 ([#22](https://github.com/gtxaspec/raptor-hal/pull/22) `OJZDL=1`,
@@ -44,7 +45,7 @@ vehicle (`models/catalog.json`).
 | Part | What it does | T31 (e.g. Wyze Cam v3), CPU | T41 (e.g. Wyze Cam v4), NNA |
 |---|---|---|---|
 | **Converter** | turns a trained PyTorch/ONNX model into the file the camera loads | **ours**, built from scratch ([tools/jzdl/](tools/jzdl/), [train/qat/](train/qat/)) | Ingenic's `magik-transform-tools` 2.0.4 (run in Docker by [train/t41/](train/t41/)) |
-| **Runtime** | the library on the camera that loads the file and runs the network | **ours**, [ojzdl](tools/ojzdl/) (bit-identical, as fast), or Ingenic's `libjzdl.m.so` | **ours**, [onna](tools/onna/) (no `venus` or `nmem`, bit-identical), or Ingenic's `libvenus.so` |
+| **Runtime** | the library on the camera that loads the file and runs the network | **ours**, [ojzdl](tools/ojzdl/) (bit-identical, as fast), or Ingenic's `libjzdl.m.so` | **ours**, [onna](tools/onna/) (no `venus` or `nmem`, bit-identical for our default models), or Ingenic's `libvenus.so` |
 | **Hardware** | where the arithmetic happens | the CPU's MXU2 vector unit | the NNA chip, driven from CPU0 |
 
 Both cameras now have open, MIT-licensed runtimes with no Ingenic vendor libraries or `libstdc++`:
@@ -52,8 +53,9 @@ Both cameras now have open, MIT-licensed runtimes with no Ingenic vendor librari
   and as fast on a Wyze Cam v3 (`persondet` forward 84–90 ms vs `libjzdl`'s 89–96 ms), running
   `persondet`, `yolon`, `yoloxn`, `mnv4n`, and upstream's `yolov5` sample (`raptor-hal` PR `#22`).
 - **T41 ([onna](docs/nna-runtime.md)):** C99 driving the T41 NNA directly via MXU3 NN instructions
-  with `0 B` `nmem` and stock 256 KiB L2, bit-identical to `venus` across our models (`raptor-hal`
-  PR `#25`).
+  with `0 B` `nmem` and stock 256 KiB L2, bit-identical to `venus` for `persondet`, `yolon`,
+  `yoloxn` and Ingenic's `yolov5n` (the 2026-11-26 `mnv4n` full run does not load in `onnaq` yet)
+  (`raptor-hal` PR `#25`).
 
 ## The network
 
