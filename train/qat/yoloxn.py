@@ -192,7 +192,7 @@ def backbone(g, sd, stem='conv3', width=0.25, depthwise=True):
 
 
 def neck_head(g, sd, x2, x1, x0, num_classes, width=0.25, depthwise=True):
-    """YOLOX PAFPN + our heads; returns the head blobs (all neck/head channels 32-aligned for both nano & tiny)."""
+    """YOLOX PAFPN + our heads; returns the head blobs (PAFPN/head widths 64/128/256 for nano, 96/192/384 for tiny)."""
     c = lambda n: int(n * width)
     fpn0 = g.pw(x0, 'lat0', c(512), src=P + 'lateral_conv0')
     f0 = _csp(g, sd, g.concat([g.up(fpn0, 'lat0.up'), x1], 'p4.in'), 'p4', P + 'C3_p4', c(512), False, depthwise)

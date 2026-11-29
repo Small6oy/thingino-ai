@@ -903,7 +903,7 @@ def main(a):
                      torchvision=torchvision.__version__, numpy=numpy.__version__, device=dev, gpu=gpu,
                      cpus=os.cpu_count()),
         settings=dict(epochs=epochs, bs=bs, lr=lr, workers=workers, limit=limit, init=init, arch=arch,
-                      min_box=arg(a, '--min-box', 12),
+                      input='%dx%d' % (train_mod.W, train_mod.H), min_box=arg(a, '--min-box', 12),
                       float_epochs=fe if needs_float_stage(arch, init) else 0,
                       distill=distill, kd=kd_w if distill != 'none' else 0,
                       teacher_epochs=te if distill in TEACHERS else 0),
