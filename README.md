@@ -10,37 +10,50 @@ contributed back) and **mirrored** here as patches; see [camera/BRANCHES.md](cam
 
 ## Where it stands
 
-One person / pet / package detector, trained once and running on both camera generations:
+One open-weights **person / pet / vehicle** detector (`yoloxn3`: YOLOX-Nano distilled from YOLOX-M,
+416×320), trained once and running on both camera generations on our own MIT-licensed runtimes:
 
-| | T31 (e.g. Wyze Cam v3) | T41 (e.g. Wyze Cam v4) |
+| | T31 (e.g. Wyze Cam v3) | T41 (e.g. Wyze Cam v4, Noorio T110) |
 |---|---|---|
-| Runs on | the CPU, Ingenic JZDL | the NNA, Ingenic venus (int8) |
-| Time per frame | ~104 ms | ~37 ms |
-| CPU at 1 fps | 8.4 % (same as Ingenic's stock persondet) | not measured live yet |
-| Model file | 0.9 MB | 1.0 MB (~3.9 MB of NNA memory) |
-| Exactness on the camera | bit-identical to the PyTorch model | bit-identical to Ingenic's PC int8 simulator |
-| AP50 person / pet / package | 0.460 / 0.449 / 0.266 | 0.442 / 0.315 / 0.153 |
+| Runs on | CPU (MXU2), **ojzdl** (or Ingenic JZDL) | NNA (int8), **onna** (or Ingenic venus) |
+| Time per frame | ~131 ms in `rvd` (~93 ms for `persondet` v2) | ~57 ms on Wyze Cam v4 (~67 ms on Noorio T110) |
+| CPU at 1 fps | ~8.4 % on `persondet` (single core) | ~4.8–5.1 % of 2 cores (~9.8–10.2 % of 1 core, whole `rvd`) |
+| Model file / memory | 0.86 MB (2.8 MB heap in `ojzdl`) | 1.22 MB (`0 B` `nmem`, ~13.0 MB `rvd` RSS in `onna`) |
+| Exactness on the camera | bit-identical to PyTorch and `libjzdl` | bit-identical to Ingenic's PC int8 executor and `venus` |
+| AP50 person / pet / vehicle | 0.523 / 0.751 / 0.460 (full val, mean 0.578) | 0.561 / 0.734 / 0.490 (600-image int8 MSE eval; `t31_exact` 0.561 / 0.735 / 0.499) |
 
-AP50 on 600 validation images. The mean AP50 of the T31 model over the full 3,000-image validation
-set is 0.341. Ingenic's persondet, the starting point, scores 0.250 on person and has no other classes.
+For comparison, Ingenic's stock `persondet` scores 0.250 on person only, and our first 3-class
+`persondet` v1 model scored 0.341 mean AP50 across the full validation set. Full catalog numbers are
+in [models/catalog.json](models/catalog.json).
 
-On a live camera, **person works well**. **Pet and package are not good enough yet**: their scores
-are low, and a real parcel on a car was not detected at all. The cause is the training data (below).
-The models aren't wired into raptor yet: that is the next step ([docs/tasks.md](docs/tasks.md)).
+Live T41 1 fps numbers above were measured in `rvd` (`detect_interval_ms = 1000`, `ONNA=1`, dual
+streams active: 2560×1440 @ 15–18 fps + 640×360 @ 15 fps) on both a Wyze Cam v4 (53.3 ms network,
+3.5 ms resize, 0.2 ms decode, 4.8 % total CPU / 9.8 % of 1 core for all of `rvd`, 13.0 MiB RSS) and a
+Noorio T110 (63.4 ms network, 3.4 ms resize, 0.3 ms decode, 5.1 % total CPU / 10.2 % of 1 core for
+all of `rvd`, 12.9 MiB RSS).
+
+Both open runtimes are wired into `rvd` via open upstream `raptor-hal` PRs
+([#22](https://github.com/gtxaspec/raptor-hal/pull/22) `OJZDL=1`,
+[#25](https://github.com/gtxaspec/raptor-hal/pull/25) `ONNA=1`,
+[#26](https://github.com/gtxaspec/raptor-hal/pull/26) shared YOLO decode + per-class thresholds).
+Package detection is still held back by training data; the current default ships person / pet /
+vehicle (`models/catalog.json`).
 
 ## Each detection setup has three parts
 
 | Part | What it does | T31 (e.g. Wyze Cam v3), CPU | T41 (e.g. Wyze Cam v4), NNA |
 |---|---|---|---|
 | **Converter** | turns a trained PyTorch/ONNX model into the file the camera loads | **ours**, built from scratch ([tools/jzdl/](tools/jzdl/), [train/qat/](train/qat/)) | Ingenic's `magik-transform-tools` 2.0.4 (run in Docker by [train/t41/](train/t41/)) |
-| **Runtime** | the library on the camera that loads the file and runs the network | Ingenic's `libjzdl.m.so`, or **ours**, [ojzdl](tools/ojzdl/) (bit-identical, as fast) | Ingenic's `libvenus.so` (venus) |
+| **Runtime** | the library on the camera that loads the file and runs the network | **ours**, [ojzdl](tools/ojzdl/) (bit-identical, as fast), or Ingenic's `libjzdl.m.so` | **ours**, [onna](tools/onna/) (no `venus` or `nmem`, bit-identical), or Ingenic's `libvenus.so` |
 | **Hardware** | where the arithmetic happens | the CPU's MXU2 vector unit | the NNA chip, driven from CPU0 |
 
-For the T31 we now have our own runtime, [ojzdl](docs/jzdl-runtime.md): C99 with MXU2 vector kernels,
-bit-identical to libjzdl and as fast on a Wyze Cam v3 (persondet forward 84–90 ms against
-libjzdl's 89–96 ms), and runs upstream's yolov5 sample too. A drop-in raptor-hal backend on it gives
-the same detections as the libjzdl one, without libjzdl or libstdc++; it is on a branch, not upstream yet. An open NNA runtime for the T41 is being
-explored ([docs/nna-runtime.md](docs/nna-runtime.md)).
+Both cameras now have open, MIT-licensed runtimes with no Ingenic vendor libraries or `libstdc++`:
+- **T31 ([ojzdl](docs/jzdl-runtime.md)):** C99 with MXU2 vector kernels, bit-identical to `libjzdl`
+  and as fast on a Wyze Cam v3 (`persondet` forward 84–90 ms vs `libjzdl`'s 89–96 ms), running
+  `persondet`, `yolon`, `yoloxn`, `mnv4n`, and upstream's `yolov5` sample (`raptor-hal` PR `#22`).
+- **T41 ([onna](docs/nna-runtime.md)):** C99 driving the T41 NNA directly via MXU3 NN instructions
+  with `0 B` `nmem` and stock 256 KiB L2, bit-identical to `venus` across our models (`raptor-hal`
+  PR `#25`).
 
 ## The network
 
@@ -167,10 +180,12 @@ Changes go through pull requests.
 
 ## Status and roadmap
 
-Done: the T31 model format and converter (bit-exact on the real camera), quantisation-aware
-training, the one-command build, the T41 export (bit-exact on the real NNA), and live tests on both
-cameras. Next: better pet / package data and per-class thresholds, then running the detector live
-inside raptor. Roadmap and gates: [docs/tasks.md](docs/tasks.md).
+Done: open-weights `yoloxn3` default detector (person / pet / vehicle, distilled from YOLOX-M,
+bit-exact T31 + MSE-calibrated T41 int8 export), open MIT runtimes for both SoCs (`ojzdl` for T31,
+`onna` for T41 with `0 B` `nmem`), and live `rvd` integration on both camera generations (upstream
+`raptor-hal` PRs `#22`, `#25`, `#26`). Next: upstream merges, `rmd` / HomeKit / WebUI event wiring,
+stronger package and real-camera data, and T41-specific higher-capacity models. Roadmap and gates:
+[docs/tasks.md](docs/tasks.md).
 
 ## License
 
