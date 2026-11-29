@@ -24,6 +24,13 @@ Options:
     --t41-calib M     T41 activation calibration: mse (default) or kl (the converter's own default;
                       KL loses more score on yoloxn, so fewer detections clear the camera thresholds)
     --t41-eval N      validation frames for the int8 NNA simulation check (default 600, 0 = skip)
+    --t41-from S      which network the T41 export starts from: qat (default: the QAT best.pt, with the
+                      T31's activation ceilings emulated) or float (the float stage's float_last.pt,
+                      plain ReLU, no T31 ceilings; needs a float stage). float is for T41-only models
+                      such as yoloxt, whose QAT form is squeezed by the T31's int16 accumulator: more
+                      accurate and faster on the NNA, but the camera needs raptor-hal#25 >= 2a8f52b.
+                      The T31 model always comes from QAT. Re-running a finished run with another
+                      --t41-from re-exports only (training resumes at its end)
     --classes LIST    train only these manifest classes, in this order, e.g. person,pet,vehicle
                       (default: all of manifest/classes.json); boxes of the others are dropped
     --input WxH       model input size, yoloxn / yoloxt / mnv4n only (default 416x320; multiples of 32).
@@ -93,6 +100,13 @@ def t41_calib(a):
     if m not in ('mse', 'kl'):
         sys.exit('--t41-calib must be mse or kl, not %r' % m)
     return m
+
+
+def t41_from(a):
+    s = arg(a, '--t41-from', 'qat').lower()
+    if s not in ('qat', 'float'):
+        sys.exit('--t41-from must be qat or float, not %r' % s)
+    return s
 
 
 def step(n, total, title):
@@ -626,9 +640,11 @@ def convert_t41(t41_dir, force=False):
     return None, 'converter produced no .bin; log tail: ' + tail.replace('\n', ' | ')
 
 
-def eval_t41_int8(t41_dir, net, data_root, n, limit):
+def eval_t41_int8(t41_dir, net, data_root, n, limit, clip='add', t31_net=None):
     """Score the converted model with Ingenic's PC executor (int8 simulation of the NNA), next to the
-    float ONNX twin and the exact T31 model, on the same n validation frames."""
+    float ONNX twin and the exact T31 model, on the same n validation frames.
+    net: the network the T41 export came from (exported with clip); t31_net: the QAT network for the
+    T31 score when that is a different one (--t41-from float)."""
     import subprocess, numpy as np, torch
     from concurrent.futures import ThreadPoolExecutor
     from export_t41 import FloatDetector, FloatGraph, head_names
@@ -674,7 +690,8 @@ def eval_t41_int8(t41_dir, net, data_root, n, limit):
     qs = [load(h) for h in heads]
     shutil.rmtree(ed, ignore_errors=True)
     x = torch.from_numpy(F_).permute(0, 3, 1, 2).float()
-    net = net.eval().cpu(); fd = FloatGraph(net) if hasattr(net, 'spec') else FloatDetector(net)
+    net = net.eval().cpu(); fd = FloatGraph(net, clip=bool(clip)) if hasattr(net, 'spec') else FloatDetector(net, clip=bool(clip))
+    t31_net = (t31_net if t31_net is not None else net).eval().cpu()
     anchors = anchors_of(net)
 
     def run_net(m):
@@ -690,7 +707,7 @@ def eval_t41_int8(t41_dir, net, data_root, n, limit):
     fs = run_net(fd)
     cos = {h: float(torch.nn.functional.cosine_similarity(a.flatten(1), b.flatten(1)).mean()) for h, a, b in zip(heads, qs, fs)}
     rep = dict(frames=n, seconds=round(time.time() - t0), cosine_int8_vs_float=cos,
-               ap50=dict(t31_exact=score(run_net(net)), t41_float=score(fs), t41_int8=score(qs)))
+               ap50=dict(t31_exact=score(run_net(t31_net)), t41_float=score(fs), t41_int8=score(qs)))
     print('  int8 vs float outputs: cosine ' + ', '.join('%s %.4f' % kv for kv in cos.items()) + ' (Ingenic: > 0.98 is good)')
     for k, lab in (('t31_exact', 'T31 exact'), ('t41_float', 'T41 float'), ('t41_int8', 'T41 int8 (NNA sim)')):
         v = rep['ap50'][k]
@@ -698,7 +715,7 @@ def eval_t41_int8(t41_dir, net, data_root, n, limit):
     return rep
 
 
-def export_t41_stage(a, net, data_root, out, dev, limit):
+def export_t41_stage(a, net, data_root, out, dev, limit, clip='add', t31_net=None):
     import numpy as np
     from torch.utils.data import DataLoader
     from export_t41 import export_t41, FloatDetector, FloatGraph
@@ -706,14 +723,14 @@ def export_t41_stage(a, net, data_root, out, dev, limit):
     t41_dir = os.path.join(out, 't41')
     frames, src = calib_frames(a, data_root)
     rep = export_t41(net, TH, TW, t41_dir, calib_frames=frames, check_frames=val_frames(data_root, 4),
-                     feature_method=t41_calib(a))
+                     feature_method=t41_calib(a), clip=clip)
     shutil.copy(os.path.join(t41_dir, 'model_t41.onnx'), os.path.join(out, 'model_t41.onnx'))
     d = rep.get('onnx_vs_torch_max_diff')
     print('  model_t41.onnx: %.1f MB, opset %d, ONNX == PyTorch float twin: %s' % (
         rep['onnx_bytes'] / 2 ** 20, rep['opset'], 'max diff %.1g' % d if d is not None else 'not checked (no onnxruntime)'))
     print('  calibration set: %d frames from %s, %s activation calibration' % (len(frames), src, rep['calib_method']))
     va = DataLoader(DetSet(data_root, 'val', False, (limit // 5) if limit else 3000), 32, num_workers=2, collate_fn=collate)
-    aps = evaluate((FloatGraph(net) if hasattr(net, 'spec') else FloatDetector(net)).to(dev), va, dev)
+    aps = evaluate((FloatGraph(net, clip=bool(clip)) if hasattr(net, 'spec') else FloatDetector(net, clip=bool(clip))).to(dev), va, dev)
     rep['float_ap50'] = dict(zip(CLASSES, aps))
     print('  float AP50 (what the NNA approximates): ' + '  '.join('%s %.3f' % (c, v) for c, v in zip(CLASSES, aps)))
     b, msg = convert_t41(t41_dir, '--t41-convert' in a)
@@ -723,8 +740,10 @@ def export_t41_stage(a, net, data_root, out, dev, limit):
         shutil.copy(b, os.path.join(out, 'model_t41.bin'))
         rep['bin'] = dict(bytes=os.path.getsize(b), md5=hashlib.md5(open(b, 'rb').read()).hexdigest())
         if os.path.exists(os.path.join(t41_dir, 'model_t41_quant.mgk')) and arg(a, '--t41-eval', 600) > 0:
-            rep['int8_eval'] = eval_t41_int8(t41_dir, net, data_root, arg(a, '--t41-eval', 600), limit)
+            rep['int8_eval'] = eval_t41_int8(t41_dir, net, data_root, arg(a, '--t41-eval', 600), limit,
+                                             clip=clip, t31_net=t31_net)
     rep['calib_source'] = 'custom' if arg(a, '--calib', None) else 'validation images'
+    rep['source'] = 'float' if t31_net is not None else 'qat'
     return rep
 
 
@@ -761,6 +780,8 @@ def main(a):
     from teacher import SIZES as TEACHERS
     if distill not in ('none', 'float') + TEACHERS:
         raise SystemExit('--distill must be none, float or one of %s' % ', '.join(TEACHERS))
+    if t41_from(a) == 'float' and not needs_float_stage(arch, init):
+        raise SystemExit('--t41-from float needs a float stage (--init yolox, mnv4 or scratch)')
     if distill == 'float' and not needs_float_stage(arch, init):
         raise SystemExit('--distill float needs a float stage (--init yolox, mnv4 or scratch)')
     if distill in TEACHERS and arch not in ('yoloxn', 'yoloxt', 'mnv4n'):
@@ -892,9 +913,17 @@ def main(a):
     shutil.copy(os.path.join(run_dir, 'log.txt'), os.path.join(out, 'log.txt'))
     shutil.copy(os.path.join(run_dir, 'best.pt'), os.path.join(out, 'checkpoint.pt'))   # re-export source (T41, later fixes)
 
-    step(7, total, 'T41 export: float ONNX for the NNA converter')
     status.update(force=True, stage='export_t41')
-    t41 = export_t41_stage(a, net, data_root, out, dev, limit)
+    if t41_from(a) == 'float':
+        step(7, total, 'T41 export: float ONNX for the NNA converter, from the float stage (plain ReLU)')
+        from train import float_start_net
+        fnet = float_start_net(arch, init)          # architecture only: the float stage's weights go in
+        fnet.load_state_dict(torch.load(os.path.join(run_dir, 'float_last.pt'), map_location='cpu',
+                                        weights_only=True)['net'])
+        t41 = export_t41_stage(a, fnet.eval(), data_root, out, dev, limit, clip=False, t31_net=net)
+    else:
+        step(7, total, 'T41 export: float ONNX for the NNA converter')
+        t41 = export_t41_stage(a, net, data_root, out, dev, limit)
 
     import numpy, torchvision
     report = dict(
@@ -905,7 +934,7 @@ def main(a):
         settings=dict(epochs=epochs, bs=bs, lr=lr, workers=workers, limit=limit, init=init, arch=arch,
                       input='%dx%d' % (train_mod.W, train_mod.H), min_box=arg(a, '--min-box', 12),
                       float_epochs=fe if needs_float_stage(arch, init) else 0,
-                      distill=distill, kd=kd_w if distill != 'none' else 0,
+                      distill=distill, kd=kd_w if distill != 'none' else 0, t41_from=t41_from(a),
                       teacher_epochs=te if distill in TEACHERS else 0),
         classes=CLASSES,
         dataset=counts, selftest=st,

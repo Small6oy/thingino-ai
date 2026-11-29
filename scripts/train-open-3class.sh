@@ -5,7 +5,9 @@
 #
 # Usage: scripts/train-open-3class.sh [yoloxn|yoloxt|mnv4n|both] [extra build_model.py options...]
 #   yoloxn  YOLOX-Nano (Megvii, Apache-2.0), the default and first choice
-#   yoloxt  YOLOX-Tiny (Megvii, Apache-2.0; width 0.375, dense 3x3, T41-oriented)
+#   yoloxt  YOLOX-Tiny (Megvii, Apache-2.0; width 0.375, dense 3x3, T41-oriented). Its T41 model is
+#           exported from the float stage (--t41-from float, docs/pretrained.md) unless you pass
+#           --t41-from yourself
 #   mnv4n   MobileNetV4-conv-small-0.5 (timm, Apache-2.0) + YOLOX-Nano neck/heads
 #   both    yoloxn, then mnv4n
 # e.g.  scripts/train-open-3class.sh
@@ -56,11 +58,15 @@ cd "$here/train"
 
 for arch in "${archs[@]}"; do
   name=open3-$arch$suffix
+  t41=()
+  if [ "$arch" = yoloxt ] && [[ " $* " != *" --t41-from "* ]]; then
+    t41=(--t41-from float)
+  fi
   if [ -z "${SKIP_QUICK:-}" ] && [ ! -f "out/$name/report.json" ] && [ ! -f "out/$name-quick/report.json" ]; then
     echo "=== $arch: quick smoke test ($classes)"
-    "$py" build_model.py --quick --arch "$arch" --classes "$classes" ${size[@]+"${size[@]}"} ${kd[@]+"${kd[@]}"} --name "$name-quick" "$@"
+    "$py" build_model.py --quick --arch "$arch" --classes "$classes" ${size[@]+"${size[@]}"} ${kd[@]+"${kd[@]}"} ${t41[@]+"${t41[@]}"} --name "$name-quick" "$@"
   fi
   echo "=== $arch: full build ($classes)"
-  "$py" build_model.py --arch "$arch" --classes "$classes" ${size[@]+"${size[@]}"} ${kd[@]+"${kd[@]}"} --name "$name" "$@"
+  "$py" build_model.py --arch "$arch" --classes "$classes" ${size[@]+"${size[@]}"} ${kd[@]+"${kd[@]}"} ${t41[@]+"${t41[@]}"} --name "$name" "$@"
   echo "=== $arch: done. Send us train/out/$name/ (model_t31.bin, model_t41.onnx, model_t41.bin, report.json, log.txt, checkpoint.pt)"
 done
