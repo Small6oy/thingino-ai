@@ -436,7 +436,7 @@ if _HAS_TRITON:
         offs = pid * BLOCK + tl.arange(0, BLOCK)
         mask = offs < n_elements
         c = (offs // HW) % C
-        t_i = tl.load(t_ptr + offs, mask=mask, other=0.0).to(tl.int64)
+        t_i = tl.extra.cuda.libdevice.rint(tl.load(t_ptr + offs, mask=mask, other=0.0)).to(tl.int64)
         m = tl.load(m_ptr + c, mask=mask, other=0.0).to(tl.int64)
         sh = tl.load(sh_ptr + c, mask=mask, other=0.0).to(tl.int64)
         f = (t_i * m) >> 15
@@ -496,12 +496,12 @@ if _HAS_TRITON:
         offs = pid * BLOCK + tl.arange(0, BLOCK)
         mask = offs < n_elements
         c = (offs // HW) % C
-        t_f = tl.load(t_ptr + offs, mask=mask, other=0.0)
+        t_r = tl.extra.cuda.libdevice.rint(tl.load(t_ptr + offs, mask=mask, other=0.0))
         q = tl.load(q_ptr + c, mask=mask, other=0.0)
         m = tl.load(m_ptr + c, mask=mask, other=0.0).to(tl.int64)
         sh = tl.load(sh_ptr + c, mask=mask, other=0.0).to(tl.int64)
         s_out = tl.load(s_out_ptr)
-        t_i = t_f.to(tl.int64)
+        t_i = t_r.to(tl.int64)
         f = (t_i * m) >> 15
         sh_safe = tl.minimum(tl.maximum(sh, 1), 62)
         one = tl.full([BLOCK], 1, dtype=tl.int64)
@@ -510,7 +510,7 @@ if _HAS_TRITON:
         u_i = tl.minimum(tl.maximum(u_i, 0), max_q)
         u_f = u_i.to(tl.float32)
         out = u_f * s_out
-        v = (t_f * q) / s_out
+        v = (t_r * q) / s_out
         # Strict bounds match PyTorch clamp(0, max_q) backward
         in_b = (v > 0.0) & (v < max_q)
         tl.store(out_ptr + offs, out, mask=mask)
@@ -528,13 +528,13 @@ if _HAS_TRITON:
         mask = offs < n_elements
         c = (offs // HW) % C
         go = tl.load(go_ptr + offs, mask=mask, other=0.0)
-        t_f = tl.load(t_ptr + offs, mask=mask, other=0.0)
+        t_r = tl.extra.cuda.libdevice.rint(tl.load(t_ptr + offs, mask=mask, other=0.0))
         q = tl.load(q_ptr + c, mask=mask, other=0.0)
         packed = tl.load(packed_ptr + offs, mask=mask, other=0)
         u_f = (packed & 0x7F).to(tl.float32)
         in_b = (packed & 0x80) != 0
         s_out = tl.load(s_out_ptr)
-        v = (t_f * q) / s_out
+        v = (t_r * q) / s_out
         gt = tl.where(in_b, go * q, 0.0)
         gs_el = tl.where(mask, go * tl.where(in_b, u_f - v, u_f), 0.0)
         tl.store(gt_ptr + offs, gt, mask=mask)

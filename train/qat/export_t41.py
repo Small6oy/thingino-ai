@@ -109,6 +109,13 @@ def build_onnx(net, in_h, in_w, clip='add'):
         if top is None:
             return y
         C = int(W.shape[0])
+        if not clip:
+            a = name + '.act'
+            nodes.append(helper.make_node('Relu', [y], [a], name=name + '_relu'))
+            if kind == 'pwpool':
+                nodes.append(helper.make_node('MaxPool', [a], [name + '.pool'], name=name + '_pool', **POOL))
+                return name + '.pool'
+            return a
         if clip == 'add':
             # min(x, t) = x - relu(x - t): x passes straight through (one int8 rounding), only the
             # overshoot above t takes the detour. The older t - relu(t - relu(x)) form re-rounded x
@@ -185,19 +192,21 @@ def magik_cfg(in_h, in_w, calib_dir='calib', outputs=('h32', 'h16'), feature_met
     return cfg
 
 
-def export_t41(net, in_h, in_w, out_dir, calib_frames=None, check_frames=None, feature_method='MSE'):
+def export_t41(net, in_h, in_w, out_dir, calib_frames=None, check_frames=None, feature_method='MSE', clip='add'):
     """Write out_dir/{model_t41.onnx, magik_t41.cfg, calib/*.jpg}. Returns a report dict.
     calib_frames: list of HxWx3 uint8 RGB already at in_h x in_w (the converter's calibration set).
-    check_frames: frames for the ONNX == FloatDetector check (onnxruntime, if installed)."""
+    check_frames: frames for the ONNX == FloatDetector check (onnxruntime, if installed).
+    clip: 'add' (default, T31 upper clamp for QAT checkpoints) or False (plain ReLU, for T41-only
+    float-stage checkpoints such as --arch yoloxt float_last.pt)."""
     import onnx
     os.makedirs(out_dir, exist_ok=True)
     net = net.eval().cpu()
     graph = hasattr(net, 'spec')
-    model = build_onnx_graph(net, in_h, in_w) if graph else build_onnx(net, in_h, in_w)
+    model = build_onnx_graph(net, in_h, in_w, clip=clip) if graph else build_onnx(net, in_h, in_w, clip=clip)
     path = os.path.join(out_dir, 'model_t41.onnx')
     onnx.save(model, path)
     json.dump(magik_cfg(in_h, in_w, outputs=head_names(net), feature_method=feature_method), open(os.path.join(out_dir, 'magik_t41.cfg'), 'w'), indent=1)
-    rep = dict(onnx_bytes=os.path.getsize(path), opset=OPSET, calib_method=feature_method.upper())
+    rep = dict(onnx_bytes=os.path.getsize(path), opset=OPSET, calib_method=feature_method.upper(), clip=clip)
     if calib_frames is not None:
         from PIL import Image
         cd = os.path.join(out_dir, 'calib')
@@ -206,7 +215,7 @@ def export_t41(net, in_h, in_w, out_dir, calib_frames=None, check_frames=None, f
             Image.fromarray(f).save(os.path.join(cd, '%04d.jpg' % i), quality=95)
         rep['calib_images'] = len(calib_frames)
     if check_frames:
-        fd = FloatGraph(net) if graph else FloatDetector(net)
+        fd = FloatGraph(net, clip=bool(clip)) if graph else FloatDetector(net, clip=bool(clip))
         try:
             import onnxruntime as ort
             sess = ort.InferenceSession(path, providers=['CPUExecutionProvider'])

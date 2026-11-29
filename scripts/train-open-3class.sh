@@ -3,8 +3,9 @@
 # For a GPU machine. Every model it makes starts from Apache-2.0 weights and open data only,
 # so the results can be published.
 #
-# Usage: scripts/train-open-3class.sh [yoloxn|mnv4n|both] [extra build_model.py options...]
+# Usage: scripts/train-open-3class.sh [yoloxn|yoloxt|mnv4n|both] [extra build_model.py options...]
 #   yoloxn  YOLOX-Nano (Megvii, Apache-2.0), the default and first choice
+#   yoloxt  YOLOX-Tiny (Megvii, Apache-2.0; width 0.375, dense 3x3, T41-oriented)
 #   mnv4n   MobileNetV4-conv-small-0.5 (timm, Apache-2.0) + YOLOX-Nano neck/heads
 #   both    yoloxn, then mnv4n
 # e.g.  scripts/train-open-3class.sh
@@ -31,9 +32,10 @@ which=${1:-yoloxn}
 [ $# -gt 0 ] && shift
 case "$which" in
   yoloxn) archs=(yoloxn) ;;
+  yoloxt) archs=(yoloxt) ;;
   mnv4n) archs=(mnv4n) ;;
   both) archs=(yoloxn mnv4n) ;;
-  *) echo "usage: $0 [yoloxn|mnv4n|both] [build_model.py options...]" >&2; exit 2 ;;
+  *) echo "usage: $0 [yoloxn|yoloxt|mnv4n|both] [build_model.py options...]" >&2; exit 2 ;;
 esac
 
 classes=person,pet,vehicle
