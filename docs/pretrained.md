@@ -11,7 +11,7 @@ upstream licence is saved next to it.
 | Name | What | Licence | Status |
 |---|---|---|---|
 | `yolox_nano` | YOLOX-Nano COCO detector (Megvii, release 0.1.1rc0) | Apache-2.0 | **wired in:** `--arch yoloxn --init yolox` |
-| `yolox_tiny` | YOLOX-Tiny COCO detector (5.06M params) | Apache-2.0 | fetched only (a wider T41 variant) |
+| `yolox_tiny` | YOLOX-Tiny COCO detector (5.06M params) | Apache-2.0 | **wired in:** `--arch yoloxt --init yolox` (T41-dedicated) |
 | `mnv4_small_050` | MobileNetV4 conv-small 0.5x, ImageNet-1k (timm) | Apache-2.0 | **wired in:** `--arch mnv4n --init mnv4` (+ YOLOX-Nano neck/heads) |
 | `mnv4_small` | MobileNetV4 conv-small 1x | Apache-2.0 | fetched only |
 | `nanodet_plus_m_416` | NanoDet-Plus-m COCO detector (ShuffleNetV2) | Apache-2.0 | fetched only: no T31 port (see below) |
@@ -47,6 +47,41 @@ does. Adding a bigger teacher with `--distill yolox_s` or `yolox_m` ([distillati
 lifts 3-class T31 exact mean AP50 from ~0.46 to ~0.58.
 
 Cost: ~341M MACs per 416x320 frame with the 3x3 stem, most of it in 1x1 convs (302M).
+
+## YOLOX-Tiny for the T41 (`train/qat/yoloxn.py`, `--arch yoloxt`)
+
+Same YOLOX backbone/neck/heads as `yoloxn`, widened to `width=0.375` (`24 -> 48 -> 96 -> 192 -> 384`)
+with standard dense 3x3 convolutions (`type 46`, `signed46=True`) instead of depthwise-separable blocks:
+127 layers, ~2.36 GMACs per 416x320 frame (`python3 train/qat/yoloxn.py WEIGHTS --check` matches Megvii's
+float graph to ~2e-6). Too heavy for the T31 CPU, but well matched to the T41 NNA.
+
+### Skip T31 QAT for T41-dedicated dense models
+
+With dense 3x3 layers up to `K=1728` inputs per output channel, T31's `int16` accumulator ceiling
+(`ACC_LIMIT=32000`) compresses the widest layers to ~2-bit weights (~29% zeros) during QAT, and the
+T31 upper-clamp emulation (`x - relu(x - t)`) triples the ONNA op count (`330` ops / `234` W blocks vs
+`112` ops / `86` W blocks). Exporting the Phase 1 float checkpoint (`float_last.pt`) directly with plain
+ReLU (`export_t41(..., clip=False, feature_method='MSE')`) is both much more accurate and `1.66x` faster
+on T41 silicon.
+
+3-class (`person,pet,vehicle`, 416x320, `--distill yolox_m`, `open3-yoloxt-kd-yolox_m-r2`) results:
+
+| Build | Val AP50 (P / Pet / V -> mean) | 600-val T41 int8 `mgkrun` AP50 (P / Pet / V -> mean) | T41 `.bin` | ONNA ops (folded) | Wyze Cam v4 NNA (`onnaq`) |
+|---|---|---|---|---|---|
+| `yoloxn3` (`yoloxn` QAT, current default) | 0.523 / 0.751 / 0.460 -> **0.578** (full val) | 0.561 / 0.734 / 0.490 -> **0.595** | 1.22 MB | — | 57.0 ms in `rvd` (53.3 ms net) |
+| `yoloxt` QAT (`best.pt`, `clip='add'`) | 0.585 / 0.788 / 0.549 -> **0.641** (3k val) | 0.609 / 0.814 / 0.602 -> **0.675** | 5.1 MB | 330 (231) | 80.9 ms best / 147.3 ms avg |
+| **`yoloxt` float (`float_last.pt`, `clip=False`)** | 0.629 / 0.824 / 0.586 -> **0.680** (3k val) | 0.646 / 0.875 / 0.639 -> **0.720** | **4.9 MB** | **112 (9)** | **71.7 ms best / 88.8 ms avg** |
+
+- **Exactness:** on T41 NNA silicon (`raptor-hal#25` `2a8f52b`, `ONNA=1`, `0 B` `nmem`), `onnaq` matches
+  `mgkrun` byte-for-byte on all three heads for both `yoloxt` builds. The float `t41` export holds
+  int8-vs-float head cosines of `0.9980 / 0.9964 / 0.9976` (FP32 600-val mean `0.733` -> int8 `0.720`).
+- **Live `rvd` on Wyze Cam v4** (`ONNA=1`, `detect_interval_ms=1000`, dual streams 2560x1440@15 + 640x360@15):
+  `95.6 ms` mean of 100 (`resize 3.4 ms + network 92.0 ms + decode 0.2 ms`), `6.2%` of 2 cores (`12.4%` of
+  1 core; `+9.4%` of 1 core over detection-off `3.0%`), flat `18.5 MiB` `VmRSS`, `35.6 MiB` `MemAvailable`
+  (~`40.5 MiB` off-tmpfs), `0 B` `nmem`, zero stream drops.
+- **Deployment notes:** at `4.9 MB`, `yoloxt` is intended for `/overlay` or SD card rather than stock T41
+  squashfs flash. The plain-ReLU (`clip=False`) export emits a `Normalize` op after ReLU convs and
+  requires `raptor-hal#25` `>= 2a8f52b`.
 
 ## MobileNetV4 backbone on the T31 (`train/qat/mnv4.py`, `--arch mnv4n`)
 
