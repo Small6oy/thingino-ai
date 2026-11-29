@@ -1,13 +1,14 @@
-"""YOLOX-Nano as a T31 JZDL graph, started from Megvii's Apache-2.0 COCO weights.
+"""YOLOX-Nano and YOLOX-Tiny as JZDL / T41 ONNA graphs, started from Megvii's Apache-2.0 COCO weights.
 
-  arch 'yoloxn', init 'yolox' (weights: data/fetch_pretrained.py yolox_nano) or 'scratch'.
+  arch 'yoloxn' (variant 'nano'): width 0.25, depthwise 3x3, init 'yolox' (yolox_nano) or 'scratch'.
+  arch 'yoloxt' (variant 'tiny'): width 0.375, dense 3x3 (T41-oriented), init 'yolox' (yolox_tiny) or 'scratch'.
 
-What changes from YOLOX-Nano (Megvii-BaseDetection/YOLOX, depth 0.33, width 0.25, depthwise):
+What changes from YOLOX (Megvii-BaseDetection/YOLOX, depth 0.33):
   - activations: SiLU -> ReLU (the T31's unsigned codes); the float stage re-learns around it.
   - stem: Focus + 3x3 is exactly a 6x6 stride-2 conv on the image (stem='focus6'), but on the T31
     that is ~57M MACs on the slow type 46 path and its int16 accumulator bound leaves ~3-bit
-    weights. Default stem='conv3': a 3x3 stride-2 conv (as persondet / YOLO-N), started from the
-    6x6's centre taps.
+    weights, and ONNA's QSUM stem expects 3x3/2 RGB. Default stem='conv3': a 3x3 stride-2 conv (as
+    persondet / YOLO-N), started from the 6x6's centre taps.
   - SPP (5/9/13 max pools, stride 1) has no T31 layer: the pools become identity, i.e. conv2's four
     input groups are summed into one 1x1.
   - heads: ours, YOLOv5-style anchors on strides 8/16/32 (raptor-hal's decode), fed by both YOLOX
@@ -16,7 +17,7 @@ What changes from YOLOX-Nano (Megvii-BaseDetection/YOLOX, depth 0.33, width 0.25
     start at zero (= the anchor at the cell centre); a class YOLOX lacks (package) starts small.
   - residuals: libjzdl's type 78 stores the MEAN of its inputs. The loader tracks a per-channel gain
     (true value / stored value) through the graph and folds it into the next layer's weights, so
-    the float graph equals the ReLU version of YOLOX exactly (check: python3 qat/yoloxn.py --check).
+    the float graph equals the ReLU version of YOLOX exactly (check: python3 qat/yoloxn.py WEIGHTS --check).
 
 The float reference yolox_forward() is only used to check this mapping.
 """
@@ -45,7 +46,11 @@ def load_state(path):
     return {k: v.float() for k, v in sd.items() if hasattr(v, 'shape')}
 
 
-DEPTH = {B + 'dark2.1': 1, B + 'dark3.1': 3, B + 'dark4.1': 3}      # YOLOX-Nano's CSP depths (others: 1)
+DEPTH = {B + 'dark2.1': 1, B + 'dark3.1': 3, B + 'dark4.1': 3}      # YOLOX-Nano / Tiny CSP depths (others: 1)
+VARIANTS = {
+    'nano': dict(width=0.25, depthwise=True, signed46=False, weights='yolox_nano'),
+    'tiny': dict(width=0.375, depthwise=False, signed46=True, weights='yolox_tiny'),
+}
 
 
 def csp_depth(sd, prefix):
@@ -54,12 +59,13 @@ def csp_depth(sd, prefix):
     return len({k.split('.m.')[1].split('.')[0] for k in sd if k.startswith(prefix + '.m.')})
 
 
-def weights_path():
-    """data/fetch_pretrained.py yolox_nano puts it here (or set THINGINO_PRETRAINED to OUT)."""
+def weights_path(variant='nano'):
+    """data/fetch_pretrained.py yolox_nano|yolox_tiny puts it here (or set THINGINO_PRETRAINED to OUT)."""
+    w = VARIANTS[variant]['weights']
     root = os.environ.get('THINGINO_PRETRAINED') or os.path.join(HERE, '..', 'cache', 'pretrained')
-    p = os.path.join(root, 'yolox_nano', 'yolox_nano.pth')
+    p = os.path.join(root, w, w + '.pth')
     if not os.path.exists(p):
-        raise SystemExit('YOLOX-Nano weights not found: %s (python3 data/fetch_pretrained.py %s --only yolox_nano)' % (p, root))
+        raise SystemExit('%s weights not found: %s (python3 data/fetch_pretrained.py %s --only %s)' % (w, p, root, w))
     return p
 
 
@@ -90,12 +96,18 @@ def yolox_forward(sd, x, act='silu', spp=True, stem=None, s2pad='torch'):
         return A(bn(F.conv2d(y, sd[p + '.conv.weight'], None, s, (k - 1) // 2, 1, groups), p))
 
     def dwconv(y, p, s=1):
+        if p + '.dconv.conv.weight' in sd:
+            if s == 2 and s2pad == 'same':
+                q = p + '.dconv'
+                d = A(bn(F.conv2d(F.pad(y, (0, 1, 0, 1)), sd[q + '.conv.weight'], None, 2, 0, 1, y.shape[1]), q))
+            else:
+                d = base(y, p + '.dconv', 3, s, y.shape[1])
+            return base(d, p + '.pconv')
         if s == 2 and s2pad == 'same':
-            q = p + '.dconv'
-            d = A(bn(F.conv2d(F.pad(y, (0, 1, 0, 1)), sd[q + '.conv.weight'], None, 2, 0, 1, y.shape[1]), q))
-        else:
-            d = base(y, p + '.dconv', 3, s, y.shape[1])
-        return base(d, p + '.pconv')
+            from net import same_pad
+            (pt, pb), (pl, pr) = (same_pad(n, 3, 2) for n in y.shape[2:])
+            return A(bn(F.conv2d(F.pad(y, (pl, pr, pt, pb)), sd[p + '.conv.weight'], None, 2), p))
+        return base(y, p, 3, s)
 
     def csp(y, p, shortcut):
         a = base(y, p + '.conv1')
@@ -139,63 +151,74 @@ def yolox_forward(sd, x, act='silu', spp=True, stem=None, s2pad='torch'):
     return out
 
 
-# ------------------------------------------------------------------ the T31 graph
+# ------------------------------------------------------------------ the JZDL / ONNA graph
 def _dwconv(g, x, name, p, cout, s=1, **ex):
     """YOLOX DWConv: 3x3 depthwise + 1x1 (src None: new layers)."""
     d = g.dw(x, name + '.d', s, src=p and p + '.dconv')
     return g.pw(d, name, cout, src=p and p + '.pconv', **ex)
 
 
-def _csp(g, sd, x, name, p, cout, shortcut):
+def _unit(g, x, name, p, cout, s=1, depthwise=True, **ex):
+    """A 3x3 YOLOX conv: DWConv for nano, dense 3x3 (type 46) for tiny."""
+    if depthwise:
+        return _dwconv(g, x, name, p, cout, s, **ex)
+    return g.conv(x, name, cout, 3, s, src=p, **ex)
+
+
+def _csp(g, sd, x, name, p, cout, shortcut, depthwise=True):
     h = cout // 2
     a = g.pw(x, name + '.c1', h, src=p + '.conv1')
     for i in range(csp_depth(sd, p)):
         q = '%s.m.%d' % (p, i)
         t = g.pw(a, '%s.m%d.c1' % (name, i), h, src=q + '.conv1')
-        b = _dwconv(g, t, '%s.m%d.c2' % (name, i), q + '.conv2', h, match=a if shortcut else None)
+        b = _unit(g, t, '%s.m%d.c2' % (name, i), q + '.conv2', h, 1, depthwise, match=a if shortcut else None)
         a = g.add(a, b, '%s.m%d' % (name, i)) if shortcut else b
     c2 = g.pw(x, name + '.c2', h, src=p + '.conv2')
     return g.pw(g.concat([a, c2], name + '.cat'), name, cout, src=p + '.conv3')
 
 
-def backbone(g, sd, stem='conv3'):
-    """YOLOX-Nano's CSPDarknet: (x2, x1, x0) at strides 8 / 16 / 32, 64 / 128 / 256 channels."""
-    y = g.conv('image', 'stem', 16, 6 if stem == 'focus6' else 3, 2, src=B + 'stem.conv')
-    y = _csp(g, sd, _dwconv(g, y, 'd2', B + 'dark2.0', 32, 2), 'd2c', B + 'dark2.1', 32, True)
-    x2 = _csp(g, sd, _dwconv(g, y, 'd3', B + 'dark3.0', 64, 2), 'd3c', B + 'dark3.1', 64, True)
-    x1 = _csp(g, sd, _dwconv(g, x2, 'd4', B + 'dark4.0', 128, 2), 'd4c', B + 'dark4.1', 128, True)
-    y = _dwconv(g, x1, 'd5', B + 'dark5.0', 256, 2)
-    y = g.pw(y, 'spp.c1', 128, src=B + 'dark5.1.conv1')
-    y = g.pw(y, 'spp.c2', 256, src=B + 'dark5.1.conv2', spp=4)
-    x0 = _csp(g, sd, y, 'd5c', B + 'dark5.2', 256, False)
+def backbone(g, sd, stem='conv3', width=0.25, depthwise=True):
+    """YOLOX CSPDarknet: (x2, x1, x0) at strides 8 / 16 / 32 (64/128/256 for nano; 96/192/384 for tiny)."""
+    c = lambda n: int(n * width)
+    y = g.conv('image', 'stem', c(64), 6 if stem == 'focus6' else 3, 2, src=B + 'stem.conv')
+    y = _csp(g, sd, _unit(g, y, 'd2', B + 'dark2.0', c(128), 2, depthwise), 'd2c', B + 'dark2.1', c(128), True, depthwise)
+    x2 = _csp(g, sd, _unit(g, y, 'd3', B + 'dark3.0', c(256), 2, depthwise), 'd3c', B + 'dark3.1', c(256), True, depthwise)
+    x1 = _csp(g, sd, _unit(g, x2, 'd4', B + 'dark4.0', c(512), 2, depthwise), 'd4c', B + 'dark4.1', c(512), True, depthwise)
+    y = _unit(g, x1, 'd5', B + 'dark5.0', c(1024), 2, depthwise)
+    y = g.pw(y, 'spp.c1', c(512), src=B + 'dark5.1.conv1')
+    y = g.pw(y, 'spp.c2', c(1024), src=B + 'dark5.1.conv2', spp=4)
+    x0 = _csp(g, sd, y, 'd5c', B + 'dark5.2', c(1024), False, depthwise)
     return x2, x1, x0
 
 
-def neck_head(g, sd, x2, x1, x0, num_classes):
-    """YOLOX-Nano's PAFPN (inputs 64 / 128 / 256 channels) + our heads; returns the head blobs."""
-    fpn0 = g.pw(x0, 'lat0', 128, src=P + 'lateral_conv0')
-    f0 = _csp(g, sd, g.concat([g.up(fpn0, 'lat0.up'), x1], 'p4.in'), 'p4', P + 'C3_p4', 128, False)
-    fpn1 = g.pw(f0, 'red1', 64, src=P + 'reduce_conv1')
-    pan2 = _csp(g, sd, g.concat([g.up(fpn1, 'red1.up'), x2], 'p3.in'), 'p3', P + 'C3_p3', 64, False)
-    pan1 = _csp(g, sd, g.concat([_dwconv(g, pan2, 'bu2', P + 'bu_conv2', 64, 2), fpn1], 'n3.in'), 'n3', P + 'C3_n3', 128, False)
-    pan0 = _csp(g, sd, g.concat([_dwconv(g, pan1, 'bu1', P + 'bu_conv1', 128, 2), fpn0], 'n4.in'), 'n4', P + 'C3_n4', 256, False)
+def neck_head(g, sd, x2, x1, x0, num_classes, width=0.25, depthwise=True):
+    """YOLOX PAFPN + our heads; returns the head blobs (all neck/head channels 32-aligned for both nano & tiny)."""
+    c = lambda n: int(n * width)
+    fpn0 = g.pw(x0, 'lat0', c(512), src=P + 'lateral_conv0')
+    f0 = _csp(g, sd, g.concat([g.up(fpn0, 'lat0.up'), x1], 'p4.in'), 'p4', P + 'C3_p4', c(512), False, depthwise)
+    fpn1 = g.pw(f0, 'red1', c(256), src=P + 'reduce_conv1')
+    pan2 = _csp(g, sd, g.concat([g.up(fpn1, 'red1.up'), x2], 'p3.in'), 'p3', P + 'C3_p3', c(256), False, depthwise)
+    pan1 = _csp(g, sd, g.concat([_unit(g, pan2, 'bu2', P + 'bu_conv2', c(256), 2, depthwise), fpn1], 'n3.in'), 'n3', P + 'C3_n3', c(512), False, depthwise)
+    pan0 = _csp(g, sd, g.concat([_unit(g, pan1, 'bu1', P + 'bu_conv1', c(512), 2, depthwise), fpn0], 'n4.in'), 'n4', P + 'C3_n4', c(1024), False, depthwise)
+    hc = c(256)
     heads = []
     for i, f in enumerate((pan2, pan1, pan0)):
         h = 'head.'
-        st = g.pw(f, 'h%d.stem' % i, 64, src=h + 'stems.%d' % i)
-        c = _dwconv(g, _dwconv(g, st, 'h%d.c0' % i, h + 'cls_convs.%d.0' % i, 64), 'h%d.c1' % i, h + 'cls_convs.%d.1' % i, 64)
-        r = _dwconv(g, _dwconv(g, st, 'h%d.r0' % i, h + 'reg_convs.%d.0' % i, 64), 'h%d.r1' % i, h + 'reg_convs.%d.1' % i, 64)
-        heads.append(g.head(g.concat([c, r], 'h%d.cat' % i), 'h%d' % i, 3 * (5 + num_classes), level=i))
+        st = g.pw(f, 'h%d.stem' % i, hc, src=h + 'stems.%d' % i)
+        cl = _unit(g, _unit(g, st, 'h%d.c0' % i, h + 'cls_convs.%d.0' % i, hc, 1, depthwise), 'h%d.c1' % i, h + 'cls_convs.%d.1' % i, hc, 1, depthwise)
+        rg = _unit(g, _unit(g, st, 'h%d.r0' % i, h + 'reg_convs.%d.0' % i, hc, 1, depthwise), 'h%d.r1' % i, h + 'reg_convs.%d.1' % i, hc, 1, depthwise)
+        heads.append(g.head(g.concat([cl, rg], 'h%d.cat' % i), 'h%d' % i, 3 * (5 + num_classes), level=i))
     return heads
 
 
-def build(num_classes, in_h, in_w, sd=None, stem='conv3', bits=5):
+def build(num_classes, in_h, in_w, sd=None, stem='conv3', bits=5, variant='nano'):
     """GraphNet in its QAT form (no BatchNorm), e.g. to load a trained state into."""
     from graphnet import GraphNet
+    v = VARIANTS[variant]
     g = Graph(bits)
-    heads = neck_head(g, sd, *backbone(g, sd, stem), num_classes)
+    heads = neck_head(g, sd, *backbone(g, sd, stem, v['width'], v['depthwise']), num_classes, v['width'], v['depthwise'])
     m, _, _ = g.finish(heads, in_h, in_w)
-    net = GraphNet(m, num_classes, in_h, in_w)
+    net = GraphNet(m, num_classes, in_h, in_w, signed46=v['signed46'])
     net.src_model, net.graph_nodes = m, g.nodes
     return net
 
@@ -210,12 +233,12 @@ def first_conv(W, k):
 
 
 @torch.no_grad()
-def from_yolox(path, classes, in_h, in_w, stem='conv3', seed=0, bits=5, sd=None):
-    """Float GraphNet (activations off, BatchNorm on, eps as YOLOX) holding YOLOX-Nano's weights.
+def from_yolox(path, classes, in_h, in_w, stem='conv3', seed=0, bits=5, sd=None, variant='nano'):
+    """Float GraphNet (activations off, BatchNorm on, eps as YOLOX) holding YOLOX-Nano/Tiny weights.
     Ready for the float stage (train.pretrain_float), then make_qat_init + QAT."""
     from mapweights import map_weights
     sd = sd if sd is not None else load_state(path)
-    net = build(len(classes), in_h, in_w, sd, stem, bits)
+    net = build(len(classes), in_h, in_w, sd, stem, bits, variant=variant)
     gen = torch.Generator().manual_seed(seed)
     k = 6 if stem == 'focus6' else 3
     map_weights(net, sd, first_fn=lambda W: first_conv(W, k),
@@ -224,10 +247,10 @@ def from_yolox(path, classes, in_h, in_w, stem='conv3', seed=0, bits=5, sd=None)
 
 
 @torch.no_grad()
-def scratch_float(classes, in_h, in_w, stem='conv3', seed=0, bits=5):
-    """Random YOLOX-Nano-shaped float GraphNet (BatchNorm on, activations off) for float training."""
+def scratch_float(classes, in_h, in_w, stem='conv3', seed=0, bits=5, variant='nano'):
+    """Random YOLOX-Nano/Tiny-shaped float GraphNet (BatchNorm on, activations off) for float training."""
     torch.manual_seed(seed)
-    net = build(len(classes), in_h, in_w, None, stem, bits)
+    net = build(len(classes), in_h, in_w, None, stem, bits, variant=variant)
     per = 5 + len(classes)
     for c in net.convs.values():
         c.quant_w = False
@@ -261,10 +284,10 @@ def _init_head(c, sd, i, classes, gen):
 
 # ------------------------------------------------------------------ checks
 @torch.no_grad()
-def check(path, in_h=320, in_w=416, classes=('person', 'pet', 'package', 'vehicle')):
+def check(path, in_h=320, in_w=416, classes=('person', 'pet', 'package', 'vehicle'), variant='nano'):
     """The float graph (focus6 stem) == YOLOX with ReLU and identity SPP, at the heads' inputs."""
     sd = load_state(path)
-    net = from_yolox(path, list(classes), in_h, in_w, stem='focus6', sd=sd).eval()
+    net = from_yolox(path, list(classes), in_h, in_w, stem='focus6', sd=sd, variant=variant).eval()
     torch.manual_seed(0)
     img = torch.rand(2, 3, in_h, in_w) * 255
     c46 = net.convs[str([i for i, s in enumerate(net.spec) if s[0] == 46][0])]
@@ -305,13 +328,16 @@ def macs(net):
 if __name__ == '__main__':
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument('weights', help='yolox_nano.pth (data/fetch_pretrained.py)')
+    ap.add_argument('weights', help='yolox_nano.pth or yolox_tiny.pth (data/fetch_pretrained.py)')
+    ap.add_argument('--variant', choices=tuple(VARIANTS), default=None)
     ap.add_argument('--check', action='store_true')
     a = ap.parse_args()
-    err = check(a.weights)
-    print('mapping %s (worst %.2e)' % ('OK' if err < 1e-4 else 'WRONG', err))
+    sd = load_state(a.weights)
+    variant = a.variant or ('nano' if B + 'dark2.0.dconv.conv.weight' in sd else 'tiny')
+    err = check(a.weights, variant=variant)
+    print('variant %s: mapping %s (worst %.2e)' % (variant, 'OK' if err < 1e-4 else 'WRONG', err))
     for stem in ('focus6', 'conv3'):
-        net = from_yolox(a.weights, ['person', 'pet', 'package', 'vehicle'], 320, 416, stem=stem)
+        net = from_yolox(a.weights, ['person', 'pet', 'package', 'vehicle'], 320, 416, stem=stem, sd=sd, variant=variant)
         m = macs(net)
         print('stem %s: MACs per frame %s, total %.1fM, %d layers' % (stem, {k: '%.1fM' % (v / 1e6) for k, v in m.items()},
                                                                       sum(m.values()) / 1e6, len(net.spec)))

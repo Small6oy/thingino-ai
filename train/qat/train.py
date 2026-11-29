@@ -627,10 +627,10 @@ def yolon_template_path():
 
 
 ARCHS = {'persondet': ('persondet', 'scratch'), 'yolon': ('persondet',), 'yoloxn': ('yolox', 'scratch'),
-         'mnv4n': ('mnv4', 'scratch')}
+         'yoloxt': ('yolox', 'scratch'), 'mnv4n': ('mnv4', 'scratch')}
 # arch -> allowed inits. 'persondet' = the vendor model's own weights (Ingenic: private); 'yolox' =
-# Megvii's Apache-2.0 YOLOX-Nano COCO weights; 'mnv4' = timm's Apache-2.0 MobileNetV4 backbone +
-# YOLOX-Nano's neck and heads; 'scratch' = random. Every init except 'persondet'
+# Megvii's Apache-2.0 YOLOX-Nano / YOLOX-Tiny COCO weights; 'mnv4' = timm's Apache-2.0 MobileNetV4
+# backbone + YOLOX-Nano's neck and heads; 'scratch' = random. Every init except 'persondet'
 # goes through a float stage first (float_start_net -> pretrain_float -> make_qat_init).
 
 
@@ -654,20 +654,21 @@ def float_start_net(arch, init, root=None):
             mp, yp = mnv4.weights_paths()
             return mnv4.from_mnv4(mp, yp, CLASSES, H, W, calib=calib_images(root) if root else None)
         return mnv4.scratch_float(CLASSES, H, W)
-    if arch == 'yoloxn':
+    if arch in ('yoloxn', 'yoloxt'):
         import yoloxn
+        v = 'tiny' if arch == 'yoloxt' else 'nano'
         if init == 'yolox':
-            return yoloxn.from_yolox(yoloxn.weights_path(), CLASSES, H, W)
-        return yoloxn.scratch_float(CLASSES, H, W)
+            return yoloxn.from_yolox(yoloxn.weights_path(v), CLASSES, H, W, variant=v)
+        return yoloxn.scratch_float(CLASSES, H, W, variant=v)
     return scratch_detector(NC)
 
 
 def build_net(arch, init='persondet'):
     """The network for arch, with its starting weights (init 'persondet' = the vendor model's own
     weights for that arch); any other init: the empty QAT form, to load a state (qat_init.pt, best.pt) into."""
-    if arch == 'yoloxn':
+    if arch in ('yoloxn', 'yoloxt'):
         import yoloxn
-        return yoloxn.build(NC, H, W)
+        return yoloxn.build(NC, H, W, variant='tiny' if arch == 'yoloxt' else 'nano')
     if arch == 'mnv4n':
         import mnv4
         return mnv4.build(NC, H, W)

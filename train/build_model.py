@@ -26,15 +26,16 @@ Options:
     --t41-eval N      validation frames for the int8 NNA simulation check (default 600, 0 = skip)
     --classes LIST    train only these manifest classes, in this order, e.g. person,pet,vehicle
                       (default: all of manifest/classes.json); boxes of the others are dropped
-    --input WxH       model input size, yoloxn / mnv4n only (default 416x320; multiples of 32).
+    --input WxH       model input size, yoloxn / yoloxt / mnv4n only (default 416x320; multiples of 32).
                       384x224 keeps the camera's 16:9 and needs ~65 % of the compute
     --arch A          persondet (default), yolon (Ingenic's YOLOv5 sample graph), yoloxn (YOLOX-Nano:
-                      3 heads, strides 8/16/32; qat/yoloxn.py) or mnv4n (MobileNetV4-conv-small-0.5
+                      3 heads, strides 8/16/32; qat/yoloxn.py), yoloxt (YOLOX-Tiny: width 0.375, dense
+                      3x3, T41-oriented; qat/yoloxn.py) or mnv4n (MobileNetV4-conv-small-0.5
                       backbone + YOLOX-Nano neck/heads; qat/mnv4.py; heavy on the T31's slow conv path)
     --init I          persondet / yolon: persondet (default: fine-tune Ingenic's weights; models stay
                       private) or, persondet only, scratch (random start, float pre-training then QAT).
-                      yoloxn: yolox (default: Megvii's Apache-2.0 COCO weights, float fine-tune then
-                      QAT) or scratch. mnv4n: mnv4 (default: timm's Apache-2.0 ImageNet backbone +
+                      yoloxn / yoloxt: yolox (default: Megvii's Apache-2.0 COCO weights, float fine-tune
+                      then QAT) or scratch. mnv4n: mnv4 (default: timm's Apache-2.0 ImageNet backbone +
                       YOLOX-Nano neck/heads) or scratch. scratch and yolox use no Ingenic weights, so the models can be
                       shared (yolox, mnv4: Apache-2.0). Default run name: full[-INIT][-ARCH].
     --min-box PX      leave boxes smaller than PX (sqrt(w*h) at 416x320) out of the loss (default 12, 0 = off)
@@ -43,7 +44,7 @@ Options:
     --distill T       learn from a teacher as well as from the labels (default none):
                       float      the run's own float network teaches the quantised one (QAT stage only;
                                  targets the accuracy lost when quantisation switches on)
-                      yolox_tiny | yolox_s | yolox_m | yolox_l  (yoloxn / mnv4n only)
+                      yolox_tiny | yolox_s | yolox_m | yolox_l  (yoloxn / yoloxt / mnv4n only)
                                  a bigger YOLOX as Megvii released it (SiLU, SPP; Apache-2.0) with our
                                  heads: first trained in float on our classes (teacher stage), then it
                                  teaches both the float stage and QAT. qat/teacher.py. GPU memory: see
@@ -491,7 +492,7 @@ def selftest(root, dev, force, init='persondet', arch='persondet'):
     from export import export
     from train import setup_exact_math, H as TH, W as TW, build_net, export_any
     setup_exact_math()
-    if arch in ('yoloxn', 'mnv4n'):                 # float start, BatchNorm folded, scales calibrated
+    if arch in ('yoloxn', 'yoloxt', 'mnv4n'):       # float start, BatchNorm folded, scales calibrated
         from train import float_start_net
         from calib import bn_stats, fold_bn, calibrate_acts
         net = float_start_net(arch, init, root).eval()
@@ -746,15 +747,15 @@ def main(a):
     if '--classes' in a:                        # read by qat/train.py at import: set it before that
         os.environ['THINGINO_AI_CLASSES'] = arg(a, '--classes', None)
     if '--input' in a:
-        if arch not in ('yoloxn', 'mnv4n'):
-            raise SystemExit('--input needs --arch yoloxn or mnv4n (persondet and yolon are fixed 416x320 graphs)')
+        if arch not in ('yoloxn', 'yoloxt', 'mnv4n'):
+            raise SystemExit('--input needs --arch yoloxn, yoloxt or mnv4n (persondet and yolon are fixed 416x320 graphs)')
         os.environ['THINGINO_AI_INPUT'] = arg(a, '--input', None)
     from train import ARCHS, needs_float_stage, CLASSES as selected
     CLASSES[:] = selected
     if arch not in ARCHS:
         raise SystemExit('--arch must be one of %s' % ', '.join(ARCHS))
-    if arch in ('yoloxn', 'mnv4n') and '--init' not in a:
-        init = {'yoloxn': 'yolox', 'mnv4n': 'mnv4'}[arch]
+    if arch in ('yoloxn', 'yoloxt', 'mnv4n') and '--init' not in a:
+        init = {'yoloxn': 'yolox', 'yoloxt': 'yolox', 'mnv4n': 'mnv4'}[arch]
     if init not in ARCHS[arch]:
         raise SystemExit('--arch %s takes --init %s' % (arch, ' or '.join(ARCHS[arch])))
     from teacher import SIZES as TEACHERS
@@ -762,8 +763,8 @@ def main(a):
         raise SystemExit('--distill must be none, float or one of %s' % ', '.join(TEACHERS))
     if distill == 'float' and not needs_float_stage(arch, init):
         raise SystemExit('--distill float needs a float stage (--init yolox, mnv4 or scratch)')
-    if distill in TEACHERS and arch not in ('yoloxn', 'mnv4n'):
-        raise SystemExit('--distill %s needs --arch yoloxn or mnv4n (3 heads, strides 8/16/32)' % distill)
+    if distill in TEACHERS and arch not in ('yoloxn', 'yoloxt', 'mnv4n'):
+        raise SystemExit('--distill %s needs --arch yoloxn, yoloxt or mnv4n (3 heads, strides 8/16/32)' % distill)
     name = arg(a, '--name', None) or (('quick' if quick else 'full') + ('-' + init if init != 'persondet' else '')
                                       + ('-' + arch if arch != 'persondet' else '')
                                       + ('-' + '-'.join(CLASSES) if CLASSES != LABEL_CLASSES else '')
@@ -777,7 +778,7 @@ def main(a):
     print('thingino-ai model build: ' + ' / '.join(CLASSES) + ', one model for T31 (JZDL) + T41 (NNA)%s' % ('  [QUICK smoke test]' if quick else ''))
     print('run %s, work dir %s, arch %s, start: %s' % (name, work, arch, {
         'scratch': 'from scratch (float pre-training, then QAT)',
-        'yolox': "Megvii's YOLOX-Nano COCO weights (Apache-2.0; float fine-tune, then QAT)",
+        'yolox': "Megvii's %s COCO weights (Apache-2.0; float fine-tune, then QAT)" % ('YOLOX-Tiny' if arch == 'yoloxt' else 'YOLOX-Nano'),
         'mnv4': "timm's MobileNetV4 + Megvii's YOLOX-Nano neck/heads (Apache-2.0; float fine-tune, then QAT)"}.get(init, "Ingenic's %s weights" % arch)))
 
     step(1, total, 'checking the machine')
@@ -791,12 +792,14 @@ def main(a):
     status.update(force=True, stage='check', device=dev, gpu=gpu, epochs=epochs, bs=bs, lr=lr)
 
     if init in ('yolox', 'mnv4'):
-        step(2, total, 'starting weights: %s (Apache-2.0)' % {'yolox': 'YOLOX-Nano (Megvii)',
+        yolox_name = 'YOLOX-Tiny' if arch == 'yoloxt' else 'YOLOX-Nano'
+        yolox_key = 'yolox_tiny' if arch == 'yoloxt' else 'yolox_nano'
+        step(2, total, 'starting weights: %s (Apache-2.0)' % {'yolox': '%s (Megvii)' % yolox_name,
                                                             'mnv4': 'MobileNetV4 (timm) + YOLOX-Nano neck/heads (Megvii)'}[init])
         sys.path.insert(0, os.path.join(HERE, 'data'))
         import fetch_pretrained
         pre = os.environ.setdefault('THINGINO_PRETRAINED', os.path.join(HERE, 'cache', 'pretrained'))
-        fetch_pretrained.main([pre, '--only', 'yolox_nano' if init == 'yolox' else 'mnv4_small_050,yolox_nano'])
+        fetch_pretrained.main([pre, '--only', yolox_key if init == 'yolox' else 'mnv4_small_050,yolox_nano'])
     elif init == 'scratch':
         step(2, total, 'starting weights: none (training from scratch)')
         print('  not needed: the model is trained from random weights on open data only')
@@ -931,7 +934,8 @@ def main(a):
         print('This model was trained from scratch on open data only (no Ingenic weights).')
     elif init in ('yolox', 'mnv4'):
         print('This model starts from Apache-2.0 weights (%s) and open data (no Ingenic weights).'
-              % ('Megvii YOLOX-Nano' if init == 'yolox' else 'timm MobileNetV4, Megvii YOLOX-Nano'))
+              % (('Megvii YOLOX-Tiny' if arch == 'yoloxt' else 'Megvii YOLOX-Nano') if init == 'yolox'
+                 else 'timm MobileNetV4, Megvii YOLOX-Nano'))
     else:
         print('Don\'t publish the models or the checkpoint: they are derived from Ingenic\'s %s weights.' % ('YOLOv5 sample' if arch == 'yolon' else 'persondet'))
 
