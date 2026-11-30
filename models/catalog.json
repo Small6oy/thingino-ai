@@ -401,6 +401,33 @@
     }
    },
    "alternates": []
+  },
+  {
+   "id": "t41-venus/detect-yoloxt-person-pet-vehicle-416x320/v1",
+   "name": "Person / pet / vehicle detector, open YOLOX-Tiny distilled from YOLOX-M (T41 NNA only, float-stage export, MSE calibration)",
+   "task": "detect",
+   "classes": [
+    "person",
+    "pet",
+    "vehicle"
+   ],
+   "status": "experimental",
+   "soc": [
+    "T41"
+   ],
+   "runtime": "venus",
+   "input": "416x320",
+   "file": "t41-venus/detect-yoloxt-person-pet-vehicle-416x320/v1/model.bin",
+   "bytes": 5062528,
+   "md5": "b99d46c9a35b78b5529f94ad959b8591",
+   "ap50": {
+    "t41_int8": {
+     "person": 0.646,
+     "pet": 0.875,
+     "vehicle": 0.639
+    }
+   },
+   "alternates": []
   }
  ]
 }
