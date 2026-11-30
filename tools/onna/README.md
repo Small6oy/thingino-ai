@@ -9,7 +9,7 @@ Layout and conventions follow [../ojzdl/](../ojzdl/README.md), the open T31 JZDL
 |---|---|
 | `nnacpu.h`, `nnacpu.c` | the CPU half: requant + 32-segment SiLU, head float, concat rescale, add (CPU reference of the NNA's QSUM), 5×5 maxpool, nearest ×2 |
 | `test_cpu.c` | runs every op of a `golden.py` dump (`GOLDEN_DUMP=dir golden.py …`) and compares bytes |
-| `onnaq.c`, `onnaqmain.c` | **the runner** for every venus `.bin` (`onnaqmain.c` = the command line around the `onnaq.c` library): `onnaq [-e cpu\|oracle\|nna] [-c] [-T] [-n N] model.bin - frame prefix` writes `prefix.<k>.f32` (the heads). The graph comes from the `.bin`'s own op list (`-`; a `.qgraph` is still read when given). The QSUM kind (the thingino-ai 416×320 detectors: the NNA requantizes; ReLU, depthwise 3×3, per-channel 1×1, 2×2 maxpool, ConvTranspose 2×2/2, concat, add; per-channel 1×1 chains folded into the conv or residual add before them, a ConvTranspose read only by a concat built by that concat) and the SiLU kind (Ingenic's yolov5n, 640×384 RGBA: 6×6 stem, SiLU requant, SPPF, nearest upsample, Normalize). `-e nna` pins to CPU0 and drives the real NNA; `-c` checks every engine conv against the CPU conv. It replaced `onnarun` (yolov5n with a text graph from `mkgraph.py`, and its loader `nnabin.c`), removed 2026-11-25 |
+| `onnaq.c`, `onnaqmain.c` | **the runner** for every venus `.bin` (`onnaqmain.c` = the command line around the `onnaq.c` library): `onnaq [-e cpu\|oracle\|nna] [-c] [-T] [-n N] model.bin - frame prefix` writes `prefix.<k>.f32` (the heads). The graph comes from the `.bin`'s own op list (`-`; a `.qgraph` is still read when given). The QSUM kind (the thingino-ai 416×320 detectors: the NNA requantizes; ReLU, depthwise 3×3, per-channel 1×1, 2×2 maxpool, ConvTranspose 2×2/2, concat, add; per-channel 1×1 chains folded into the conv or residual add before them, a ConvTranspose read only by a concat built by that concat) and the SiLU kind (Ingenic's yolov5n, 640×384 RGBA: 6×6 stem, SiLU requant, SPPF, nearest upsample, Normalize)), the QR kind (YOLOv5-shape models with ReLU / ReLU6: the SiLU kind's graph with the QSUM requant) and 3×3/2 RGB stems with float requant (andylee77's YOLOv5-s, YOLOX-Tiny `yoloxt`). `-e nna` pins to CPU0 and drives the real NNA; `-c` checks every engine conv against the CPU conv. It replaced `onnarun` (yolov5n with a text graph from `mkgraph.py`, and its loader `nnabin.c`), removed 2026-11-25 |
 | `onnaq.h` | onnaq as a library (`onnaq.c` has no `main`; the runner is `onnaqmain.c`, which includes it): `onnaq_open(bin, graph, nna)`, `onnaq_run(rgb)`, `onnaq_head(k, …)`, `onnaq_anchors(stride, …)`, `onnaq_close()`; errors return -1 with `onnaq_error()` instead of exiting. One model per process. raptor-hal's onna backend (`ONNA=1`, `src/hal_ivs_onna.c`) vendors it. The graph may carry `anchors <stride> w0 h0 w1 h1 w2 h2` lines (`mkgraphq.py --anchors`). |
 | `luttest.c` | the MXU3 256-entry byte table (`LUT256`: 4 × GSHUFVB) against a plain lookup; PASS under QEMU `-cpu XBurst2-MXU3.1` and on the v4 |
 | `nnaeng.h`, `nnaeng.c` | the NNA conv driver: our own tiling (one row of 8 output pixels per MAC, input window into F RAM, W re-encoded per 32-oc block), the 6×6 stem as 6-row strips with two MACs, sums via CPOC + 16 NNDRD. Runs through a backend |
@@ -39,6 +39,23 @@ make ORACLE=1 onnaq && ./onnaq -e oracle -c model.bin - input_rgba.raw out   # N
 make check-mips     # T41 build (xb v4) under user-mode QEMU -cpu XBurst2
 make check-vrq check-vadd MODEL=yolov5n_t41.bin   # MXU3 requant / add / rescale vs the scalar path
 ```
+
+Status, 2026-11-30 (ReLU YOLOv5 shapes and 3x3 stems, from raptor-hal#25):
+- Ported raptor-hal#25's onna commits (500a901, 2a89017, 150e346, 24a6b2a); `onnaq.c` is now
+  identical to raptor-hal 13856bc. What they add:
+  - `Normalize` factors found by the op's name (ReLU models have no SiLU table to hang them on).
+  - The QR kind: YOLOv5-shape graphs (6x6/2 stem on RGBA, SPPF, UpSample, Normalize) with ReLU /
+    ReLU6, requantized the QSUM way, `q = clamp(floor(((S << sh) + B) / T) + 128)`.
+  - Neck widths that are not multiples of 32: Normalize factor arrays checked on the real channels
+    plus zero padding; explicit `Concat` outputs as dense chunks.
+  - 3x3/2 RGB stems: PyTorch pads (1,1,1,1), a stem record with shift 0 = float requant
+    (`q = clamp(rint(f32(S + B) * F))`, on the NNA through the LUT read-back), and a QSUM conv after
+    an implicit concat reading W per input chunk.
+- Checked on the host (`-e cpu`) against the build before the port: yoloxn v1 / v2 / yoloxn3 and
+  yolov5n heads unchanged; the ReLU6 test models, andylee77's YOLOv5-s and `yoloxt-v1_t41.bin` now
+  load and run, byte-identical to raptor-hal 13856bc; `yoloxt` = the release reference pack's int8
+  heads (3 frames x 3 heads). On the v4 (raptor-hal 13856bc, same code): `yoloxt` 9/9 heads = the
+  pack, 76.7 ms best / 96.8 ms avg over 20 runs.
 
 Status, 2026-11-25 (onnaq, QSUM models):
 - All four thingino-ai model types run on `onnaq`: persondet (v1, v2), YOLO-N, YOLOX-Nano and MobileNetV4
