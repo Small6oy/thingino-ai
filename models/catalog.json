@@ -422,9 +422,14 @@
    "md5": "b99d46c9a35b78b5529f94ad959b8591",
    "ap50": {
     "t41_int8": {
-     "person": 0.646,
-     "pet": 0.875,
-     "vehicle": 0.639
+     "person": 0.649,
+     "pet": 0.824,
+     "vehicle": 0.607
+    },
+    "yoloxn3_t41_int8_same_frames": {
+     "person": 0.561,
+     "pet": 0.734,
+     "vehicle": 0.49
     }
    },
    "alternates": []
