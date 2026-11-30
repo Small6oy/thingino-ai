@@ -70,9 +70,9 @@ on T41 silicon. `build_model.py --t41-from float` does this (the T31 model still
 
 | Build | Val AP50 (P / Pet / V -> mean) | 600-val T41 int8 `mgkrun` AP50 (P / Pet / V -> mean) | T41 `.bin` | ONNA ops (folded) | Wyze Cam v4 NNA (`onnaq`) |
 |---|---|---|---|---|---|
-| `yoloxn3` (`yoloxn` QAT, current default) | 0.523 / 0.751 / 0.460 -> **0.578** (full val) | 0.561 / 0.734 / 0.490 -> **0.595** | 1.22 MB | — | 57.0 ms in `rvd` (53.3 ms net) |
+| `yoloxn3` (`yoloxn` QAT, T31 default; T41 default until 2026-11-30) | 0.523 / 0.751 / 0.460 -> **0.578** (full val) | 0.561 / 0.734 / 0.490 -> **0.595** | 1.22 MB | — | 57.0 ms in `rvd` (53.3 ms net) |
 | `yoloxt` QAT (`best.pt`, `clip='add'`) | 0.585 / 0.788 / 0.549 -> **0.641** (3k val) | 0.609 / 0.814 / 0.602 -> **0.675** | 5.1 MB | 330 (231) | 80.9 ms best / 147.3 ms avg |
-| **`yoloxt` float (`float_last.pt`, `clip=False`)** | 0.629 / 0.824 / 0.586 -> **0.680** (3k val) | 0.646 / 0.875 / 0.639 -> **0.720** | **4.9 MB** | **112 (9)** | **71.7 ms best / 88.8 ms avg** |
+| **`yoloxt` float (`float_last.pt`, `clip=False`), T41 default since 2026-11-30** | 0.629 / 0.824 / 0.586 -> **0.680** (3k val) | 0.646 / 0.875 / 0.639 -> **0.720** | **4.9 MB** | **112 (9)** | **71.7 ms best / 88.8 ms avg** |
 
 - **Exactness:** on T41 NNA silicon (`raptor-hal#25` `2a8f52b`, `ONNA=1`, `0 B` `nmem`), `onnaq` matches
   `mgkrun` byte-for-byte on all three heads for both `yoloxt` builds. The float `t41` export holds

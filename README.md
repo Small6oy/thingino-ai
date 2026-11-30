@@ -10,23 +10,30 @@ contributed back) and **mirrored** here as patches; see [camera/BRANCHES.md](cam
 
 ## Where it stands
 
-One open-weights **person / pet / vehicle** detector (`yoloxn3`: YOLOX-Nano distilled from YOLOX-M,
-416×320), trained once and running on both camera generations on our own MIT-licensed runtimes:
+Open-weights **person / pet / vehicle** detectors (416×320, distilled from YOLOX-M, same classes,
+anchors and decode) running on both camera generations on our own MIT-licensed runtimes: `yoloxn3`
+(YOLOX-Nano) on T31, and `yoloxt` (YOLOX-Tiny) as the T41 default since 2026-11-30 (`yoloxn3` stays
+the smaller, faster T41 option):
 
 | | T31 (e.g. Wyze Cam v3) | T41 (e.g. Wyze Cam v4, Noorio T110) |
 |---|---|---|
 | Runs on | CPU (MXU2), **ojzdl** (or Ingenic JZDL) | NNA (int8), **onna** (or Ingenic venus) |
-| Time per frame | ~131 ms in `rvd` (~93 ms for `persondet` v2) | ~57 ms on Wyze Cam v4 (~67 ms on Noorio T110) |
-| CPU at 1 fps | ~8.4 % for `persondet` (single core; not yet measured for `yoloxn3`) | ~4.8–5.1 % of 2 cores (~9.8–10.2 % of 1 core, whole `rvd`) |
-| Model file / memory | 0.86 MB (2.8 MB heap in `ojzdl`) | 1.22 MB (`0 B` `nmem`, ~13.0 MB `rvd` RSS in `onna`) |
+| Time per frame | ~131 ms in `rvd` (~93 ms for `persondet` v2) | ~96 ms in `rvd` on Wyze Cam v4 (`yoloxn3`: ~57 ms; ~67 ms on Noorio T110) |
+| CPU at 1 fps | ~8.4 % for `persondet` (single core; not yet measured for `yoloxn3`) | ~6.2 % of 2 cores, whole `rvd` (`yoloxn3`: ~4.8–5.1 %) |
+| Model file / memory | 0.86 MB (2.8 MB heap in `ojzdl`) | 5.06 MB (`0 B` `nmem`, ~18.5 MB `rvd` RSS in `onna`; `yoloxn3`: 1.22 MB, ~13.0 MB) |
 | Exactness on the camera | bit-identical to PyTorch and `libjzdl` | bit-identical to Ingenic's PC int8 executor and `venus` |
-| AP50 person / pet / vehicle | 0.523 / 0.751 / 0.460 (full val, mean 0.578) | 0.561 / 0.734 / 0.490 (int8, MSE calibration; `t31_exact` 0.561 / 0.735 / 0.499) |
+| AP50 person / pet / vehicle | 0.523 / 0.751 / 0.460 (full val, mean 0.578) | 0.649 / 0.824 / 0.607 (int8, mean 0.693; `yoloxn3` on the same 1,500 frames: 0.561 / 0.734 / 0.490, mean 0.595) |
 
 For comparison, Ingenic's stock `persondet` scores 0.250 on person only, and our first 3-class
 `persondet` v1 model scored 0.341 mean AP50 across the full validation set. Full catalog numbers are
 in [models/catalog.json](models/catalog.json).
 
-Live T41 1 fps numbers above were measured by a contributor
+Live T41 `yoloxt` numbers: contributor run for the `model-yoloxt-t41-v1` release (Wyze Cam v4, 1 fps,
+dual streams: 92.0 ms network, 3.4 ms resize, 0.2 ms decode, 6.2 % of 2 cores, 18.5 MiB RSS); on
+own-camera frames `yoloxt` scores person AP50 0.701 vs 0.455 for `yoloxn3`. See
+[docs/pretrained.md](docs/pretrained.md).
+
+Live T41 `yoloxn3` 1 fps numbers were measured by a contributor
 ([#94](https://github.com/Small6oy/thingino-ai/pull/94), recorded in [docs/done.md](docs/done.md))
 in `rvd` (`detect_interval_ms = 1000`, `ONNA=1`, dual streams active: 2560×1440 @ 15–18 fps +
 640×360 @ 15 fps) on both a Wyze Cam v4 (53.3 ms network, 3.5 ms resize, 0.2 ms decode, 4.8 % total
@@ -182,11 +189,12 @@ Changes go through pull requests.
 
 ## Status and roadmap
 
-Done: open-weights `yoloxn3` default detector (person / pet / vehicle, distilled from YOLOX-M,
-bit-exact T31 + MSE-calibrated T41 int8 export), open MIT runtimes for both SoCs (`ojzdl` for T31,
+Done: open-weights default detectors (person / pet / vehicle, distilled from YOLOX-M): `yoloxn3`
+(bit-exact T31 export) and the higher-capacity T41 `yoloxt` (MSE-calibrated int8, T41 default since
+2026-11-30), open MIT runtimes for both SoCs (`ojzdl` for T31,
 `onna` for T41 with `0 B` `nmem`), and live `rvd` integration on both camera generations (upstream
 `raptor-hal` PRs `#22`, `#25`, `#26`). Next: upstream merges, `rmd` / HomeKit / WebUI event wiring,
-stronger package and real-camera data, and T41-specific higher-capacity models. Roadmap and gates:
+stronger package and real-camera data. Roadmap and gates:
 [docs/tasks.md](docs/tasks.md).
 
 ## License
