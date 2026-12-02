@@ -11,6 +11,7 @@ every conv type; a plain C path for everything else. Notes, measurements and tod
 | `ojzdl_mxu2.c`, `ojzdl_mxu2.h` | MXU2 kernels (T31): 1×1, 1×1 + pool, depthwise (stride 1/2), first conv, head, pool, input, resize. Built by `make mips`; a layer outside a kernel's limits uses the C path. |
 | `mxu2.h` | MXU2 instruction encodings as `.word` macros (the toolchain has no MXU2 support), with the semantics the kernels rely on. |
 | `mxu2test.c` | Self-test of every MXU2 form used, against C models. Must print PASS under QEMU and on the camera. |
+| `headtest.c` | The head kernels (`ojzdl_head4x4_mxu2` and the older two) against C over every remainder path, then their timings. Must print PASS under QEMU and on the camera. |
 | `ojzdl_resize.c` | `ojzdl_resize_rgb` / `_rows`: bilinear resize identical to libjzdl's `jzdl::resize` for the camera sizes (640×360 → 416×320 / 320×416). |
 | `haltest.c` | Drives raptor-hal's `hal_jzdl_*` API on NV12 frames and prints every detection exactly, to compare the libjzdl and ojzdl backends (see docs/jzdl-runtime.md "Step 4"). |
 | `ojzdlrun.c` | Same CLI and `.f32` output as [`../jzdl/jzdlrun.cpp`](../jzdl/jzdlrun.cpp), plus `-n RUNS` and `-t` (per-layer times). `OJZDL_SIMD=0` forces the C path. |
