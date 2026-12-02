@@ -21,7 +21,7 @@ ojzdlrun: $(SRCS) $(HDRS)
 nv12test: nv12test.c ojzdl_resize.c $(HDRS)
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ nv12test.c ojzdl_resize.c -lm
 
-mips: ojzdlrun.mips mxu2test.mips nv12test.mips
+mips: ojzdlrun.mips mxu2test.mips nv12test.mips headtest.mips
 
 # T41 (XBurst2): the vertical pass on MXU3; runs on core 0 only (nv12test pins itself)
 XB4 ?= $(HOME)/xb/tf-v4/output/xb
@@ -37,10 +37,13 @@ nv12test.mips: nv12test.c ojzdl_resize.c ojzdl_mxu2.c $(HDRS)
 ojzdlrun.mips: $(SRCS) $(HDRS)
 	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DOJZDL_MXU2 -o $@ $(SRCS) -lm
 
+headtest.mips: headtest.c ojzdl_mxu2.c $(HDRS)
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DOJZDL_MXU2 -static -o $@ headtest.c ojzdl_mxu2.c -lm
+
 mxu2test.mips: mxu2test.c mxu2.h
 	$(MIPSCC) -O2 $(WARN) -march=mips32r2 -o $@ mxu2test.c
 
 clean:
-	rm -f ojzdlrun ojzdlrun.mips mxu2test.mips nv12test nv12test.mips nv12test.t41
+	rm -f ojzdlrun ojzdlrun.mips mxu2test.mips headtest.mips nv12test nv12test.mips nv12test.t41
 
 .PHONY: all mips t41 clean
