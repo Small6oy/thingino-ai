@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "ogx.h"
 
 #define TENSOR_SZ 96
@@ -30,8 +31,9 @@ struct otensor {
 	int32_t zp;
 	int32_t view_parent;
 	uint32_t view_ch_off, view_ps;
-	uint8_t *data;
-	long bytes;
+	uint8_t *data;		/* inside the arena */
+	long bytes, off;
+	int def, last;		/* liveness: the op that writes it (-1: the input) and the last op that reads it */
 };
 
 struct oop {
@@ -58,6 +60,10 @@ struct ogx {
 	struct otensor *t;
 	struct oop *op;
 	uint8_t *lut;		/* scratch NNA_SILU_LUT for a fused A_SILU conv on an engine without the MXU3 requant */
+	uint8_t *arena;		/* every tensor, placed at load by liveness (plan_arena) */
+	long arena_bytes, sum_bytes;
+	double *ms;		/* per op, summed over the runs, when timing is on */
+	int runs;
 	int32_t *S;		/* one sums buffer for every conv, sized to the largest */
 	long smax;
 };
@@ -72,12 +78,86 @@ static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v;
 static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 static float rdf(const uint8_t *p) { float v; memcpy(&v, p, 4); return v; }
 
+#define RND64(b) (((b) + 63) & ~63L)
+
+/* Place every tensor in one arena: two tensors may share bytes when their lifetimes [def, last] (op
+ * indices, inclusive: an op's input and output overlap, so they never alias) are disjoint. Model outputs
+ * live to the end of the run. Largest first, each at the lowest 64-aligned offset that clears every
+ * already placed tensor it overlaps in time. */
+static int plan_arena(struct ogx *m)
+{
+	int *ord = malloc(sizeof(int) * (size_t)m->nt);
+	long top = 0;
+
+	if (!ord)
+		return -1;
+	for (int i = 0; i < m->nt; i++) {
+		struct otensor *t = &m->t[i];
+
+		t->def = (t->flags & 1) ? -1 : m->no, t->last = (t->flags & 2) ? m->no : -1;
+		ord[i] = i;
+	}
+	for (int i = 0; i < m->no; i++) {
+		const struct oop *o = &m->op[i];
+		struct otensor *y = &m->t[o->out[0]];
+
+		if (y->def == m->no || y->def > i)
+			y->def = i;
+		for (uint32_t k = 0; k < o->nin; k++)
+			if (m->t[o->in[k]].last < i)
+				m->t[o->in[k]].last = i;
+	}
+	for (int i = 0; i < m->nt; i++) {
+		struct otensor *t = &m->t[i];
+
+		if (t->def == m->no)		/* never written (unused): a slot at op 0 */
+			t->def = 0;
+		if (t->last < t->def)
+			t->last = t->def;	/* written, never read */
+		m->sum_bytes += RND64(t->bytes);
+	}
+	for (int a = 1; a < m->nt; a++) {	/* insertion sort, bytes descending (stable) */
+		int v = ord[a], b = a;
+
+		while (b > 0 && m->t[ord[b - 1]].bytes < m->t[v].bytes)
+			ord[b] = ord[b - 1], b--;
+		ord[b] = v;
+	}
+	for (int a = 0; a < m->nt; a++) {
+		struct otensor *t = &m->t[ord[a]];
+		long off = 0;
+		int again = 1;
+
+		while (again) {		/* bump past every time-overlapping placed tensor that collides in space */
+			again = 0;
+			for (int b = 0; b < a; b++) {
+				const struct otensor *u = &m->t[ord[b]];
+
+				if (u->def > t->last || t->def > u->last)
+					continue;
+				if (off < u->off + RND64(u->bytes) && u->off < off + RND64(t->bytes))
+					off = u->off + RND64(u->bytes), again = 1;
+			}
+		}
+		t->off = off;
+		if (off + RND64(t->bytes) > top)
+			top = off + RND64(t->bytes);
+	}
+	free(ord);
+	m->arena_bytes = top;
+	if (posix_memalign((void **)&m->arena, 64, (size_t)(top ? top : 64)))
+		return -1;
+	memset(m->arena, 0, (size_t)top);
+	for (int i = 0; i < m->nt; i++)
+		m->t[i].data = m->arena + m->t[i].off;
+	return 0;
+}
+
 void ogx_free(struct ogx *m)
 {
 	if (!m)
 		return;
-	for (int i = 0; i < m->nt; i++)
-		free(m->t[i].data);
+	free(m->arena), free(m->ms);
 	free(m->S), free(m->lut);
 #ifdef ONNA_MXU3
 	for (int i = 0; i < m->no; i++)
@@ -128,9 +208,6 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 		t->bytes = t->dtype == 3 ? 4 : 1;	/* sized by dtype */
 		for (uint32_t k = 0; k < t->rank; k++)
 			t->bytes *= t->dims[k];
-		if (posix_memalign((void **)&t->data, 64, (size_t)t->bytes))
-			ERR("out of memory");
-		memset(t->data, 0, (size_t)t->bytes);
 	}
 	for (int i = 0; i < m->no; i++) {
 		const uint8_t *p = f + oo + (uint64_t)i * OP_SZ;
@@ -197,6 +274,8 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 			ERR("op %d: type %u", i, o->type);
 		}
 	}
+	if (plan_arena(m))
+		ERR("out of memory");
 	if (!(m->lut = malloc(NNA_SILU_LUT)))
 		ERR("out of memory");
 	if (m->smax && !(m->S = malloc(sizeof(int32_t) * (size_t)m->smax)))
@@ -344,7 +423,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	if (C != (int)o->ic || want != y->bytes || OH != dimh(y) || OW != dimw(y))
 		BAD("conv shape: C %d vs ic %u, out %dx%d vs %dx%d, %ld vs %ld bytes", C, o->ic, OH, OW, dimh(y), dimw(y),
 		    want, y->bytes);
-	if (be && !(o->oc & 15) && !fused_rq(m, o, be, y, &rq)) {
+	if (be && !fused_rq(m, o, be, y, &rq)) {
 		/* fused: the engine requantizes as it reads the sums back (y is written by nna_conv) */
 		if (nna_conv(be, x->data, H, W, C, C, &o->nd, NULL, &rq, &oh, &ow) || oh != OH || ow != OW)
 			BAD("nna_conv (fused) failed (%dx%d in)", H, W);
@@ -452,6 +531,32 @@ static int run_copy(struct ogx *m, int i)
 	return 0;
 }
 
+static double now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+int ogx_timing(struct ogx *m, int on)
+{
+	free(m->ms);
+	m->ms = on ? calloc((size_t)m->no, sizeof(double)) : NULL;
+	m->runs = 0;
+	return on && !m->ms ? -1 : 0;
+}
+
+int ogx_nops(const struct ogx *m) { return m->no; }
+
+double ogx_op_info(const struct ogx *m, int i, int *type, int *act, int *oc)
+{
+	*type = (int)m->op[i].type, *act = (int)m->op[i].act, *oc = (int)m->op[i].oc;
+	return m->ms && m->runs ? m->ms[i] / m->runs : 0;
+}
+
+void ogx_arena_info(const struct ogx *m, long *arena, long *sum) { *arena = m->arena_bytes, *sum = m->sum_bytes; }
+
 int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check)
 {
 	for (int t = 0; t < m->nt; t++)
@@ -459,9 +564,15 @@ int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check
 			memcpy(m->t[t].data, in, (size_t)m->t[t].bytes);
 			break;
 		}
-	for (int i = 0; i < m->no; i++)
+	for (int i = 0; i < m->no; i++) {
+		double t0 = m->ms ? now_ms() : 0;
+
 		if ((m->op[i].type == T_CONV ? run_conv(m, i, be, check) : run_copy(m, i)))
 			return -1;
+		if (m->ms)
+			m->ms[i] += now_ms() - t0;
+	}
+	m->runs += m->ms != NULL;
 	return 0;
 }
 

@@ -360,7 +360,7 @@ static void read_sums(const struct nna_be *be, int32_t *S, const struct nna_rq *
 		}
 #endif
 		for (int h = 0; h < 2; h++) {
-			int oc0 = 32 * ob + 16 * h;
+			int oc0 = 32 * ob + 16 * h, nc = noc - oc0 < 16 ? noc - oc0 : 16;
 
 			if (oc0 >= noc)
 				continue;
@@ -375,7 +375,7 @@ static void read_sums(const struct nna_be *be, int32_t *S, const struct nna_rq *
 				if (ox >= OW || y >= OH)
 					continue;
 				o = rq->q + ((long)y * OW + ox) * ps + oc0;
-				for (int c = 0; c < 16; c++) {
+				for (int c = 0; c < nc; c++) {
 					int32_t tv = tq[p][c];
 
 					tv = tv < 0 ? -1 : tv > 32767 ? 32767 : tv;

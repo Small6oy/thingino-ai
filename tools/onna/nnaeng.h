@@ -50,7 +50,7 @@ struct nna_rq {
 };
 
 /* one conv on the NNA: in = HWC uint8 codes (C channels, ps bytes per pixel: C, or 32 for C = 16). With rq == NULL the int32 sums go to
- * S (OH x OW x oc); with rq (oc a multiple of 16) they are requantized straight into rq->q.
+ * S (OH x OW x oc); with rq they are requantized straight into rq->q.
  * 0 on success, -1 if the layer does not fit this tiling (message on stderr). */
 int nna_conv(const struct nna_be *be, const uint8_t *in, int H, int W, int C, int ps,
 	     const struct nna_node *nd, int32_t *S, const struct nna_rq *rq, int *oh, int *ow);

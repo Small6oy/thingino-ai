@@ -27,4 +27,12 @@ int ogx_is_output(const struct ogx *m, int t);	/* tensor flag bit 1: a model out
 /* run the model. in: the input tensor's bytes (HWC). be NULL: the CPU reference conv. check != 0:
  * with a backend, also run the CPU conv and compare the sums. 0 on success. */
 int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check);
+
+/* per-op timing (ogx -T): ogx_timing(m, 1) starts it (and clears the sums); ogx_op_info gives op i's
+ * type, act, oc and its mean ms over the timed runs. ogx_arena_info: the planned arena, and what one
+ * buffer per tensor would have taken. */
+int ogx_timing(struct ogx *m, int on);
+int ogx_nops(const struct ogx *m);
+double ogx_op_info(const struct ogx *m, int i, int *type, int *act, int *oc);
+void ogx_arena_info(const struct ogx *m, long *arena, long *sum);
 #endif
