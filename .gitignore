@@ -26,3 +26,6 @@ models/**/*.bin
 models/**/*.onnx
 models/**/*.mgk
 models/**/*.pt
+tools/onna/ogx
+tools/onna/oracle/nnaoracle.c
+tools/onna/oracle/nnaoracle.o

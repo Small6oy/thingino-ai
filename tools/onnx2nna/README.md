@@ -58,3 +58,17 @@ Results (synthetic 320x320 images):
 Oracle caveat: `tools/onna/oracle/prelude.h` lacks `port_phase[2]` that newer QEMU `ingenic-nna.c`
 has; this session built the oracle from a patched copy of the prelude outside the repo.
 Not done: MXU3 requant (`nna_vrq`) on the device, multi-layer calibration on real images.
+
+## M1 blocks: yolov9-t through model.4 (44 ops: Conv+SiLU, Slice, Concat, AvgPool 2x2/1, Add)
+`convert.py` is now a graph pass (fuses Conv->Sigmoid->Mul, `--until TENSOR` cuts the graph, an
+unsupported op inside the cut is an error naming it). Verified, CPU engine and `-e oracle -c`, all
+bit-exact vs the golden (0 bytes differ): the ELAN block (Slice x2, 3x3 convs, 4-input Concat), the
+AvgPool 2x2/stride 1 (160 -> 159 -> 79x79) feeding a 3x3/2 conv on an odd size, and model.4 with its
+nested CSP blocks and four Adds.
+Per-layer check (each conv fed the dequantized golden input vs a float conv with the SAME quantized
+weights): worst 1.0 LSB, so converter + kernel + table + requant are right. The larger errors (up to
+6 LSB per layer, ~23 LSB end to end by model.4) are int8 WEIGHT quantization on layers with outlier
+weights (per-channel max/mean up to 22), plus rare pixels above the synthetic calibration range.
+Both are accuracy-track items (real calibration images, percentile/clipped weight scales, QAT).
+Not yet: MaxPool 5x5, Resize, grouped head convs, DFL decode, float head output (the loader still
+rejects non-u8 tensors), multi-output save, the 6 `group=4` head convs.

@@ -26,8 +26,14 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
 ## Op record (128 B)
 `u32 type; u32 act; u32 nin; i32 in[4]; u32 nout; i32 out[2];
  u32 kh, kw, stride, pad; i32 padval; u32 groups; u32 oc, ic;
- i32 w_blob, b_blob, fl_blob, tab_blob; u32 reserved[...]` (zero-filled to 128 B)
-- type: 1 Conv (M1). act: 0 none, 1 relu, 3 silu, 4 head (float32 output = f32(S + B) * Fl).
+ i32 w_blob, b_blob, fl_blob, tab_blob; i32 attr[4]` (at byte 88; zero-filled to 128 B)
+- type: 1 Conv, 2 Slice (channels attr[0] .. attr[0]+attr[1]), 3 Concat (channel axis, <= 4 inputs),
+  4 AvgPool (kh x kw, stride, no pad: q = (sum + n/2) / n, integer, round half up), 5 Add
+  (attr = wA, wB, B, T: the NNA's QSUM add, `out = clip(floor((64 (wA a + wB b) + B) / T) + 128)`,
+  wA = rint(255 sa / smax), wB likewise, T = rint(64 255 s_out / smax), B = T/2 - 8192 (wA + wB);
+  `nna_add_ref`). Slice/Concat/AvgPool are byte/integer ops: their input and output tensors
+  **share one scale and zero point** (the converter unifies them with a union-find over tensors,
+  and producers quantize straight to the class scale), so there is no rescale op. act: 0 none, 1 relu, 3 silu, 4 head (float32 output = f32(S + B) * Fl).
 - Conv weights blob: int8 `[ky][kx][oc][ic]`; depthwise (`groups == oc == ic`) `[ky][kx][oc]`.
   Symmetric per-output-channel, w in [-127, 127].
 - Requant, in the form the kernels consume (`tools/onna/nnacpu.c`): `B` int32[oc], `Fl` f32[oc],

@@ -11,6 +11,11 @@
 
 #define TENSOR_SZ 96
 #define OP_SZ 128
+#define T_CONV 1
+#define T_SLICE 2
+#define T_CONCAT 3
+#define T_AVGPOOL 4
+#define T_ADD 5
 #define A_SILU 3
 #define A_HEAD 4
 
@@ -32,12 +37,12 @@ struct oop {
 	uint32_t kh, kw, stride, pad;
 	int32_t padval;
 	uint32_t groups, oc, ic;
+	int32_t attr[4];
 	const int8_t *w;
 	const int32_t *B;
 	const float *Fl;
 	struct nna_silu tb;
 	struct nna_node nd;
-	int32_t *S;
 };
 
 struct ogx {
@@ -45,7 +50,11 @@ struct ogx {
 	int nt, no;
 	struct otensor *t;
 	struct oop *op;
+	int32_t *S;		/* one sums buffer for every conv, sized to the largest */
+	long smax;
 };
+
+static long tpx(const struct otensor *t) { return (long)t->dims[t->rank - 3] * (long)t->dims[t->rank - 2]; }
 
 static int next_rec;			/* nnaeng's W cache is keyed by rec: unique over all models */
 
@@ -61,8 +70,7 @@ void ogx_free(struct ogx *m)
 		return;
 	for (int i = 0; i < m->nt; i++)
 		free(m->t[i].data);
-	for (int i = 0; i < m->no; i++)
-		free(m->op[i].S);
+	free(m->S);
 	free(m->t), free(m->op), free(m->buf);
 	free(m);
 }
@@ -140,21 +148,36 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 				bp[k] = f + off;
 			}
 		}
-		if (o->type != 1 || o->nin != 1 || o->nout != 1 || (o->act != A_SILU && o->act != A_HEAD))
-			ERR("op %d: type %u act %u (M1: Conv + SiLU/head)", i, o->type, o->act);
-		if (o->in[0] < 0 || o->in[0] >= m->nt || o->out[0] < 0 || o->out[0] >= m->nt)
-			ERR("op %d: tensor index", i);
-		if (o->groups != 1 || !bp[0] || !bp[1] || !bp[2] || (o->act == A_SILU && !bp[3]))
-			ERR("op %d: groups %u or missing blobs (M1: dense)", i, o->groups);
-		o->w = bp[0], o->B = bp[1], o->Fl = bp[2];
-		if (o->act == A_SILU)
-			nna_silu_load(&o->tb, bp[3]);
-		if (next_rec >= NNA_MAXREC)
-			ERR("more than %d convs in the process (nnaeng's W cache)", NNA_MAXREC);
-		o->nd = (struct nna_node){ .rec = next_rec++, .oc = (int)o->oc, .ic = (int)o->ic, .kh = (int)o->kh,
-					   .kw = (int)o->kw, .stride = (int)o->stride, .pad = (int)o->pad,
-					   .padval = o->padval, .dw = 0, .wq = (int8_t *)(uintptr_t)o->w };
+		for (int k = 0; k < 4; k++)
+			o->attr[k] = (int32_t)rd32(p + 88 + 4 * k);
+		if (o->nin < 1 || o->nin > 4 || o->nout != 1 || o->out[0] < 0 || o->out[0] >= m->nt)
+			ERR("op %d: %u inputs, %u outputs", i, o->nin, o->nout);
+		for (uint32_t k = 0; k < o->nin; k++)
+			if (o->in[k] < 0 || o->in[k] >= m->nt)
+				ERR("op %d: tensor index", i);
+		if (o->type == T_CONV) {
+			if (o->nin != 1 || (o->act != A_SILU && o->act != A_HEAD))
+				ERR("op %d: conv act %u (M1: SiLU/head)", i, o->act);
+			if (o->groups != 1 || !bp[0] || !bp[1] || !bp[2] || (o->act == A_SILU && !bp[3]))
+				ERR("op %d: groups %u or missing blobs (M1: dense)", i, o->groups);
+			o->w = bp[0], o->B = bp[1], o->Fl = bp[2];
+			if (o->act == A_SILU)
+				nna_silu_load(&o->tb, bp[3]);
+			if (next_rec >= NNA_MAXREC)
+				ERR("more than %d convs in the process (nnaeng's W cache)", NNA_MAXREC);
+			o->nd = (struct nna_node){ .rec = next_rec++, .oc = (int)o->oc, .ic = (int)o->ic, .kh = (int)o->kh,
+						   .kw = (int)o->kw, .stride = (int)o->stride, .pad = (int)o->pad,
+						   .padval = o->padval, .dw = 0, .wq = (int8_t *)(uintptr_t)o->w };
+			long ns = tpx(&m->t[o->out[0]]) * (long)o->oc;
+
+			if (ns > m->smax)
+				m->smax = ns;
+		} else if (o->type != T_SLICE && o->type != T_CONCAT && o->type != T_AVGPOOL && o->type != T_ADD) {
+			ERR("op %d: type %u", i, o->type);
+		}
 	}
+	if (m->smax && !(m->S = malloc(sizeof(int32_t) * (size_t)m->smax)))
+		ERR("out of memory");
 	return m;
 fail:
 	ogx_free(m);
@@ -197,57 +220,121 @@ static void conv_cpu(const struct oop *o, const uint8_t *in, int H, int W, int p
 		}
 }
 
-int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check)
+static int dimh(const struct otensor *t) { return (int)t->dims[t->rank - 3]; }
+static int dimw(const struct otensor *t) { return (int)t->dims[t->rank - 2]; }
+static int dimc(const struct otensor *t) { return (int)t->dims[t->rank - 1]; }
+
+#define BAD(fmt, ...) do { fprintf(stderr, "ogx: op %d: " fmt "\n", i, __VA_ARGS__); return -1; } while (0)
+
+static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 {
-	int first = 1;
+	struct oop *o = &m->op[i];
+	struct otensor *x = &m->t[o->in[0]], *y = &m->t[o->out[0]];
+	int H = dimh(x), W = dimw(x), C = dimc(x);
+	int OH = (H + 2 * (int)o->pad - (int)o->kh) / (int)o->stride + 1;
+	int OW = (W + 2 * (int)o->pad - (int)o->kw) / (int)o->stride + 1;
+	long npx = (long)OH * OW, want = npx * (long)o->oc * (o->act == A_HEAD ? 4 : 1);
+	int oh, ow;
 
-	for (int i = 0; i < m->no; i++) {
-		struct oop *o = &m->op[i];
-		struct otensor *x = &m->t[o->in[0]], *y = &m->t[o->out[0]];
-		int H = (int)x->dims[x->rank - 3], W = (int)x->dims[x->rank - 2], C = (int)x->dims[x->rank - 1];
-		int OH = (H + 2 * (int)o->pad - (int)o->kh) / (int)o->stride + 1;
-		int OW = (W + 2 * (int)o->pad - (int)o->kw) / (int)o->stride + 1;
-		long npx = (long)OH * OW;
-		int oh, ow;
+	if (C != (int)o->ic || want != y->bytes || OH != dimh(y) || OW != dimw(y))
+		BAD("conv shape: C %d vs ic %u, out %dx%d vs %dx%d, %ld vs %ld bytes", C, o->ic, OH, OW, dimh(y), dimw(y),
+		    want, y->bytes);
+	if (be) {
+		if (nna_conv(be, x->data, H, W, C, C, &o->nd, m->S, NULL, &oh, &ow) || oh != OH || ow != OW)
+			BAD("nna_conv failed (%dx%d in)", H, W);
+		if (check) {
+			int32_t *ref = malloc(sizeof(int32_t) * (size_t)(npx * o->oc));
+			long bad = 0;
 
-		long want = npx * (long)o->oc * (o->act == A_HEAD ? 4 : 1);
-
-		if (C != (int)o->ic || want != y->bytes) {
-			fprintf(stderr, "ogx: op %d: shape mismatch (C %d vs ic %u, out %ld vs %ld bytes)\n", i, C, o->ic,
-				want, y->bytes);
-			return -1;
-		}
-		if (first && (x->flags & 1))
-			memcpy(x->data, in, (size_t)x->bytes);
-		first = 0;
-		if (!o->S && !(o->S = malloc(sizeof(int32_t) * (size_t)(npx * o->oc))))
-			return -1;
-		if (be) {
-			if (nna_conv(be, x->data, H, W, C, C, &o->nd, o->S, NULL, &oh, &ow) || oh != OH || ow != OW) {
-				fprintf(stderr, "ogx: op %d: nna_conv failed\n", i);
+			if (!ref)
 				return -1;
-			}
-			if (check) {
-				int32_t *ref = malloc(sizeof(int32_t) * (size_t)(npx * o->oc));
-				long bad = 0;
-
-				if (!ref)
-					return -1;
-				conv_cpu(o, x->data, H, W, C, ref);
-				for (long k = 0; k < npx * (long)o->oc; k++)
-					bad += ref[k] != o->S[k];
-				free(ref);
-				fprintf(stderr, "ogx: op %d: engine sums vs CPU: %ld of %ld differ\n", i, bad, npx * (long)o->oc);
-				if (bad)
-					return -1;
-			}
-		} else {
-			conv_cpu(o, x->data, H, W, C, o->S);
+			conv_cpu(o, x->data, H, W, C, ref);
+			for (long k = 0; k < npx * (long)o->oc; k++)
+				bad += ref[k] != m->S[k];
+			free(ref);
+			fprintf(stderr, "ogx: op %d: conv %dx%d/%u %d->%u (%dx%d): engine sums vs CPU: %ld of %ld differ\n", i,
+				o->kh, o->kw, o->stride, C, o->oc, H, W, bad, npx * (long)o->oc);
+			if (bad)
+				return -1;
 		}
-		if (o->act == A_SILU)
-			nna_requant_silu(o->S, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, y->data);
-		else
-			nna_head(o->S, (int)npx, (int)o->oc, o->B, o->Fl, (float *)(void *)y->data);
+	} else {
+		conv_cpu(o, x->data, H, W, C, m->S);
+	}
+	if (o->act == A_SILU)
+		nna_requant_silu(m->S, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, y->data);
+	else
+		nna_head(m->S, (int)npx, (int)o->oc, o->B, o->Fl, (float *)(void *)y->data);
+	return 0;
+}
+
+static int run_copy(struct ogx *m, int i)
+{
+	struct oop *o = &m->op[i];
+	struct otensor *y = &m->t[o->out[0]];
+	long npx = tpx(y);
+	int YC = dimc(y);
+
+	if (o->type == T_SLICE) {
+		const struct otensor *x = &m->t[o->in[0]];
+		int XC = dimc(x);
+
+		if (tpx(x) != npx || o->attr[0] < 0 || o->attr[1] != YC || o->attr[0] + o->attr[1] > XC)
+			BAD("slice %d+%d of %d channels into %d", o->attr[0], o->attr[1], XC, YC);
+		for (long p = 0; p < npx; p++)
+			memcpy(y->data + p * YC, x->data + p * XC + o->attr[0], (size_t)YC);
+	} else if (o->type == T_CONCAT) {
+		int off = 0;
+
+		for (uint32_t k = 0; k < o->nin; k++) {
+			const struct otensor *x = &m->t[o->in[k]];
+			int XC = dimc(x);
+
+			if (tpx(x) != npx || off + XC > YC)
+				BAD("concat input %u (%d channels at %d of %d)", k, XC, off, YC);
+			for (long p = 0; p < npx; p++)
+				memcpy(y->data + p * YC + off, x->data + p * XC, (size_t)XC);
+			off += XC;
+		}
+		if (off != YC)
+			BAD("concat channels %d vs %d", off, YC);
+	} else if (o->type == T_ADD) {		/* the NNA's QSUM add; attr = wA, wB, B, T */
+		const struct otensor *a = &m->t[o->in[0]], *b = &m->t[o->in[1]];
+
+		if (o->nin != 2 || a->bytes != y->bytes || b->bytes != y->bytes || o->attr[3] <= 0)
+			BAD("add: %ld, %ld -> %ld bytes, T %d", a->bytes, b->bytes, y->bytes, o->attr[3]);
+		nna_add_ref(a->data, b->data, (int)y->bytes, o->attr[0], o->attr[1], o->attr[2], o->attr[3], y->data);
+	} else {			/* average pool, no padding: q = (sum + n/2) / n, integer */
+		const struct otensor *x = &m->t[o->in[0]];
+		int H = dimh(x), W = dimw(x), C = dimc(x), k = (int)o->kh, s = (int)o->stride;
+		int OH = (H - k) / s + 1, OW = (W - (int)o->kw) / s + 1, n = k * (int)o->kw;
+
+		if (o->pad || OH != dimh(y) || OW != dimw(y) || C != YC)
+			BAD("avgpool %dx%d s%d: %dx%d -> %dx%d", k, o->kw, s, H, W, dimh(y), dimw(y));
+		for (int oy = 0; oy < OH; oy++)
+			for (int ox = 0; ox < OW; ox++)
+				for (int c = 0; c < C; c++) {
+					int sum = n / 2;
+
+					for (int ky = 0; ky < k; ky++)
+						for (int kx = 0; kx < (int)o->kw; kx++)
+							sum += x->data[(((long)oy * s + ky) * W + ox * s + kx) * C + c];
+					y->data[((long)oy * OW + ox) * C + c] = (uint8_t)(sum / n);
+				}
 	}
 	return 0;
 }
+
+int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check)
+{
+	for (int t = 0; t < m->nt; t++)
+		if (m->t[t].flags & 1) {
+			memcpy(m->t[t].data, in, (size_t)m->t[t].bytes);
+			break;
+		}
+	for (int i = 0; i < m->no; i++)
+		if ((m->op[i].type == T_CONV ? run_conv(m, i, be, check) : run_copy(m, i)))
+			return -1;
+	return 0;
+}
+
+int ogx_is_output(const struct ogx *m, int t) { return m->t[t].flags & 2; }

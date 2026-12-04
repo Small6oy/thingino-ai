@@ -15,18 +15,20 @@ if '-e' in args:
 model, exe, imgs = args[0], args[1], args[2:]
 m = ogx.read(model)
 h, w, c = m.tensors[0].dims[1:]
-last = len(m.tensors) - 1
+outs = [i for i, t in enumerate(m.tensors) if t.flags & 2]
 for p in imgs:
     img = np.fromfile(p, np.uint8).reshape(h, w, c)
-    gold = ogx.run(m, {0: img})[last]
+    gold = ogx.run(m, {0: img})
     out = tempfile.mktemp()
     cmd = [exe, '-e', eng] + (['-c'] if eng != 'cpu' else []) + [model, p, out]
     r = subprocess.run(cmd, capture_output=True, text=True)
     sys.stderr.write(r.stderr)
     assert r.returncode == 0, r.returncode
-    q = np.fromfile(out, np.uint8).reshape(gold.shape)
-    os.unlink(out)
-    nbad = int((q != gold).sum())
-    print(f'{os.path.basename(p)}: {eng} vs golden: {nbad} of {q.size} differ')
-    assert nbad == 0
+    for t in outs:
+        d = m.tensors[t].dims[1:]
+        q = np.fromfile(f'{out}.{t}', np.uint8).reshape(d)
+        os.unlink(f'{out}.{t}')
+        nbad = int((q != gold[t]).sum())
+        print(f'{os.path.basename(p)} {m.tensors[t].name}: {eng} vs golden: {nbad} of {q.size} differ')
+        assert nbad == 0
 print('ok')

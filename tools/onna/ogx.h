@@ -22,6 +22,7 @@ int ogx_ntensors(const struct ogx *m);
 /* tensor info: dims (rank 3/4 NHWC -> h, w, c) and size in bytes */
 long ogx_tensor_bytes(const struct ogx *m, int t);
 const uint8_t *ogx_tensor(const struct ogx *m, int t);
+int ogx_is_output(const struct ogx *m, int t);	/* tensor flag bit 1: a model output */
 
 /* run the model. in: the input tensor's bytes (HWC). be NULL: the CPU reference conv. check != 0:
  * with a backend, also run the CPU conv and compare the sums. 0 on success. */

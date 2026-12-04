@@ -12,7 +12,7 @@ import numpy as np
 import silu_table as st
 
 U8, I8, I32, F32, F16 = range(5)
-T_CONV = 1
+T_CONV, T_SLICE, T_CONCAT, T_AVGPOOL, T_ADD = 1, 2, 3, 4, 5
 A_NONE, A_RELU, A_SILU, A_HEAD = 0, 1, 3, 4
 TENSOR_SZ, OP_SZ = 96, 128
 
@@ -26,7 +26,7 @@ class Tensor:
 class Op:
     def __init__(self, **k):
         d = dict(type=T_CONV, act=A_NONE, inp=[], out=[], kh=1, kw=1, stride=1, pad=0, padval=128,
-                 groups=1, oc=0, ic=0, w=None, B=None, Fl=None, table=None)
+                 groups=1, oc=0, ic=0, w=None, B=None, Fl=None, table=None, attr=[0, 0, 0, 0])
         d.update(k)
         self.__dict__.update(d)
 
@@ -56,6 +56,7 @@ def write(m, path):
         r = struct.pack('<III4iI2i', o.type, o.act, len(o.inp), *inp, len(o.out), *out)
         r += struct.pack('<IIIIiIII4i', o.kh, o.kw, o.stride, o.pad, o.padval, o.groups, o.oc, o.ic,
                          wb, bb, fb, tb)
+        r += struct.pack('<4i', *o.attr)
         ops += r.ljust(OP_SZ, b'\0')
     ts = b''
     for t in m.tensors:
@@ -95,7 +96,8 @@ def read(path):
         base = off_o + OP_SZ * i
         ty, act, nin, i0, i1, i2, i3, nout, o0, o1 = struct.unpack_from('<III4iI2i', b, base)
         kh, kw, s, p, pv, g, oc, ic, wb, bb, fb, tb = struct.unpack_from('<IIIIiIII4i', b, base + 40)
-        m.ops.append(Op(type=ty, act=act, inp=[i0, i1, i2, i3][:nin], out=[o0, o1][:nout], kh=kh, kw=kw,
+        attr = list(struct.unpack_from('<4i', b, base + 88))
+        m.ops.append(Op(attr=attr, type=ty, act=act, inp=[i0, i1, i2, i3][:nin], out=[o0, o1][:nout], kh=kh, kw=kw,
                         stride=s, pad=p, padval=pv, groups=g, oc=oc, ic=ic, w=blob(wb, np.int8),
                         B=blob(bb, '<i4'), Fl=blob(fb, '<f4'), table=blob(tb, '<i2')))
     return m
@@ -120,13 +122,34 @@ def run(m, inputs):
     """inputs: {tensor index: uint8 HWC array}; returns {tensor index: array} for all tensors"""
     v = dict(inputs)
     for o in m.ops:
-        assert o.type == T_CONV and o.act in (A_SILU, A_HEAD)
-        S = conv_int(v[o.inp[0]], o.w, o)
-        if o.act == A_SILU:
-            tb = o.table.astype(np.int16)
-            dy = np.concatenate([tb[0:32:2], tb[1:32:2]])
-            y = np.concatenate([tb[32::2], tb[33::2]])
-            v[o.out[0]] = st.kernel(S, o.B.astype(np.int64), o.Fl, dy, y).astype(np.uint8)
+        if o.type == T_CONV:
+            assert o.act in (A_SILU, A_HEAD)
+            S = conv_int(v[o.inp[0]], o.w, o)
+            if o.act == A_SILU:
+                tb = o.table.astype(np.int16)
+                dy = np.concatenate([tb[0:32:2], tb[1:32:2]])
+                y = np.concatenate([tb[32::2], tb[33::2]])
+                v[o.out[0]] = st.kernel(S, o.B.astype(np.int64), o.Fl, dy, y).astype(np.uint8)
+            else:
+                v[o.out[0]] = ((S + o.B).astype(np.float32) * o.Fl).astype(np.float32)
+        elif o.type == T_SLICE:
+            v[o.out[0]] = v[o.inp[0]][:, :, o.attr[0]:o.attr[0] + o.attr[1]].copy()
+        elif o.type == T_CONCAT:
+            v[o.out[0]] = np.concatenate([v[i] for i in o.inp], axis=2)
+        elif o.type == T_AVGPOOL:       # q = (sum + n/2) // n : round half up, integer
+            x = v[o.inp[0]].astype(np.int64)
+            H, W, C = x.shape
+            OH, OW = (H - o.kh) // o.stride + 1, (W - o.kw) // o.stride + 1
+            acc = np.zeros((OH, OW, C), np.int64)
+            for ky in range(o.kh):
+                for kx in range(o.kw):
+                    acc += x[ky:ky + o.stride * OH:o.stride, kx:kx + o.stride * OW:o.stride]
+            n = o.kh * o.kw
+            v[o.out[0]] = ((acc + n // 2) // n).astype(np.uint8)
+        elif o.type == T_ADD:           # the NNA's QSUM add (nna_add_ref); attr = wA, wB, B, T
+            wa, wb, B, T = o.attr
+            a, b = v[o.inp[0]].astype(np.int64), v[o.inp[1]].astype(np.int64)
+            v[o.out[0]] = np.clip((64 * (wa * a + wb * b) + B) // T + 128, 0, 255).astype(np.uint8)
         else:
-            v[o.out[0]] = ((S + o.B).astype(np.float32) * o.Fl).astype(np.float32)
+            raise ValueError(o.type)
     return v

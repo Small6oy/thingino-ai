@@ -1,6 +1,6 @@
 /*
- * ogx command line: ogx [-e cpu|oracle] [-c] model.ogx input.raw out.bin
- * input.raw = the model's input tensor bytes (HWC); out.bin = its last tensor's bytes.
+ * ogx command line: ogx [-e cpu|oracle] [-c] model.ogx input.raw out
+ * input.raw = the model's input tensor bytes (HWC); every output tensor t is written to out.<t>.
  *
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
@@ -42,7 +42,7 @@ int main(int argc, char **argv)
 		else
 			break;
 	if (argc - ai != 3) {
-		fprintf(stderr, "usage: %s [-e cpu|oracle] [-c] model.ogx input.raw out.bin\n", argv[0]);
+		fprintf(stderr, "usage: %s [-e cpu|oracle] [-c] model.ogx input.raw out\n", argv[0]);
 		return 2;
 	}
 	if (!strcmp(eng, "oracle")) {
@@ -70,11 +70,17 @@ int main(int argc, char **argv)
 	}
 	if (ogx_run(m, img, bp, check))
 		return 1;
-	FILE *o = fopen(argv[ai + 2], "wb");
-	int last = ogx_ntensors(m) - 1;
+	for (int t = 0; t < ogx_ntensors(m); t++) {
+		char name[1024];
+		FILE *o;
 
-	if (!o || fwrite(ogx_tensor(m, last), 1, (size_t)ogx_tensor_bytes(m, last), o) != (size_t)ogx_tensor_bytes(m, last))
-		return 1;
-	fclose(o);
+		if (!ogx_is_output(m, t))
+			continue;
+		snprintf(name, sizeof(name), "%s.%d", argv[ai + 2], t);
+		o = fopen(name, "wb");
+		if (!o || fwrite(ogx_tensor(m, t), 1, (size_t)ogx_tensor_bytes(m, t), o) != (size_t)ogx_tensor_bytes(m, t))
+			return 1;
+		fclose(o);
+	}
 	return 0;
 }
