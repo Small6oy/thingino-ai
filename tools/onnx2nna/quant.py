@@ -14,7 +14,7 @@ k-th LARGEST per-image max over the images (k = kmax; 1 = the single most extrem
 k-th SMALLEST per-image min, taken over all member tensors. Then (zp 'fit') s = (hi - min(lo, 0)) /
 255 and zp = rint(-lo / s), or (zp '128') s = hi / 127, zp = 128.
 """
-import glob
+import glob, os
 import numpy as np
 import onnx
 import onnxruntime as ort
@@ -31,9 +31,9 @@ def load_dir(dirs):
     if isinstance(dirs, str):
         dirs = [dirs]
     out = []
-    for i, f in enumerate(sorted(f for d in dirs for f in glob.glob(d + '/*.jpg'))):
+    for i, f in enumerate(sorted(f for d in dirs for f in glob.glob(d + '/*.jpg') + glob.glob(d + '/*.png'))):
         im = Image.open(f).convert('RGB')
-        if i % 4 == 3:
+        if i % 4 == 3 and not os.environ.get('OGX_NOGRAY'):	# OGX_NOGRAY=1: real camera frames, as captured
             im = im.convert('L').convert('RGB')
         out.append(np.asarray(im.resize((SIZE, SIZE), Image.BILINEAR)))
     return out
