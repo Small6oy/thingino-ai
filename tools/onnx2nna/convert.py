@@ -60,6 +60,20 @@ def wscale(W):
     return bs
 
 
+def densify(W, groups):
+    """grouped conv weights [oc, ic/g, kh, kw] -> one dense conv [oc, ic, kh, kw] with a block-diagonal
+    kernel (zeros elsewhere): exact in float, per-channel max-abs scales unchanged; costs g x the MACs
+    on those layers but needs no new op (the NNA does dense or depthwise only)"""
+    if groups == 1:
+        return W
+    oc, icg, kh, kw = W.shape
+    D = np.zeros((oc, icg * groups, kh, kw), W.dtype)
+    og = oc // groups
+    for g in range(groups):
+        D[g * og:(g + 1) * og, g * icg:(g + 1) * icg] = W[g * og:(g + 1) * og]
+    return D
+
+
 def attrs(n):
     return {a.name: onnx.helper.get_attribute_value(a) for a in n.attribute}
 
@@ -85,12 +99,14 @@ def build(m, until):
                         set(mu[0].input) == {n.output[0], sg[0].output[0]}):
                     nodes.append(N('unsupported', [n.input[0]], n.output[0], name=f'{n.name} (conv without SiLU: head)'))
                     continue
-                if not (a.get('group', 1) == 1 and a['dilations'] == [1, 1] and len(set(a['pads'])) == 1 and
-                        a['strides'][0] == a['strides'][1] and a['kernel_shape'][0] == a['kernel_shape'][1]):
-                    nodes.append(N('unsupported', [n.input[0]], mu[0].output[0], name=f'{n.name} (group/dilation/asym)'))
+                grp = a.get('group', 1)
+                if not (a['dilations'] == [1, 1] and len(set(a['pads'])) == 1 and
+                        a['strides'][0] == a['strides'][1] and a['kernel_shape'][0] == a['kernel_shape'][1] and
+                        init[n.input[1]].shape[0] % grp == 0):
+                    nodes.append(N('unsupported', [n.input[0]], mu[0].output[0], name=f'{n.name} (dilation/asym pad)'))
                     fused |= {sg[0].output[0], mu[0].output[0], n.output[0]}
                     continue
-                nodes.append(N('conv', [n.input[0]], mu[0].output[0], pre=n.output[0], w=init[n.input[1]],
+                nodes.append(N('conv', [n.input[0]], mu[0].output[0], pre=n.output[0], w=densify(init[n.input[1]], grp),
                                b=init[n.input[2]], s=a['strides'][0], p=a['pads'][0], name=n.name))
                 fused |= {sg[0].output[0], mu[0].output[0], n.output[0]}
             elif n.op_type in ('Sigmoid', 'Mul') and n.output[0] in fused:
@@ -108,6 +124,17 @@ def build(m, until):
             elif n.op_type == 'Add':
                 assert len(n.input) == 2 and n.input[0] not in init and n.input[1] not in init
                 nodes.append(N('add', list(n.input), n.output[0], name=n.name))
+            elif n.op_type == 'MaxPool':
+                assert a['kernel_shape'][0] == a['kernel_shape'][1] and a['strides'][0] == a['strides'][1] and \
+                    len(set(a['pads'])) == 1 and a.get('dilations', [1, 1]) == [1, 1] and a.get('ceil_mode', 0) == 0
+                nodes.append(N('maxpool', [n.input[0]], n.output[0], k=a['kernel_shape'][0], s=a['strides'][0],
+                               p=a['pads'][0], name=n.name))
+            elif n.op_type == 'Resize':
+                sc = init.get(n.input[2]) if len(n.input) > 2 else None
+                assert a.get('mode') == b'nearest' and a.get('coordinate_transformation_mode') == b'asymmetric' and \
+                    a.get('nearest_mode') == b'floor' and n.input[1] == '' and sc is not None and \
+                    sc.tolist() == [1.0, 1.0, 2.0, 2.0] and len(n.input) == 3, f'{n.name}: only nearest x2'
+                nodes.append(N('resize', [n.input[0]], n.output[0], name=n.name))
             elif n.op_type == 'AveragePool':
                 assert a['pads'] == [0, 0, 0, 0] and a['kernel_shape'][0] == a['kernel_shape'][1] \
                     and a['strides'][0] == a['strides'][1], n.name
@@ -117,15 +144,16 @@ def build(m, until):
 
         except (AssertionError, KeyError, IndexError) as e:
             nodes.append(N('unsupported', list(n.input), n.output[0], name=f'{n.name} ({n.op_type}: {e})'))
-    if until:                       # keep ancestors of `until`
-        need, stack = set(), [until]
+    if until:                       # keep ancestors of `until` (a tensor name or a list of them)
+        until = [until] if isinstance(until, str) else list(until)
+        need, stack = set(), list(until)
         by_out = {n.out: n for n in nodes}
         while stack:
             t = stack.pop()
             if t in by_out and t not in need:
                 need.add(t)
                 stack += by_out[t].ins
-        assert until in need, f'{until}: not a produced tensor'
+        assert all(u in need for u in until), f'{until}: not a produced tensor'
         nodes = [n for n in nodes if n.out in need]
     bad = [n.name for n in nodes if n.kind == 'unsupported']
     if bad:
@@ -206,7 +234,7 @@ def convert(path, until, size, scales, act='pwl'):
     tens(img, 1)
     for n in nodes:
         ii = [tens(i) for i in n.ins]
-        o = tens(n.out, 2 if n.out == (until or nodes[-1].out) else 0)
+        o = tens(n.out, 2 if n.out in ((until if isinstance(until, list) else [until]) if until else [nodes[-1].out]) else 0)
         if n.kind == 'conv':
             W, bias = n.w, n.b
             oc, ic, kh, kw = W.shape
@@ -244,6 +272,10 @@ def convert(path, until, size, scales, act='pwl'):
             model.ops.append(ogx.Op(type=ogx.T_CONCAT, inp=ii, out=[o]))
         elif n.kind == 'avgpool':
             model.ops.append(ogx.Op(type=ogx.T_AVGPOOL, inp=ii, out=[o], kh=n.k, kw=n.k, stride=n.s))
+        elif n.kind == 'maxpool':
+            model.ops.append(ogx.Op(type=ogx.T_MAXPOOL, inp=ii, out=[o], kh=n.k, kw=n.k, stride=n.s, pad=n.p))
+        elif n.kind == 'resize':
+            model.ops.append(ogx.Op(type=ogx.T_RESIZE, inp=ii, out=[o], attr=[2, 0, 0, 0]))
     model.classes = {c: [(h, t) for h, t in v if t in idx] for c, v in info.get('members', {}).items()}
     model.classes = {c: v for c, v in model.classes.items() if v}
     model.cls_hi = {c: info['cls'][c][0] for c in model.classes if c in info.get('cls', {})}
@@ -297,7 +329,16 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
                     worst[nd.kind] = (float(e.max()), nd.name)
             else:                                       # copy ops: exactly their integer definition
                 src = [v[idx[k]] for k in nd.ins]
-                if nd.kind == 'slice':
+                if nd.kind == 'maxpool':
+                    x = src[0]
+                    H, W, _ = x.shape
+                    want = np.empty_like(x)
+                    for oy in range(H):
+                        for ox in range(W):
+                            want[oy, ox] = x[max(0, oy - nd.p):oy + nd.p + 1, max(0, ox - nd.p):ox + nd.p + 1].max(axis=(0, 1))
+                elif nd.kind == 'resize':
+                    want = np.repeat(np.repeat(src[0], 2, axis=0), 2, axis=1)
+                elif nd.kind == 'slice':
                     want = src[0][:, :, nd.c0:nd.c1]
                 elif nd.kind == 'concat':
                     want = np.concatenate(src, axis=2)
@@ -329,6 +370,8 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
     for bits, nme in rows[:4]:
         print(f'   {bits:4.1f} bits  {nme}')
     if strict:
+        if any(n.kind in ('slice', 'concat', 'avgpool', 'maxpool', 'resize') for n in nodes):
+            assert shared, 'the cut has copy ops but the class report is empty (scale file without class data?)'
         assert worst['conv'][0] <= 1.05 and worst['add'][0] <= 1.0 and bad_copy == 0, 'per-layer assertions failed'
     return worst['conv'][0]
 
@@ -336,7 +379,7 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('onnx'), ap.add_argument('out')
-    ap.add_argument('--until', help='convert only what this tensor needs (scales are still from the whole body)')
+    ap.add_argument('--until', nargs='+', help='convert only what these tensors need, each a model output (scales are still from the whole body)')
     ap.add_argument('--cal', nargs='+', required=True, help='dirs of *.jpg: calibration images')
     ap.add_argument('--eval', nargs='+', required=True, help='dirs of *.jpg: images for the per-layer checks')
     ap.add_argument('--scales', help='scale table file: read if present, else calibrated and written (shared with evalsim.py)')

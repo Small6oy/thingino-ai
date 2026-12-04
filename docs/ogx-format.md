@@ -37,7 +37,9 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
   4 AvgPool (kh x kw, stride, no pad: q = (sum + n/2) / n, integer, round half up), 5 Add
   (attr = wA, wB, B, T: the NNA's QSUM add, `out = clip(floor((64 (wA a + wB b) + B) / T) + 128)`,
   wA = rint(255 sa / smax), wB likewise, T = rint(64 255 s_out / smax), B = T/2 - 8192 (wA + wB);
-  `nna_add_ref`). Slice/Concat/AvgPool are byte/integer ops: their input and output tensors
+  `nna_add_ref`), 6 MaxPool (kh x kw, stride, pad; the window is clamped to the image, so padding
+  never wins whatever the zero point: `nna_maxpool5` for 5x5/1 pad 2), 7 Resize (attr[0] = 2: nearest,
+  asymmetric, floor; `nna_upsample2`). Slice/Concat/AvgPool/MaxPool/Resize are byte/integer ops: their input and output tensors
   **share one scale and zero point** (the converter unifies them with a union-find over tensors,
   and producers quantize straight to the class scale), so there is no rescale op. act: 0 none, 1 relu, 3 silu, 4 head (float32 output = f32(S + B) * Fl).
 - Conv weights blob: int8 `[ky][kx][oc][ic]`; depthwise (`groups == oc == ic`) `[ky][kx][oc]`.

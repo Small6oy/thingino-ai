@@ -16,6 +16,8 @@
 #define T_CONCAT 3
 #define T_AVGPOOL 4
 #define T_ADD 5
+#define T_MAXPOOL 6
+#define T_RESIZE 7
 #define A_SILU 3
 #define A_HEAD 4
 #define A_SILU_LUT 5
@@ -182,7 +184,8 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 
 			if (ns > m->smax)
 				m->smax = ns;
-		} else if (o->type != T_SLICE && o->type != T_CONCAT && o->type != T_AVGPOOL && o->type != T_ADD) {
+		} else if (o->type != T_SLICE && o->type != T_CONCAT && o->type != T_AVGPOOL && o->type != T_ADD &&
+			   o->type != T_MAXPOOL && o->type != T_RESIZE) {
 			ERR("op %d: type %u", i, o->type);
 		}
 	}
@@ -315,6 +318,18 @@ static int run_copy(struct ogx *m, int i)
 		if (o->nin != 2 || a->bytes != y->bytes || b->bytes != y->bytes || o->attr[3] <= 0)
 			BAD("add: %ld, %ld -> %ld bytes, T %d", a->bytes, b->bytes, y->bytes, o->attr[3]);
 		nna_add_ref(a->data, b->data, (int)y->bytes, o->attr[0], o->attr[1], o->attr[2], o->attr[3], y->data);
+	} else if (o->type == T_MAXPOOL) {	/* 5x5 stride 1 pad 2, padding never wins: nna_maxpool5 */
+		const struct otensor *x = &m->t[o->in[0]];
+
+		if (o->kh != 5 || o->kw != 5 || o->stride != 1 || o->pad != 2 || x->bytes != y->bytes)
+			BAD("maxpool %ux%u s%u p%u (only 5x5/1 pad 2)", o->kh, o->kw, o->stride, o->pad);
+		nna_maxpool5(x->data, dimh(x), dimw(x), dimc(x), y->data);
+	} else if (o->type == T_RESIZE) {	/* nearest x2 (asymmetric, floor) */
+		const struct otensor *x = &m->t[o->in[0]];
+
+		if (o->attr[0] != 2 || dimc(x) != YC || 4 * x->bytes != y->bytes)
+			BAD("resize x%d: %ld -> %ld bytes", o->attr[0], x->bytes, y->bytes);
+		nna_upsample2(x->data, dimh(x), dimw(x), dimc(x), y->data);
 	} else {			/* average pool, no padding: q = (sum + n/2) / n, integer */
 		const struct otensor *x = &m->t[o->in[0]];
 		int H = dimh(x), W = dimw(x), C = dimc(x), k = (int)o->kh, s = (int)o->stride;

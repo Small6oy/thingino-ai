@@ -57,8 +57,12 @@ def make_sim(m, qpoints, table, init, act='qdq', prerange=None):
     g = m.graph
     mm = onnx.ModelProto(); mm.CopyFrom(m)
     nodes = list(mm.graph.node)
+    skip = set()                                         # the float DFL decode conv keeps its exact weights
+    for n in g.node:
+        if n.op_type == 'Conv' and n.output[0] in quant.body_and_classes.decode_conv:
+            skip.add(n.input[1])
     for i in mm.graph.initializer:
-        if len(i.dims) == 4 and i.name.endswith('weight'):
+        if len(i.dims) == 4 and i.name.endswith('weight') and i.name not in skip:
             W = nh.to_array(i)
             sw = cv.wscale(W)
             Wd = np.clip(np.rint(W / sw[:, None, None, None]), -127, 127) * sw[:, None, None, None]
@@ -161,7 +165,7 @@ def iou1(a, B):
 
 def agreement(fl, qs, gray):
     """fl, qs: lists of (xyxy, score, cls) per image; returns dict of metrics"""
-    nf = hit = 0; fps = 0; drift = []
+    nf = hit = 0; fps = 0; drift = []; sdrift = []
     for (fb, fs, fc), (qb, qsc, qc) in zip(fl, qs):
         used = set()
         for b, s, c in zip(fb, fs, fc):
@@ -180,7 +184,13 @@ def agreement(fl, qs, gray):
                 fps += 1
     n = max(len(fl), 1)
     return dict(hit=hit, n_float_dets=nf, recall=hit / max(nf, 1), new_fp_per_img=fps / n,
-                drift_med=float(np.median(drift)) if drift else 0.0, drift_max=float(max(drift)) if drift else 0.0)
+                drift_signed=float(np.mean(sdrift)) if sdrift else 0.0, drift_med=float(np.median(drift)) if drift else 0.0, drift_max=float(max(drift)) if drift else 0.0)
+
+
+def at(dets, t):
+    xy, ms, cid = dets
+    k = ms >= t
+    return xy[k], ms[k], cid[k]
 
 
 def run(a):
@@ -192,32 +202,41 @@ def run(a):
     sim = make_sim(m, qpoints, table, init, a.act, info['pre'] if a.act in ('pwlrange', 'pwlfitrange') else None)
     fs, ss = session(m), session(sim)
     inp = m.graph.input[0].name
-    F, S6, S5, S1, gray = [], [], [], [], []
+    F, S, gray = [], [], []
     sq = {'box': [], 'cls': []}
     for i, im in enumerate(ev):
         x = (im.astype(np.float32) / 255).transpose(2, 0, 1)[None]
         f = fs.run(None, {inp: x})[0]; s = ss.run(None, {inp: x})[0]
-        F.append(decode(f)); S6.append(decode(s)); S5.append(decode(s, 0.5)); S1.append(decode(s, 0.1))
+        # decode at 0.05 once: greedy NMS only lets a higher-scored box suppress a lower one, so
+        # filtering these by score >= t equals decoding at t (every threshold t >= 0.05 follows)
+        F.append(decode(f, 0.05)); S.append(decode(s, 0.05))
         gray.append(bool((im[..., 0] == im[..., 1]).all() and (im[..., 1] == im[..., 2]).all()))
         for k, sl in (('box', slice(0, 4)), ('cls', slice(4, 22))):
             ff, ss_ = f[0, sl], s[0, sl]
             sq[k].append(10 * np.log10((ff ** 2).sum() / max(((ff - ss_) ** 2).sum(), 1e-12)))
+    if a.dump:
+        import pickle
+        pickle.dump(dict(F=F, S=S, gray=gray, args=vars(a)), open(a.dump, 'wb'))
     gray = np.array(gray)
     n = len(ev)
-    sets = [('all', np.ones(n, bool)), ('color', ~gray), ('gray', gray)]
-    if a.split:
-        first = np.arange(n) < a.split
-        sets = [('tune[:%d]' % a.split, first), ('report', ~first), ('report-gray', (~first) & gray)]
-    for name, sel in sets:
-        idx = np.where(sel)[0]
-        r = agreement([F[i] for i in idx], [S6[i] for i in idx], None)
-        lo, hi = wilson(r['hit'], r['n_float_dets'])
-        r5 = agreement([F[i] for i in idx], [S5[i] for i in idx], None)
-        r1 = agreement([F[i] for i in idx], [S1[i] for i in idx], None)
-        miss = r['n_float_dets'] - r['hit']
-        print(f'  {name:11s} n={len(idx):4d} float dets {r["n_float_dets"]:4d} | recall(q>=.6) {100 * r["recall"]:5.1f}% [{100 * lo:.1f}, {100 * hi:.1f}] '
-              f'| recall(q>=.5) {100 * r5["recall"]:5.1f}% | box exists at any score>=.1 for {100 * (r1["hit"] - r["hit"]) / max(miss, 1):.0f}% of the {miss} misses '
-              f'| new FP/img {r["new_fp_per_img"]:.3f} | drift med {r["drift_med"]:.3f} max {r["drift_max"]:.3f}')
+    first = np.arange(n) < a.split if a.split else np.zeros(n, bool)
+    sel_report = ~first                                    # held-out part when --split is given
+    print(f'  operating points on the {"held-out " + str(int(sel_report.sum())) if a.split else "all " + str(n)} images, '
+          f'float >= t vs quantized >= t (matched: same class, IoU >= 0.5):')
+    for name, sel in (('all', sel_report), ('gray', sel_report & gray)):
+        for t in (0.4, 0.5, 0.6, 0.7):
+            idx = np.where(sel)[0]
+            r = agreement([at(F[i], t) for i in idx], [at(S[i], t) for i in idx], None)
+            lo, hi = wilson(r['hit'], r['n_float_dets'])
+            print(f'   {name:4s} t={t}: float dets {r["n_float_dets"]:4d} recall {100 * r["recall"]:5.1f}% [{100 * lo:.1f}, {100 * hi:.1f}] '
+                  f'| new FP/img {r["new_fp_per_img"]:.3f} | score delta (quant - float) mean {r["drift_signed"]:+.4f}, |med| {r["drift_med"]:.3f}')
+    idx = np.where(sel_report)[0]
+    r6 = agreement([at(F[i], 0.6) for i in idx], [at(S[i], 0.6) for i in idx], None)
+    r5 = agreement([at(F[i], 0.6) for i in idx], [at(S[i], 0.5) for i in idx], None)
+    r1 = agreement([at(F[i], 0.6) for i in idx], [at(S[i], 0.1) for i in idx], None)
+    miss = r6['n_float_dets'] - r6['hit']
+    print(f'  float>=.6 vs quantized>=.5: recall {100 * r5["recall"]:.1f}% (asymmetric; a lower quantized threshold alone recovers detections '
+          f'whatever the cause); of {miss} misses at .6, a same-class box exists at score >= .1 for {100 * (r1["hit"] - r6["hit"]) / max(miss, 1):.0f}%')
     print(f'  head SQNR: boxes median {np.median(sq["box"]):.1f} dB, class scores median {np.median(sq["cls"]):.1f} dB (worst {min(sq["cls"]):.1f})')
 
 
@@ -276,7 +295,8 @@ if __name__ == '__main__':
     ap.add_argument('--zp', default='fit', choices=['fit', '128'])
     ap.add_argument('--act', default='pwlfit', choices=['qdq', 'pwl', 'pwlrange', 'pwlfit', 'pwlfitrange', 'exactlut'],
                     help='pwlfit (default): what the converter emits; exactlut: converter --act lut; pwl: interpolated table; qdq: exact SiLU')
-    ap.add_argument('--split', type=int, default=0, help='report the first N eval images as "tune", the rest as "report"')
+    ap.add_argument('--split', type=int, default=0, help='report only the images after the first N (the first N are the tuning part)')
+    ap.add_argument('--dump', help='pickle of per-image float and quantized detections (decoded at 0.05)')
     ap.add_argument('--validate', help='tensor name: sim vs golden on this cut')
     a = ap.parse_args()
     validate(a) if a.validate else run(a)

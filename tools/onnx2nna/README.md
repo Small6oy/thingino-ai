@@ -93,24 +93,45 @@ calibration images (kmax, default 5), `lo` the k-th smallest per-image min; zp '
 **Finding: venus's 32-segment SiLU table loses accuracy only because its lines interpolate at the
 segment edges.** A chord of SiLU's convex middle always overshoots, so the error is one-signed and sits
 exactly where activations live (|z| < 4). Fitting each segment's line by least squares (segments need
-not join; same table format, same fast vector requant) removes it. Held-out 800 images, kmax 5, zp fit
-(the 78.2% / 94.6% rows are on all 1200; kmax chosen on the first 400 was not distinguishable):
+not join; same table format, same fast vector requant) removes it.
+Symmetric operating points (float >= t vs quantized >= t; a detection matches when the class is the
+same and IoU >= 0.5), held-out 800 images (kmax chosen on the first 400), zp fit, kmax 5. Detections
+are decoded once at 0.05 (`--dump` saves them), which equals decoding at each t because greedy NMS
+only lets a higher-scored box suppress a lower one:
 
-| activation path | recall of float dets, q>=.6 [95% CI] | recall at q>=.5 | new FP/img | class SQNR |
-|---|---|---:|---:|---:|
-| interpolated 32-segment table (venus) | 78.2% [75.4, 80.8] (all 1200) | - | 0.011 | 11.0 dB |
-| **least-squares-fitted table (converter default)** | **95.0% [92.9, 96.5]** (gray 94.8 [90.1, 97.4]) | 99.8% | 0.029 | 19.1 dB |
-| exact 32 KB LUT (`--act lut`) | 95.0% [92.9, 96.5] (gray 91.6 [86.2, 95.0]) | 100% | 0.028 | 19.2 dB |
+| t | float dets | recall, fitted table [95% CI] | new FP/img | recall, interpolated table | new FP/img |
+|---|---:|---|---:|---|---:|
+| 0.4 | 976 | 94.8% [93.2, 96.0] | 0.052 | 88.3% [86.2, 90.2] | 0.018 |
+| 0.5 | 773 | 96.4% [94.8, 97.5] | 0.025 | 87.2% [84.7, 89.4] | 0.003 |
+| 0.6 | 565 | 95.0% [92.9, 96.5] | 0.029 | 84.8% [81.6, 87.5] | 0.006 |
+| 0.7 | 372 | 93.8% [90.9, 95.8] | 0.016 | 80.1% [75.8, 83.8] | 0.001 |
 
-Almost every "miss" is a threshold flip, not a lost detection: recall against quantized detections at
->= 0.5 is 99.6-100%, and for nearly every miss a same-class IoU>=0.5 box exists at a lower score.
-So the 95% figure is about threshold calibration (a float 0.61 landing at 0.59), not about PTQ losing
-objects. kmax 1/3/5/10 on the held-out 800: 93.6 / 95.0 / 95.0 / 94.2%, all inside each other's CI.
+Gray subset (night-IR stand-in) at t = 0.6: fitted 94.8% [90.1, 97.4], interpolated 80.6%. The signed
+mean score delta (quantized - float) on matched pairs is +0.0000 in every row: zero-mean noise with a
+median |delta| of 0.009-0.012 (interpolated: 0.022-0.030), so there is no consistent offset a threshold
+shift could remove. The extra detections a lower quantized threshold recovers (float >= .6 vs
+quantized >= .5: 99.8%) are mostly not "missing" detections but noise; judge by the symmetric rows.
+The quantized model with the fitted table also adds ~0.02-0.05 false positives per image versus the
+float model's own detections at the same threshold.
+kmax 1 / 3 / 5 / 10 on the held-out 800 (exact-LUT run, t = 0.6): 93.6 / 95.0 / 95.0 / 94.2%, all inside
+each other's CI. Head SQNR: class scores 19.1 dB (interpolated 16.0 dB), boxes 36.0 dB.
+Two corrections to earlier runs: (1) the DFL decode conv (weights 0..15, float in the real pipeline)
+had been treated as a head conv, so its weights were int8-quantized in the simulator and the decode
+ops were counted as "body"; fixed in `quant.body_and_classes` (a non-SiLU conv fed from a Softmax is
+the float decode conv). (2) the 78.2% (interpolated) figure used a different calibration set and gray
+assignment; the table above reruns both on the same split.
 Speed: the fitted table runs on the existing all-vector `nna_vrq` requant; the exact LUT would not
 (docs/nna-runtime.md speed round 4: lookup-table requant 302 ms vs vector 220 ms at that stage), which is why
-the fitted table, not the LUT, is the default.
-Verified: fitted tables within 1 code of exact SiLU and bit-exact vs compiled nnacpu.c (silu_cmp, 2.9M
-values); gate (`gate.sh model.onnx caldir evaldir`, run before commits): worst conv 0.86 LSB per layer,
-Add <= 0.76, copy ops exact, C cpu and oracle == golden at four cuts, padval = a non-128 zero point.
-Open: the whole-network verdict above is for COCO; the right final calibration/eval set is real
-Wyze v4 frames, day and night (COCO grayscale is a weak night-IR stand-in).
+the fitted table, not the LUT, is the default. Not yet checked: that `nna_vrq` matches the scalar path
+on generated fitted tables (it has only been verified on venus tables), which needs QEMU
+`-cpu XBurst2-MXU3.1` or the camera; `ogx` also has to fill `nna_vrq` per 32-channel block.
+
+## Backbone + neck: all of yolov9-t up to the six head-conv inputs (202 ops)
+`convert.py --until <six tensors>` (several outputs allowed) converts Conv+SiLU (grouped convs
+densified to block-diagonal), Slice, Concat, AvgPool 2x2/1, Add, MaxPool 5x5 (window clamped to the
+image: padding never wins, any zero point), nearest x2 Resize. Bit-exact: C `-e cpu` and `-e oracle -c`
+== golden on the whole body (0 differing bytes on all six outputs); per-layer error worst conv 0.85 LSB,
+Add 0.74, copy ops exact; 19 shared scale classes, worst member keeps 6.7 effective bits (the neck's
+`Concat(Resize(deep), backbone)` unification costs little). Block-diagonal 3x3 head convs (Cin 64) fit
+`nna_conv` on the oracle. Not yet: float head outputs (`A_HEAD`) and bitwise f32 comparison, the C DFL
+decode + NMS, the loader's non-u8 tensor dtypes.

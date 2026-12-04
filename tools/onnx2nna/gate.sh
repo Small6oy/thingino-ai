@@ -13,7 +13,8 @@ ONNX=$1; CAL=$2; EVAL=$3
 ACT=${ACT:-pwl}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ONNA=$HERE/../onna
-CUTS=${CUTS:-"/m/model.0/act/Mul_output_0 /m/model.2/cv4/act/Mul_output_0 /m/model.3/cv1/act/Mul_output_0 /m/model.4/cv4/act/Mul_output_0"}
+# a cut is one tensor or several joined with "+" (several model outputs)
+CUTS=${CUTS:-"/m/model.0/act/Mul_output_0 /m/model.2/cv4/act/Mul_output_0 /m/model.3/cv1/act/Mul_output_0 /m/model.4/cv4/act/Mul_output_0 /m/model.22/cv5/act/Mul_output_0"}
 QNNA=${QEMU_NNA_C:-$HOME/gitprojects/qemu/hw/misc/ingenic-nna.c}
 W=$(mktemp -d)
 SCALES=${SCALES:-$W/scales.json}
@@ -24,7 +25,7 @@ echo "== build ogx (oracle)"
 make -s -C "$ONNA" ORACLE=1 QEMU_NNA_C="$QNNA" ogx
 for U in $CUTS; do
 	echo "== cut $U"
-	python3 "$HERE/convert.py" "$ONNX" "$W/m.ogx" --until "$U" --cal "$CAL" --eval "$EVAL" --scales "$SCALES" --act $ACT --check 2 --strict | grep -E "worst conv|SQNR|ops,"
+	python3 "$HERE/convert.py" "$ONNX" "$W/m.ogx" --until $(echo "$U" | tr "+" " ") --cal "$CAL" --eval "$EVAL" --scales "$SCALES" --act $ACT --check 2 --strict | grep -E "worst conv|SQNR|ops,"
 	python3 - "$HERE" "$W" "$EVAL" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])

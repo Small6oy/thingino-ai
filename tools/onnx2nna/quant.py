@@ -50,12 +50,15 @@ def get_scales(m, cal_dirs, kmax, zpmode, path=None):
     calibration files / kmax / zp mode, else calibrated now and written to `path`."""
     import json, hashlib, os
     files = files_of(cal_dirs)
-    key = hashlib.sha1('\n'.join(os.path.basename(f) for f in files).encode()).hexdigest()[:12]
+    key = hashlib.sha1(('\n'.join(os.path.basename(f) for f in files) + '|%d|' % SIZE).encode() +
+                       m.SerializeToString()).hexdigest()[:12]      # calibration files + input size + the model
     if path and os.path.exists(path):
         j = json.load(open(path))
         if (j['kmax'], j['zp'], j['cal_key']) == (kmax, zpmode, key):
             table = {t: (float(v[0]), int(v[1])) for t, v in j['table'].items()}
-            info = dict(pre={t: tuple(v) for t, v in j['pre'].items()}, cls={}, members={}, find=None)
+            info = dict(pre={t: tuple(v) for t, v in j['pre'].items()},
+                        cls={c: tuple(v) for c, v in j['cls'].items()},
+                        members={c: [tuple(x) for x in v] for c, v in j['members'].items()}, find=None)
             return table, info
         raise SystemExit(f'{path}: made with kmax {j["kmax"]} zp {j["zp"]} cal {j["cal_key"]}, '
                          f'asked for {kmax} {zpmode} {key}; delete it to recalibrate')
@@ -63,7 +66,9 @@ def get_scales(m, cal_dirs, kmax, zpmode, path=None):
     if path:
         json.dump(dict(kmax=kmax, zp=zpmode, cal_key=key, n_cal=len(files),
                        table={t: list(v) for t, v in table.items()},
-                       pre={t: list(v) for t, v in info['pre'].items()}), open(path, 'w'))
+                       pre={t: list(v) for t, v in info['pre'].items()},
+                       cls={c: list(v) for c, v in info['cls'].items()},
+                       members={c: [list(x) for x in v] for c, v in info['members'].items()}), open(path, 'w'))
     return table, info
 
 
@@ -86,7 +91,19 @@ def body_and_classes(m, until=None):
             if len(c) == 2 and len(sg) == 1 and len(mu) == 1 and set(mu[0].input) == {n.output[0], sg[0].output[0]}:
                 silu_out[mu[0].output[0]] = n
                 silu_nodes |= {id(n), id(sg[0]), id(mu[0])}
-    head = [n for n in g.node if n.op_type == 'Conv' and id(n) not in silu_nodes]
+    def after_softmax(t, depth=0):
+        """is `t` computed from a Softmax through shape ops only? (the DFL decode conv)"""
+        n = prod.get(t)
+        if n is None or depth > 8:
+            return False
+        if n.op_type == 'Softmax':
+            return True
+        return n.op_type in ('Reshape', 'Transpose', 'Split', 'Slice') and any(
+            after_softmax(i, depth + 1) for i in n.input if i not in init)
+    decode_conv = {id(n) for n in g.node if n.op_type == 'Conv' and id(n) not in silu_nodes and after_softmax(n.input[0])}
+    body_and_classes.decode_conv = {n.output[0] for n in g.node if id(n) in decode_conv}
+    # head convs: raw (no SiLU) convs that are not the float DFL decode conv
+    head = [n for n in g.node if n.op_type == 'Conv' and id(n) not in silu_nodes and id(n) not in decode_conv]
     body, stack = set(), [until] if until else [h.input[0] for h in head]
     while stack:
         t = stack.pop()

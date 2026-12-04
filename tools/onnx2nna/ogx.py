@@ -12,7 +12,7 @@ import numpy as np
 import silu_table as st
 
 U8, I8, I32, F32, F16 = range(5)
-T_CONV, T_SLICE, T_CONCAT, T_AVGPOOL, T_ADD = 1, 2, 3, 4, 5
+T_CONV, T_SLICE, T_CONCAT, T_AVGPOOL, T_ADD, T_MAXPOOL, T_RESIZE = 1, 2, 3, 4, 5, 6, 7
 A_NONE, A_RELU, A_SILU, A_HEAD, A_SILU_LUT = 0, 1, 3, 4, 5
 TENSOR_SZ, OP_SZ = 96, 128
 
@@ -156,6 +156,21 @@ def run(m, inputs):
             wa, wb, B, T = o.attr
             a, b = v[o.inp[0]].astype(np.int64), v[o.inp[1]].astype(np.int64)
             v[o.out[0]] = np.clip((64 * (wa * a + wb * b) + B) // T + 128, 0, 255).astype(np.uint8)
+        elif o.type == T_MAXPOOL:       # window clamped to the image: padding never wins (any zero point)
+            x = v[o.inp[0]]
+            H, W, C = x.shape
+            OH, OW = (H + 2 * o.pad - o.kh) // o.stride + 1, (W + 2 * o.pad - o.kw) // o.stride + 1
+            out = np.empty((OH, OW, C), np.uint8)
+            for oy in range(OH):
+                y0, y1 = max(0, oy * o.stride - o.pad), min(H, oy * o.stride - o.pad + o.kh)
+                for ox in range(OW):
+                    x0, x1 = max(0, ox * o.stride - o.pad), min(W, ox * o.stride - o.pad + o.kw)
+                    out[oy, ox] = x[y0:y1, x0:x1].max(axis=(0, 1))
+            v[o.out[0]] = out
+        elif o.type == T_RESIZE:        # nearest, asymmetric, floor, scale 2 (attr[0])
+            assert o.attr[0] == 2
+            v[o.inp[0]] = v[o.inp[0]]
+            v[o.out[0]] = np.repeat(np.repeat(v[o.inp[0]], 2, axis=0), 2, axis=1)
         else:
             raise ValueError(o.type)
     return v
