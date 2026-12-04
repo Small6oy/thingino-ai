@@ -20,7 +20,7 @@ Plan file (milestones): `~/.claude/plans/why-haven-t-we-created-quiet-taco-of-68
 | Milestone | Status |
 |---|---|
 | M0 inventory, op coverage, SiLU table generator | done |
-| M1 yolov9-t, bit-exact on host and NNA oracle | **done** (208 ops + C decode); device stage **open** |
+| M1 yolov9-t, bit-exact on host and NNA oracle | **done** (208 ops + C decode); device: whole network bit-exact on the T41 NNA (2026-12-04), 0.27 s cold process; decode, per-op timing, arena still open |
 | Accuracy track | PTQ is viable (see 5); real camera frames still wanted |
 | M2 multi-model context + audio (state tensors, float fallback) | not started |
 | M3 raptor-hal integration (`hal_jzdl_*` is detector-shaped) | not started |
@@ -41,7 +41,7 @@ Plan file (milestones): `~/.claude/plans/why-haven-t-we-created-quiet-taco-of-68
   - `dec_test.py` the C decode vs onnxruntime; `e2e_real.py` the real integer pipeline end to end;
   - `ogx_cmp.py` golden vs C (cpu / oracle; f32 compared bitwise); `gate.sh` the regression gate; `fetch_eval.py` rebuilds the image sets; `inventory.py` op histogram;
   - `README.md` the long lab notebook (read its last two sections; earlier ones are history).
-- `tools/onna/`: `ogx.c/.h`, `ogxmain.c` (executor on `nnaeng` + `nnacpu`, `-e cpu|oracle`), `ogxdec.c/.h`, `ogxdec_main.c` (YOLOv9 DFL decode + NMS), `Makefile` targets `ogx`, `ogxdec` (`ORACLE=1 QEMU_NNA_C=...` for `-e oracle`).
+- `tools/onna/`: `ogx.c/.h`, `ogxmain.c` (executor on `nnaeng` + `nnacpu`, `-e cpu|oracle|nna`; `make ogx.mips ogx-nna.mips`; `ogxrun.sh` is the on-camera run script), `ogxdec.c/.h`, `ogxdec_main.c` (YOLOv9 DFL decode + NMS), `Makefile` targets `ogx`, `ogxdec` (`ORACLE=1 QEMU_NNA_C=...` for `-e oracle`).
 
 ## 4. Reproduce from zero
 
@@ -63,6 +63,14 @@ python3 tools/onnx2nna/convert.py $M $D/full.ogx --until $HEADS --cal $D/data/ca
 make -C tools/onna ORACLE=1 QEMU_NNA_C=$HOME/gitprojects/qemu/hw/misc/ingenic-nna.c ogx ogxdec
 python3 tools/onnx2nna/dec_test.py $M $D/data/ev1200 tools/onna/ogxdec 100
 python3 tools/onnx2nna/e2e_real.py $M $D/full.ogx $D/data/ev1200 tools/onna/ogx tools/onna/ogxdec --start 400 --first 300
+```
+Device run (ask the user before stopping rvd; the board has no sftp-server and no `cmp`):
+```sh
+python3 -c "import sys;sys.path.insert(0,'tools/onnx2nna');import quant;ev=quant.load_dir(['$D/data/ev1200']);[ev[i].tofile('$D/bd/f%d.rgb'%i) for i in (400,401,402)]"
+for i in 400 401 402; do tools/onna/ogx -e cpu $D/full.ogx $D/bd/f$i.rgb $D/bd/d$i; done   # the CPU baseline (host)
+make -C tools/onna ogx.mips ogx-nna.mips MIPSCC=mipsel-linux-gnu-gcc
+B=root@192.168.0.161; for f in tools/onna/ogx-nna.mips tools/onna/ogxrun.sh $D/full.ogx $D/bd/f40?.rgb $D/bd/d40?.*; do ssh $B "cat > /mnt/mmcblk0p1/$(basename $f)" < $f; done   # or scp -O
+ssh $B 'cd /mnt/mmcblk0p1 && chmod +x ogxrun.sh ogx-nna.mips && ./ogxrun.sh'
 ```
 `--scales FILE` is read if present (its key hashes the model, input size, calibration files, kmax, zp) and else calibrated and written; share it between `convert.py` and `evalsim.py`.
 Naming: `convert.py --act pwl` is the fitted table (default) and `--act lut` the exact LUT; in `evalsim.py` the same are `pwlfit` and `exactlut`, and `pwlinterp` is a venus-style interpolated table.
@@ -88,14 +96,14 @@ Four findings that shaped the design:
 2. OPEN, folded into the first NNA run: the `nna_vrq` check on generated fitted tables. No MXU3 QEMU exists (`~/jzdl-qemu` is gone, the sparse clone cannot build it), so it runs on the camera: `ogx-nna.mips -e nna -c` compares every fused conv's MXU3 vrq output against the scalar `nna_requant_silu` ("fused requant vs CPU" lines). `ogx` fills `nna_vrq` per 32-oc block in two 16-channel halves (`fused_rq` in `ogx.c`); compile-checked with `-DONNA_MXU3` only.
 3. CODE DONE, NOT RUN: `ogx -e nna` (CPU0 pin + `nna_pin_isp_cpu0` as onnaq; `make ogx-nna.mips`).
 4. DONE on the host: the fused requant (`fused_rq`): LUT, fitted SiLU (vrq on MXU3, LUT fallback elsewhere), heads. Under `-e oracle -c`: 104 fused convs bit-identical to the CPU requant, heads equal to the CPU baseline. Not fused (still sums + CPU requant): 32 convs with oc 24 and the 3 class heads with oc 18 (`nna_rq` needs oc % 16 == 0). Still to do: timing on the camera, an arena planned at load (tensor data is `posix_memalign(64)` per tensor today).
-4b. NNA RUN (2026-12-04, noorio T110; rvd stopped with `raptorctl rvd stop`, restored with `S31raptor restart`, no watcher on this board). First run: 39 convs exact, then op 61 (48->48) differed: `nnaeng.c` took its paired 16-channel branch for any conv's last 16-channel block, but it assumes pixel stride 16/32 (fixed, `n == 16 && noc == 16`). Second run with the fix, `ogx-nna.mips -e nna -c`, 3 frames: all 104 fused convs (MXU3 vrq, fitted tables) and all 35 unfused convs bit-exact vs the CPU, all six heads md5-identical to the CPU results (frame 400 checked explicitly; 401 and 402 printed no DIFF). This closes items 2, 3 and 4 (fused) on a real chip. Without `-c`: **0.26-0.27 s per frame** end to end (CPU-only: 6.6 s); no watchdog reset; rvd back up.
+4b. NNA RUN (2026-12-04, noorio T110; rvd stopped with `raptorctl rvd stop`, restored with `S31raptor restart`, no watcher on this board). First run: 39 convs exact, then op 61 (48->48) differed: `nnaeng.c` took its paired 16-channel branch for any conv's last 16-channel block, but it assumes pixel stride 16/32 (fixed, `n == 16 && noc == 16`). Second run with the fix, `ogx-nna.mips -e nna -c`, 3 frames: all 104 fused convs (MXU3 vrq, fitted tables) and all 35 unfused convs bit-exact vs the CPU, all six heads md5-identical to the CPU results (frame 400 checked explicitly; 401 and 402 printed no DIFF). This closes items 2, 3 and 4 (fused) on a real chip. Without `-c`: 0.26-0.27 s per cold process (model read from SD, weight upload, one inference, output write; NOT a steady-state per-frame number; outputs verified md5-equal to the CPU results) vs 6.6 s CPU-only; no watchdog reset; rvd and the other daemons back up.
 5. NEXT: an arena planned at load (tensor data is a `posix_memalign(64)` per tensor), oc 24/18 convs through the fused path (`nna_rq` needs oc % 16), the decode time, a run beside a live camera pipeline (NNA shared with rvd: M2/M3), real camera frames.
 
 **Calibration / accuracy**: real camera frames, day and night (COCO grayscale is a weak night-IR stand-in); a real mAP on labelled data if the accuracy bar needs one.
 
 **Generality**: the decode is hardcoded for YOLOv9 DFL, reg_max 16, three strides (8/16/32), 18 classes; try another model (yolov9-s); build the op-coverage matrix and the export-time refusal (`docs/tasks.md` L37); ReLU/ReLU6, Gemm/MatMul/GRU/PRelu and Conv1D for audio (M2).
 
-**Known limits**: concat <= 4 inputs; C MaxPool is 5x5/1 only; `nna_rescale` hardcodes zp 128 (unused while classes stay unified); nnaeng's W cache is never freed and rec ids only increase (`NNA_MAXREC` 1024, ~7 reloads of a 140-conv model); no multi-model context yet (the format and loader are ready for it); venus `.bin` writing was deliberately dropped.
+**Known limits**: the fused requant needs oc % 16 == 0 (the 24- and 18-channel convs still use sums + CPU requant); concat <= 4 inputs; C MaxPool is 5x5/1 only; `nna_rescale` hardcodes zp 128 (unused while classes stay unified); nnaeng's W cache is never freed and rec ids only increase (`NNA_MAXREC` 1024, ~7 reloads of a 140-conv model); no multi-model context yet (the format and loader are ready for it); venus `.bin` writing was deliberately dropped.
 
 ## 7. Device access
 
