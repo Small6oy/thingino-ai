@@ -106,13 +106,16 @@ only lets a higher-scored box suppress a lower one:
 | 0.6 | 565 | 95.0% [92.9, 96.5] | 0.029 | 84.8% [81.6, 87.5] | 0.006 |
 | 0.7 | 372 | 93.8% [90.9, 95.8] | 0.016 | 80.1% [75.8, 83.8] | 0.001 |
 
-Gray subset (night-IR stand-in) at t = 0.6: fitted 94.8% [90.1, 97.4], interpolated 80.6%. The signed
-mean score delta (quantized - float) on matched pairs is +0.0000 in every row: zero-mean noise with a
-median |delta| of 0.009-0.012 (interpolated: 0.022-0.030), so there is no consistent offset a threshold
-shift could remove. The extra detections a lower quantized threshold recovers (float >= .6 vs
-quantized >= .5: 99.8%) are mostly not "missing" detections but noise; judge by the symmetric rows.
-The quantized model with the fitted table also adds ~0.02-0.05 false positives per image versus the
-float model's own detections at the same threshold.
+Gray subset (night-IR stand-in) at t = 0.6: fitted 94.8% [90.1, 97.4], interpolated 80.6%. Matching is
+one-to-one (greedy by float score; it changed no recall or FP number against the earlier
+many-to-one matching). Signed score delta (quantized - float) over matched pairs, held-out 800:
+fitted table mean -0.002 to -0.004 (median |delta| 0.008-0.015), i.e. a small bias next to noise;
+**interpolated table mean -0.024 to -0.039** (median |delta| 0.022-0.032), i.e. its scores are
+shifted down by ~0.03, which explains both its lower recall and its lower false-positive rate (a
+threshold lowered by ~0.03 would recover much of it). The fitted table's remaining ~0.02-0.05
+extra false positives per image over the float model are mostly noise, not a shift.
+(An earlier version of this section reported "+0.0000 in every row, no consistent offset": that was
+a bug, a scripted edit that silently matched nothing, and is retracted.)
 kmax 1 / 3 / 5 / 10 on the held-out 800 (exact-LUT run, t = 0.6): 93.6 / 95.0 / 95.0 / 94.2%, all inside
 each other's CI. Head SQNR: class scores 19.1 dB (interpolated 16.0 dB), boxes 36.0 dB.
 Two corrections to earlier runs: (1) the DFL decode conv (weights 0..15, float in the real pipeline)

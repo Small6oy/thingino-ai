@@ -163,28 +163,33 @@ def iou1(a, B):
     return i / np.maximum((a[2] - a[0]) * (a[3] - a[1]) + (B[:, 2] - B[:, 0]) * (B[:, 3] - B[:, 1]) - i, 1e-9)
 
 
-def agreement(fl, qs, gray):
-    """fl, qs: lists of (xyxy, score, cls) per image; returns dict of metrics"""
-    nf = hit = 0; fps = 0; drift = []; sdrift = []
+def agreement(fl, qs, gray=None):
+    """fl, qs: per-image (xyxy, score, cls) lists. One-to-one greedy matching: float detections in
+    descending score each take the best still-unused quantized detection of the same class with
+    IoU >= 0.5. Returns recall, unmatched quantized detections per image ("new FP"), and the signed
+    and absolute score deltas (quantized - float) over matched pairs."""
+    nf = hit = fps = 0
+    drift, sdrift = [], []
     for (fb, fs, fc), (qb, qsc, qc) in zip(fl, qs):
-        used = set()
-        for b, s, c in zip(fb, fs, fc):
+        used = np.zeros(len(qb), bool)
+        for i in np.argsort(-fs):
             nf += 1
-            if len(qb):
-                io = iou1(b, qb); io[qc != c] = 0
-                j = int(io.argmax())
-                if io[j] >= 0.5:
-                    hit += 1; used.add(j); drift.append(abs(float(qsc[j]) - float(s)))
-        for j in range(len(qb)):
-            if j in used:
+            if not len(qb):
                 continue
-            io = iou1(qb[j], fb) if len(fb) else np.zeros(0)
-            if len(io): io[fc != qc[j]] = 0
-            if not len(io) or io.max() < 0.5:
-                fps += 1
+            io = iou1(fb[i], qb)
+            io[(qc != fc[i]) | used] = 0
+            j = int(io.argmax())
+            if io[j] >= 0.5:
+                hit += 1
+                used[j] = True
+                d = float(qsc[j]) - float(fs[i])
+                sdrift.append(d)
+                drift.append(abs(d))
+        fps += int((~used).sum())
     n = max(len(fl), 1)
     return dict(hit=hit, n_float_dets=nf, recall=hit / max(nf, 1), new_fp_per_img=fps / n,
-                drift_signed=float(np.mean(sdrift)) if sdrift else 0.0, drift_med=float(np.median(drift)) if drift else 0.0, drift_max=float(max(drift)) if drift else 0.0)
+                drift_signed=float(np.mean(sdrift)) if sdrift else 0.0,
+                drift_med=float(np.median(drift)) if drift else 0.0, drift_max=float(max(drift)) if drift else 0.0)
 
 
 def at(dets, t):
@@ -286,7 +291,27 @@ def validate(a):
           f'over {len(dd)} tensors; at the cut: sim {rows[nodes[-1].out][0]:.1f} dB, golden {rows[nodes[-1].out][1]:.1f} dB')
 
 
+def analyze(path, split):
+    """operating points from a --dump pickle (no simulation)"""
+    import pickle
+    d = pickle.load(open(path, 'rb'))
+    F, S, gray = d['F'], d['S'], np.array(d['gray'])
+    n = len(F)
+    sel = np.arange(n) >= split
+    print(f'{path}: {int(sel.sum())} images ({"held-out" if split else "all"}), one-to-one matching')
+    for name, sub in (('all', sel), ('gray', sel & gray)):
+        for t in (0.4, 0.5, 0.6, 0.7):
+            idx = np.where(sub)[0]
+            r = agreement([at(F[i], t) for i in idx], [at(S[i], t) for i in idx])
+            lo, hi = wilson(r['hit'], r['n_float_dets'])
+            print(f'   {name:4s} t={t}: float dets {r["n_float_dets"]:4d} recall {100 * r["recall"]:5.1f}% [{100 * lo:.1f}, {100 * hi:.1f}] '
+                  f'| new FP/img {r["new_fp_per_img"]:.3f} | score delta (quant - float) mean {r["drift_signed"]:+.4f}, |med| {r["drift_med"]:.3f}')
+
+
 if __name__ == '__main__':
+    if len(sys.argv) > 2 and sys.argv[1] == 'analyze':
+        analyze(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 0)
+        sys.exit(0)
     ap = argparse.ArgumentParser()
     ap.add_argument('onnx')
     ap.add_argument('--cal', nargs='+', required=True), ap.add_argument('--eval', nargs='+', required=True)
