@@ -1,7 +1,7 @@
 /*
  * ogx command line: ogx [-e cpu|oracle|nna] [-c] [-T|-TT] [-n N] model.ogx input.raw out
- * -T per-op-kind time (mean ms over the N runs, N from -n, default 1; the first run is also timed alone,
- * it pays the weight upload); -TT per op as well.
+ * -T per-op-kind time (mean ms over runs 1..N-1 when N > 1: run 0 pays the weight
+ * upload and is only printed alone; N from -n, default 1); -TT per op as well.
  * input.raw = the model's input tensor bytes (HWC); every output tensor t is written to out.<t>.
  *
  * Copyright (C) 2026 Thingino Project
@@ -151,6 +151,8 @@ int main(int argc, char **argv)
 			return 1;
 		if (timing)
 			fprintf(stderr, "ogx: run %d: %.1f ms\n", r, now_ms() - t0);
+		if (timing && r == 0 && nrun > 1)
+			ogx_timing(m, 1);	/* run 0 pays the weight upload: the per-op table is runs 1.. only */
 	}
 	if (timing)
 		report_timing(m);

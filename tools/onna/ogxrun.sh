@@ -29,6 +29,7 @@ echo "== timed, no -c"
 for i in 400 401 402; do time ./ogx-nna.mips -e nna full.ogx f$i.rgb t$i; done
 echo "== -T, 5 runs in one process (steady state; first run pays the weight upload)"
 ./ogx-nna.mips -e nna -T -n 5 full.ogx f400.rgb t400 2>&1 | grep -v "fused requant"
+for h in 130 131 171 172 207 208; do same t400.$h d400.$h && echo head $h same after 5 runs || echo "DIFF steady 400 $h"; done
 echo "== decode on the device (ogxdec.mips, host results in r40?.dets): heads 207/208 stride 8, 171/172 16, 130/131 32"
 if [ -x ./ogxdec.mips ]; then
 	for i in 400 401 402; do
