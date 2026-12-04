@@ -272,7 +272,9 @@ static void read_sums(const struct nna_be *be, int32_t *S, const struct nna_rq *
 			vconst = rq->vrq;
 		}
 		nna_vrq_load_bfl(&rq->vrq[ob]);
-		if (n == 16) {		/* two pixels per call; in a pair, p + 1 is the next x */
+		if (n == 16 && noc == 16) {	/* a 16-channel conv only (pixel stride 16 or 32): two pixels per call; in a pair,
+					 * p + 1 is the next x. The last block of a conv with more channels (oc 48...) has
+					 * a larger pixel stride and takes the per-pixel path below. */
 			for (int p = 0; p < 8; p += 2) {
 				int y = oy + (rows2 ? p >> 2 : 0), ox = ox0 + (rows2 ? p & 3 : p);
 				uint8_t *o, tmp[64] __attribute__((aligned(64)));
