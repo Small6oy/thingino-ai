@@ -72,3 +72,35 @@ weights (per-channel max/mean up to 22), plus rare pixels above the synthetic ca
 Both are accuracy-track items (real calibration images, percentile/clipped weight scales, QAT).
 Not yet: MaxPool 5x5, Resize, grouped head convs, DFL decode, float head output (the loader still
 rejects non-u8 tensors), multi-output save, the 6 `group=4` head convs.
+
+## Go/no-go: whole-network int8 fake-quant (evalsim.py), published yolov9-t-v22 @320, PTQ only
+`evalsim.py` simulates the full int8 network in onnxruntime (int8 per-channel weights, u8 QDQ after
+every SiLU conv / Add / AvgPool with the converter's class scales, Slice/Concat/MaxPool/Resize on the
+grid, float head convs and DFL decode) and scores detection agreement against the float model.
+Calibration 100 COCO val2017 images, evaluation 200 disjoint ones (from `train/manifest/val.tsv.gz`
+ids, fetched to a scratch dir, never committed), 25% grayscale, squash-resized to 320x320 as
+Frigate does. Decode as dbro's `frigate_shim.py` (xywh rows 0-3, class scores 4-21, class-agnostic
+NMS 0.4); float detections at conf 0.6 are the pseudo ground truth (144 detections).
+Validity: on the model.4 cut with the converter's scales injected, per-tensor SQNR vs float of
+sim and golden agree (median 0.09 dB, worst 0.96 dB; output 16.5 dB both). Code-level sim-vs-golden
+differences grow with depth (1 -> 38 LSB) because a 1-code flip is amplified by scale ratios; the
+per-layer check (same input) is the exact one, and it holds at <= 1 LSB.
+
+| zero point | activation scale | recall of float dets | new FP/img | score drift (med/max) | class-score SQNR |
+|---|---|---:|---:|---|---:|
+| 128 | p99.9 | 46.5% | 0.00 | 0.103 / 0.292 | 9.6 dB |
+| 128 | p99.99 | 91.7% | 0.03 | 0.017 / 0.092 | 16.3 dB |
+| 128 | max | 84.7% | 0.03 | 0.021 / 0.141 | 12.9 dB |
+| 128 | p99.999 | 90.3% | 0.02 | 0.022 / 0.178 | 14.8 dB |
+| fit [lo, hi] | p99.9 | 43.8% | 0.00 | 0.102 / 0.295 | 9.9 dB |
+| fit | p99.99 | 93.1% | 0.00 | 0.016 / 0.086 | 18.3 dB |
+| fit | max | 93.1% | 0.01 | 0.013 / 0.076 | 17.5 dB |
+| **fit** | **p99.999** | **95.8%** (color 98.0, gray 90.5) | 0.01 | 0.010 / 0.069 | 19.0 dB |
+
+Findings: (1) clipping at p99.9 destroys detections (rare large activations ARE the strong
+objects), even though it gave the best SQNR at model.4; the old converter default was wrong for the
+full net and is now 99.999. (2) Fitting the zero point to the observed [lo, hi] instead of 128 is
+worth ~5 points of recall at the same percentile; implementing it in the converter / golden / C
+(table `y = zp*128 + SiLU*128/s`, Add `B = T/2 - 64(wA zp_a + wB zp_b) + T (zp_o - 128)`) is next.
+(3) Grayscale (night IR stand-in) is the weak spot, 90.5%. Small sample (144 detections): treat
+differences of a few points as noise.

@@ -34,7 +34,7 @@ class N:
 
 
 WCLIP = False
-PCT = 99.9          # activation scale from this percentile of the calibration activations (100 = max)
+PCT = 99.999          # activation scale from this percentile of the calibration activations (100 = max)
 
 
 def amax(x):
@@ -345,7 +345,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('onnx'), ap.add_argument('out')
     ap.add_argument('--until'), ap.add_argument('--size', type=int, default=320)
-    ap.add_argument('--calib', type=int, default=8), ap.add_argument('--check', type=int, default=3), ap.add_argument('--strict', action='store_true'), ap.add_argument('--pct', type=float, default=99.9, help='activation scale percentile (100 = max)'), ap.add_argument('--wclip', action='store_true', help='MSE-optimal per-channel weight clipping'), ap.add_argument('--images', help='dir of real images for calibration/check')
+    ap.add_argument('--calib', type=int, default=8), ap.add_argument('--check', type=int, default=3), ap.add_argument('--strict', action='store_true'), ap.add_argument('--pct', type=float, default=99.999, help='activation scale percentile (100 = max)'), ap.add_argument('--wclip', action='store_true', help='MSE-optimal per-channel weight clipping'), ap.add_argument('--images', help='dir of real images for calibration/check')
     a = ap.parse_args()
     WCLIP, PCT = a.wclip, a.pct
     cal_i, chk_i = real_images(a.images, a.size) if a.images else (None, None)
