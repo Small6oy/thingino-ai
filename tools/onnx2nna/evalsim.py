@@ -204,7 +204,7 @@ def run(a):
     ev = quant.load_dir(a.eval)
     print(f'{len(quant.files_of(a.cal))} calibration images, {len(ev)} evaluation; kmax {a.kmax}, zp {a.zp}, act {a.act}')
     body, qpoints, find, prod, init = quant.body_and_classes(m)
-    sim = make_sim(m, qpoints, table, init, a.act, info['pre'] if a.act in ('pwlrange', 'pwlfitrange') else None)
+    sim = make_sim(m, qpoints, table, init, a.act, info['pre'] if a.act in ('pwlinterprange', 'pwlfitrange') else None)
     fs, ss = session(m), session(sim)
     inp = m.graph.input[0].name
     F, S, gray = [], [], []
@@ -318,8 +318,9 @@ if __name__ == '__main__':
     ap.add_argument('--scales', help='scale table file (shared with convert.py): read if present, else written')
     ap.add_argument('--kmax', type=int, default=5)
     ap.add_argument('--zp', default='fit', choices=['fit', '128'])
-    ap.add_argument('--act', default='pwlfit', choices=['qdq', 'pwl', 'pwlrange', 'pwlfit', 'pwlfitrange', 'exactlut'],
-                    help='pwlfit (default): what the converter emits; exactlut: converter --act lut; pwl: interpolated table; qdq: exact SiLU')
+    ap.add_argument('--act', default='pwlfit', choices=['qdq', 'pwlinterp', 'pwlinterprange', 'pwlfit', 'pwlfitrange', 'exactlut'],
+                    help='pwlfit (default) = convert.py --act pwl (least-squares-fitted table); exactlut = convert.py --act lut; '
+                         'pwlinterp = venus-style interpolated table; qdq = exact SiLU (optimistic)')
     ap.add_argument('--split', type=int, default=0, help='report only the images after the first N (the first N are the tuning part)')
     ap.add_argument('--dump', help='pickle of per-image float and quantized detections (decoded at 0.05)')
     ap.add_argument('--validate', help='tensor name: sim vs golden on this cut')

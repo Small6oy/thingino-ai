@@ -1,5 +1,10 @@
 # onnx2nna: ONNX -> general T41 runtime (M0 notes)
 
+> **Status: read from "Go/no-go" and "Whole yolov9-t, image to detections" at the bottom, and
+> `HANDOFF.md`.** The sections above them are the history of how we got there (M0 notes, the first
+> slice, the first blocks); their "Not yet" lists, the SiLU-table paragraph and any exact-SiLU
+> simulator numbers are superseded.
+
 Plan: ONNX -> `onnx2nna` -> own model format -> new executor beside `tools/onna/onnaq.c`, reusing
 `nnaeng.c`, `nnacpu.c` and the `-e cpu|oracle|nna` backends. Not venus `.bin`.
 
@@ -25,6 +30,7 @@ Plan: ONNX -> `onnx2nna` -> own model format -> new executor beside `tools/onna/
   one and the QSUM/float-requant 3x3/2 RGB ones).
 
 ## SiLU table
+_(Superseded: the converter now uses a least-squares-fitted table, see "Go/no-go". The generator and its checks below still apply.)_
 `silu_table.py` self-test: generated tables are within 1 LSB of exact SiLU quantization over
 [zmin, zmax]; `silu_cmp.py` shows the Python kernel is bit-identical to the compiled
 `nna_requant_silu` and LUT path (1.15 M values incl. out-of-range sums).
@@ -60,6 +66,7 @@ has; this session built the oracle from a patched copy of the prelude outside th
 Not done: MXU3 requant (`nna_vrq`) on the device, multi-layer calibration on real images.
 
 ## M1 blocks: yolov9-t through model.4 (44 ops: Conv+SiLU, Slice, Concat, AvgPool 2x2/1, Add)
+_(History: MaxPool, Resize, heads and decode are done since, see the last section; the accuracy numbers here are from synthetic images and the superseded exact-SiLU simulator.)_
 `convert.py` is now a graph pass (fuses Conv->Sigmoid->Mul, `--until TENSOR` cuts the graph, an
 unsupported op inside the cut is an error naming it). Verified, CPU engine and `-e oracle -c`, all
 bit-exact vs the golden (0 bytes differ): the ELAN block (Slice x2, 3x3 convs, 4-input Concat), the
@@ -79,8 +86,8 @@ with the converter's class scales and zero points, Slice/Concat/MaxPool/Resize o
 convs and DFL decode) and scores detection agreement against the float model. `convert.py` and
 `evalsim.py` share `quant.py` and one saved scale table (`--scales FILE`, calibrated once;
 `--validate` asserts the converter's tensor scales equal it). Activation modes match the converter:
-`pwlfit` (default) = `convert.py --act pwl`, `exactlut` = `--act lut`, `pwl` = interpolated table,
-`qdq` = exact SiLU (optimistic: ~5 dB). Each is validated against the golden on the model.4 cut
+`pwlfit` (default) = `convert.py --act pwl` (the fitted table), `exactlut` = `convert.py --act lut`,
+`pwlinterp` = a venus-style interpolated table, `qdq` = exact SiLU (optimistic: ~5 dB). Each is validated against the golden on the model.4 cut
 (per-tensor SQNR vs float, median |sim - golden| 0.05-0.12 dB; at the cut 17.4 vs 17.4 dB for pwlfit).
 Data (scratch dirs, never committed): `--cal` 100 COCO val2017 images, `--eval` 1200 disjoint ones
 (ids from `train/manifest/val.tsv.gz`), every 4th grayscale, squash-resized to 320x320 as Frigate

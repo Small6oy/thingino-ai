@@ -1,0 +1,110 @@
+# Hand-off: a general ONNX path for the T41 (onnx2nna / OGX)
+
+State as of branch `onnx2nna-m0`, commit `21a3a73` plus the commit that adds this file. Not pushed, no PR, `main` untouched.
+
+## 1. Goal and the user's decisions
+
+**Goal:** run pre-trained ONNX models (test case: dbro's YOLOv9 v2.2, `yolov9-t-v22-best_320.onnx`, published weights, run unmodified where possible) on the T41 NNA, reusing the `tools/onna/` kernels, instead of going ONNX -> Ingenic's closed `magik-transform-tools` -> venus `.bin`. Why that route never existed: `ojzdl`/`onna` were built as bit-exact replacements for Ingenic's closed runtimes, not general ones, and the repo records no decision either way.
+
+Decisions the user made (do not re-litigate):
+- one process runs **N models** (YOLO + audio later share one NNA owner); the API holds N model contexts;
+- **T31 is out of scope** (the executor and its CPU kernels stay portable C, run with no NNA present);
+- **QEMU/host first, device last**; the accuracy track runs in parallel with the C work;
+- **audio is a later problem**, but its ONNX requirements must not be precluded (GTCRN is the reference, Silero VAD second; the list is in the plan file); EchoFree has no public weights yet;
+- **stay on the track**: finish a stage, have the advisor review it, then go on;
+- every stage ends with an advisor review; the PTQ-vs-QAT-vs-ReLU6 choice and the accuracy bar are the user's, not ours;
+- the oracle's QEMU source lives at `~/gitprojects/qemu` (sparse clone of `gtxaspec/qemu`, branch `ingenic-txx`).
+
+Plan file (milestones): `~/.claude/plans/why-haven-t-we-created-quiet-taco-of-68d40fb3-8825-49ac-bb9e-389a2e82b9cd.md`.
+
+| Milestone | Status |
+|---|---|
+| M0 inventory, op coverage, SiLU table generator | done |
+| M1 yolov9-t, bit-exact on host and NNA oracle | **done** (208 ops + C decode); device stage **open** |
+| Accuracy track | PTQ is viable (see 5); real camera frames still wanted |
+| M2 multi-model context + audio (state tensors, float fallback) | not started |
+| M3 raptor-hal integration (`hal_jzdl_*` is detector-shaped) | not started |
+
+## 2. Branch
+
+`onnx2nna-m0` (from `main` at `d6d2448`), 12 commits, oldest first: `7b08bf1` M0 tools; `403ea88` format + stem slice; `0ed9837` oracle prelude `port_phase`; `9156b72` graph converter; `a57b7c2` clamped per-layer check; `a9205de` fake-quant simulator; `4a105ba` shared `quant.py`, per-class zp, exact LUT, `gate.sh`; `3ff30a6` fitted SiLU table; `d4b83f7` MaxPool/Resize/grouped convs, whole body; `b16b1c9` signed-delta fix; `21a3a73` heads, C decode, real pipeline; then this hand-off. `git log --oneline main..onnx2nna-m0`.
+
+## 3. File map
+
+- `docs/ogx-format.md`: the OGX model format (tensors of any rank/dtype, per-class zero point, state + view fields reserved, op types: Conv with act 3/4/5, Slice, Concat, AvgPool, Add, MaxPool, Resize; no `rec` ids in the file).
+- `tools/onnx2nna/`
+  - `convert.py` ONNX -> OGX (graph pass, Conv+SiLU fusion, grouped convs densified to block-diagonal, `--until` takes several outputs, per-layer checks, `--strict`);
+  - `quant.py` shared by the converter and the simulator: image loader, scale classes over the whole network body (union-find over Slice/Concat/MaxPool/Resize/AvgPool), one calibration statistic, the saved scale table (`--scales`);
+  - `ogx.py` format writer/reader + the NumPy golden executor;
+  - `silu_table.py` fitted/interpolated 32-segment table and exact-LUT generators; `silu_cmp.py/.c` prove them bit-equal to the compiled `nnacpu.c`;
+  - `evalsim.py` whole-network int8 simulation in onnxruntime + detection agreement; `analyze` mode re-scores a saved `--dump` pickle;
+  - `dec_test.py` the C decode vs onnxruntime; `e2e_real.py` the real integer pipeline end to end;
+  - `ogx_cmp.py` golden vs C (cpu / oracle; f32 compared bitwise); `gate.sh` the regression gate; `fetch_eval.py` rebuilds the image sets; `inventory.py` op histogram;
+  - `README.md` the long lab notebook (read its last two sections; earlier ones are history).
+- `tools/onna/`: `ogx.c/.h`, `ogxmain.c` (executor on `nnaeng` + `nnacpu`, `-e cpu|oracle`), `ogxdec.c/.h`, `ogxdec_main.c` (YOLOv9 DFL decode + NMS), `Makefile` targets `ogx`, `ogxdec` (`ORACLE=1 QEMU_NNA_C=...` for `-e oracle`).
+
+## 4. Reproduce from zero
+
+```sh
+D=$HOME/ogxwork; mkdir -p $D && cd <repo>
+pip install --target $D/pylib onnx onnxruntime pillow numpy     # note: `python3 -I` ignores PYTHONPATH
+export PYTHONPATH=$D/pylib
+gh release download v2.2 -R dbro/frigate-detector-edgetpu-yolo9 -p yolov9-t-v22-best_320.onnx -D $D/m
+python3 tools/onnx2nna/fetch_eval.py $D/data          # 1300 COCO val2017 images -> cal100 + ev1200 (not committed)
+git clone --depth 1 --filter=blob:none --sparse https://github.com/gtxaspec/qemu ~/gitprojects/qemu   # once
+git -C ~/gitprojects/qemu sparse-checkout set hw/misc include/hw/misc
+M=$D/m/yolov9-t-v22-best_320.onnx
+tools/onnx2nna/gate.sh $M $D/data/cal100 $D/data/ev1200            # FULL=1 adds the whole network + decode
+# fake-quant simulator, held-out 800 images (tune on the first 400); --act exactlut|pwlinterp|qdq to compare
+python3 tools/onnx2nna/evalsim.py $M --cal $D/data/cal100 --eval $D/data/ev1200 --scales $D/scales_k5.json --split 400
+# the real pipeline
+HEADS=$(for L in 0 1 2; do printf "/m/model.29/cv2.$L/cv2.$L.2/Conv_output_0 /m/model.29/cv3.$L/cv3.$L.2/Conv_output_0 "; done)
+python3 tools/onnx2nna/convert.py $M $D/full.ogx --until $HEADS --cal $D/data/cal100 --eval $D/data/ev1200 --scales $D/scales_k5.json
+make -C tools/onna ORACLE=1 QEMU_NNA_C=$HOME/gitprojects/qemu/hw/misc/ingenic-nna.c ogx ogxdec
+python3 tools/onnx2nna/dec_test.py $M $D/data/ev1200 tools/onna/ogxdec 100
+python3 tools/onnx2nna/e2e_real.py $M $D/full.ogx $D/data/ev1200 tools/onna/ogx tools/onna/ogxdec --start 400 --first 300
+```
+`--scales FILE` is read if present (its key hashes the model, input size, calibration files, kmax, zp) and else calibrated and written; share it between `convert.py` and `evalsim.py`.
+Naming: `convert.py --act pwl` is the fitted table (default) and `--act lut` the exact LUT; in `evalsim.py` the same are `pwlfit` and `exactlut`, and `pwlinterp` is a venus-style interpolated table.
+
+## 5. Results (agreement with the FLOAT model's detections on COCO, **not mAP**)
+
+Matching: same class, IoU >= 0.5, one-to-one greedy by float score; float detections at conf >= t are the pseudo ground truth; decode as dbro's `frigate_shim.py` (squash-resize to 320x320, class-agnostic NMS IoU 0.4); every 4th image grayscale.
+
+- **Real integer pipeline** (`.ogx` via C `-e cpu`, C decode), 300 held-out images, t = 0.6: recall **95.7% [92.2, 97.6]**, 0.023 new FP per image, mean score delta -0.003. The simulator on the same images: 96.5%, 0.020 (so the simulator was faithful).
+- **Simulator, held-out 800, fitted table, kmax 5, zp fit** (recall / new FP per img): t=0.4 94.8% / 0.052; 0.5 96.4% / 0.025; 0.6 95.0% [92.9, 96.5] / 0.029; 0.7 93.8% / 0.016. Gray at 0.6: 94.8% [90.1, 97.4]. Interpolated table for comparison: 88.3 / 87.2 / 84.8 / 80.1%.
+- Per-layer converter error: worst conv 0.86 LSB, Add 0.74, head 0.502 `s_acc` (the bias-rounding bound); heads bitwise equal on C cpu and the NNA oracle at every checked cut; 19 shared scale classes, worst member keeps 6.7 effective bits.
+
+Four findings that shaped the design:
+1. venus's 32-segment SiLU table loses ~16 points of recall because its lines **interpolate at the segment edges** (a chord of SiLU's convex middle overshoots: one-signed, ~-0.03 score shift). Least-squares-fitting each segment (same table format, same fast vector requant) removes it. The exact 32 KB LUT scores the same but is slower on the camera (docs/nna-runtime.md speed round 4: LUT requant 302 ms vs vector 220 ms at that stage).
+2. Clipping activation scales at p99.9 **destroys detections** (rare large activations are the strong objects); the converter uses "the k-th largest per-image max", kmax 5 (1/3/5/10 are indistinguishable on 800 images).
+3. Fitting the zero point to the observed range instead of 128 is worth ~5 points of recall.
+4. The DFL decode conv (weights 0..15) must stay float; the simulator once int8-quantized it by mistake.
+
+## 6. Open items, in priority order
+
+**On device**
+1. A **static MIPS build check first**: the local `mipsel-linux-gnu-gcc` targets glibc; the board runs Linux 4.4.94 (check libc before assuming).
+2. The **`nna_vrq` check**: scalar vs MXU3 on *generated fitted tables* (verified only on venus tables so far; fitted segments do not join at the edges). Needs QEMU `-cpu XBurst2-MXU3.1` (a full QEMU build; the sparse clone cannot build it) or the camera. `ogx` must also fill `nna_vrq` per 32-channel block, in two 16-channel halves, as onnaq's `vrq_of` does.
+3. `ogx -e nna`: copy onnaq's CPU0 pinning and `nna_pin_isp_cpu0` (the documented ISP/MXU3 deadlock workaround).
+4. The **fused `nna_rq` requant** (`rq.lut`/`rq.vrq`) in `nna_conv`; today `ogx` fetches int32 sums and requantizes on the CPU, which will be slow. Then timing, and an arena planned at load (no per-call malloc, liveness-based tensor reuse).
+
+**Calibration / accuracy**: real camera frames, day and night (COCO grayscale is a weak night-IR stand-in); a real mAP on labelled data if the accuracy bar needs one.
+
+**Generality**: the decode is hardcoded for YOLOv9 DFL, reg_max 16, three strides (8/16/32), 18 classes; try another model (yolov9-s); build the op-coverage matrix and the export-time refusal (`docs/tasks.md` L37); ReLU/ReLU6, Gemm/MatMul/GRU/PRelu and Conv1D for audio (M2).
+
+**Known limits**: concat <= 4 inputs; C MaxPool is 5x5/1 only; `nna_rescale` hardcodes zp 128 (unused while classes stay unified); nnaeng's W cache is never freed and rec ids only increase (`NNA_MAXREC` 1024, ~7 reloads of a 140-conv model); no multi-model context yet (the format and loader are ready for it); venus `.bin` writing was deliberately dropped.
+
+## 7. Device access
+
+`root@192.168.0.161`, noorio T110 (`noorio_t110_t41nq_gc4023_aic8800d`, T41NQ, MXU3, 70 MB RAM, kernel 4.4.94). The user allows writing **only under `/mnt/mmcblk0p1/`** and running things there to test. So far only read-only inspection: `rvd`/`rod`/`rad`/`rsd` and friends are running, no process held `soc-nna`, `/dev/soc-nna` and `nna_lock` exist. **Ask the user before stopping `rvd`** (two NNA users wedge the chip; `tools/onna/v4run.sh` stops rvd for standalone runs). The docs measured on a Wyze Cam v4, not this board, so timings differ.
+
+## 8. Conventions and traps
+
+- Every scripted edit asserts it matched exactly once (the signed-score-delta bug came from an unguarded `str.replace` that silently did nothing).
+- Never commit the GPL-derived `tools/onna/oracle/nnaoracle.*` or built binaries (`ogx`, `ogxdec`); both slipped into a commit once and were amended out; they are in `.gitignore`. The oracle source must stay outside the repo.
+- Run `gate.sh` before every commit.
+- `pkill -f` matches its own command line (it killed the shell once).
+- `python3 -I` ignores `PYTHONPATH`; the gate runs the converter without `-I`.
+- The scratchpad is volatile; everything reproducible is under `fetch_eval.py` + the commands in section 4.
+- Calibration and evaluation sets must stay disjoint; choose hyperparameters on the first 400 eval images and report on the other 800.
