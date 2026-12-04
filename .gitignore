@@ -27,6 +27,8 @@ models/**/*.onnx
 models/**/*.mgk
 models/**/*.pt
 tools/onna/ogx
+tools/onna/ogx.mips
+tools/onna/ogx-nna.mips
 tools/onna/oracle/nnaoracle.c
 tools/onna/oracle/nnaoracle.o
 tools/onna/ogxdec

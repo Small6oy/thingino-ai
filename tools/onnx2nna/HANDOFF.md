@@ -83,11 +83,12 @@ Four findings that shaped the design:
 
 ## 6. Open items, in priority order
 
-**On device**
-1. A **static MIPS build check first**: the local `mipsel-linux-gnu-gcc` targets glibc; the board runs Linux 4.4.94 (check libc before assuming).
-2. The **`nna_vrq` check**: scalar vs MXU3 on *generated fitted tables* (verified only on venus tables so far; fitted segments do not join at the edges). Needs QEMU `-cpu XBurst2-MXU3.1` (a full QEMU build; the sparse clone cannot build it) or the camera. `ogx` must also fill `nna_vrq` per 32-channel block, in two 16-channel halves, as onnaq's `vrq_of` does.
-3. `ogx -e nna`: copy onnaq's CPU0 pinning and `nna_pin_isp_cpu0` (the documented ISP/MXU3 deadlock workaround).
-4. The **fused `nna_rq` requant** (`rq.lut`/`rq.vrq`) in `nna_conv`; today `ogx` fetches int32 sums and requantizes on the CPU, which will be slow. Then timing, and an arena planned at load (no per-call malloc, liveness-based tensor reuse).
+**On device** (status 2026-12-04)
+1. DONE: static MIPS build. `make ogx.mips MIPSCC=mipsel-linux-gnu-gcc` (glibc, static, `-Werror`) runs on the uClibc board (kernel 4.4.94). yolov9-t `full.ogx`, 3 frames, `-e cpu`: all 18 head outputs bitwise equal to the host; ~6.6 s/frame CPU-only. Copy files with `scp -O` (the board has no sftp-server; `ssh 'cat > f' < f` also works).
+2. OPEN, folded into the first NNA run: the `nna_vrq` check on generated fitted tables. No MXU3 QEMU exists (`~/jzdl-qemu` is gone, the sparse clone cannot build it), so it runs on the camera: `ogx-nna.mips -e nna -c` compares every fused conv's MXU3 vrq output against the scalar `nna_requant_silu` ("fused requant vs CPU" lines). `ogx` fills `nna_vrq` per 32-oc block in two 16-channel halves (`fused_rq` in `ogx.c`); compile-checked with `-DONNA_MXU3` only.
+3. CODE DONE, NOT RUN: `ogx -e nna` (CPU0 pin + `nna_pin_isp_cpu0` as onnaq; `make ogx-nna.mips`).
+4. DONE on the host: the fused requant (`fused_rq`): LUT, fitted SiLU (vrq on MXU3, LUT fallback elsewhere), heads. Under `-e oracle -c`: 104 fused convs bit-identical to the CPU requant, heads equal to the CPU baseline. Not fused (still sums + CPU requant): 32 convs with oc 24 and the 3 class heads with oc 18 (`nna_rq` needs oc % 16 == 0). Still to do: timing on the camera, an arena planned at load (tensor data is `posix_memalign(64)` per tensor today).
+5. NEXT: stop rvd on the board (ask the user first), run `ogx-nna.mips -e nna -c` on 3 frames (heads vs `h40x.*` from the host), then without `-c` timed, then restore rvd. Stop/restore as `tools/onna/v4run.sh` does (stop the watcher and `raptorctl rvd stop`, restore with `/etc/init.d/S31raptor restart`).
 
 **Calibration / accuracy**: real camera frames, day and night (COCO grayscale is a weak night-IR stand-in); a real mAP on labelled data if the accuracy bar needs one.
 
