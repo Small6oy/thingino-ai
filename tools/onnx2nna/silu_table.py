@@ -15,7 +15,7 @@ Everything else is per channel and falls out of that mapping:
 The table is per layer (output scale), identical for all channels; zmin/zmax are per layer too, so
 Fl, B differ per channel only through s_acc. zmin below ~-8 buys nothing (SiLU(-8) = -0.0027).
 
-  silu_table(zmin, zmax_cal, s_out) -> (dy[32], y[32], zmax); zmax is derived (q = 255 reachable)
+  silu_table(zmin, zmax_cal, s_out) -> (dy[32], y[32], zmax); zmax is derived: where q reaches 255
   pack_table(dy, y)             -> int16[64] raw order for nna_silu_load
   requant_params(s_acc, zmin, zmax) -> (B int32[], Fl float32[])
 Self-test: python3 silu_table.py   (max |q - q_exact| over a dense z grid; must be <= 1)
@@ -39,11 +39,13 @@ def zmax_for(s_out, zmax_cal=0.0):
 
 
 def silu_table(zmin, zmax_cal, s_out):
-    """zmax is derived: max(zmax_cal, the z that reaches q = 255). Returns (dy, y, zmax)."""
-    zmax = zmax_for(s_out, zmax_cal)
-    dz = (zmax - zmin) / TMAX
-    z = zmin + np.arange(NSEG + 1) * SEG * dz          # segment edges (the last one is the t = 32768 end)
-    v = 16384.0 + silu(z) * 128.0 / s_out
+    """The table spans [zmin, zmax] with zmax = the z that reaches q = 255 (zmax_cal is ignored:
+    nothing above it can matter, the output saturates). The saturation knee is then the END of the
+    last segment, never inside one (a clamp mid-segment costs 2-6 LSB). Returns (dy, y, zmax)."""
+    zmax = zmax_for(s_out, 0.0)
+    dz = (zmax - zmin) / (NSEG * SEG)                  # 32 segments of 1024 t-units: t = 32768 at zmax
+    z = zmin + np.arange(NSEG + 1) * SEG * dz          # segment edges
+    v = np.clip(16384.0 + silu(z) * 128.0 / s_out, 0.0, 32640.0)   # venus tables saturate at 255 * 128
     y = np.clip(np.rint(v[:NSEG]), -32768, 32767)
     dy = np.rint(v[1:] - y)                            # end of segment = start of next, exact in int16
     # int16 range: |dy| <= 32767 holds for any sane s_out; check rather than wrap
@@ -62,7 +64,7 @@ def pack_table(dy, y):
 
 def requant_params(s_acc, zmin, zmax):
     s_acc = np.asarray(s_acc, np.float64)
-    dz = (zmax - zmin) / TMAX
+    dz = (zmax - zmin) / (NSEG * SEG)
     return np.rint(-zmin / s_acc).astype(np.int32), (s_acc / dz).astype(np.float32)
 
 
