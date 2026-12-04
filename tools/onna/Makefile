@@ -95,3 +95,7 @@ ifeq ($(ORACLE),1)
 ogx: oracle/nnaoracle.o
 endif
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(OGXSRC) -lm
+
+# ogx.mips: static T41 build of the CPU executor (-e cpu); MIPSCC=mipsel-linux-gnu-gcc works (glibc static runs on the uClibc board)
+ogx.mips: ogxmain.c ogx.c nnaeng.c nnacpu.c ogx.h nnacpu.h nnaeng.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -static -o $@ ogxmain.c ogx.c nnaeng.c nnacpu.c -lm
