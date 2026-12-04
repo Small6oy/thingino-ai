@@ -462,11 +462,13 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	return 0;
 }
 
-static int run_copy(struct ogx *m, int i)
+static int run_copy(struct ogx *m, int i, const struct nna_be *be, int check)
 {
 	struct oop *o = &m->op[i];
 	struct otensor *y = &m->t[o->out[0]];
 	long npx = tpx(y);
+
+	(void)be, (void)check;
 	int YC = dimc(y);
 
 	if (o->type == T_SLICE) {
@@ -497,6 +499,25 @@ static int run_copy(struct ogx *m, int i)
 
 		if (o->nin != 2 || a->bytes != y->bytes || b->bytes != y->bytes || o->attr[3] <= 0)
 			BAD("add: %ld, %ld -> %ld bytes, T %d", a->bytes, b->bytes, y->bytes, o->attr[3]);
+#ifdef ONNA_MXU3
+		if (be && be->direct) {		/* the CPU's own MXU3: bit-identical to nna_add_ref (vaddtest) */
+			nna_vadd(a->data, b->data, (int)y->bytes, o->attr[0], o->attr[1], o->attr[2], o->attr[3], y->data);
+			if (check) {
+				uint8_t *ref = malloc((size_t)y->bytes);
+				long bad = 0;
+
+				if (!ref)
+					return -1;
+				nna_add_ref(a->data, b->data, (int)y->bytes, o->attr[0], o->attr[1], o->attr[2], o->attr[3], ref);
+				for (long k = 0; k < y->bytes; k++)
+					bad += ref[k] != y->data[k];
+				free(ref);
+				fprintf(stderr, "ogx: op %d: vector add vs reference: %ld bytes differ\n", i, bad);
+				if (bad)
+					return -1;
+			}
+		} else
+#endif
 		nna_add_ref(a->data, b->data, (int)y->bytes, o->attr[0], o->attr[1], o->attr[2], o->attr[3], y->data);
 	} else if (o->type == T_MAXPOOL) {	/* 5x5 stride 1 pad 2, padding never wins: nna_maxpool5 */
 		const struct otensor *x = &m->t[o->in[0]];
@@ -517,16 +538,29 @@ static int run_copy(struct ogx *m, int i)
 
 		if (o->pad || OH != dimh(y) || OW != dimw(y) || C != YC)
 			BAD("avgpool %dx%d s%d: %dx%d -> %dx%d", k, o->kw, s, H, W, dimh(y), dimw(y));
-		for (int oy = 0; oy < OH; oy++)
-			for (int ox = 0; ox < OW; ox++)
-				for (int c = 0; c < C; c++) {
-					int sum = n / 2;
+		/* the sum is non-negative, so a power-of-two n is a shift (no integer divide per byte) */
+		int sh = n == 1 ? 0 : n == 2 ? 1 : n == 4 ? 2 : n == 8 ? 3 : n == 16 ? 4 : -1;
 
-					for (int ky = 0; ky < k; ky++)
-						for (int kx = 0; kx < (int)o->kw; kx++)
-							sum += x->data[(((long)oy * s + ky) * W + ox * s + kx) * C + c];
-					y->data[((long)oy * OW + ox) * C + c] = (uint8_t)(sum / n);
-				}
+		int acc[1024];
+
+		if (C > 1024)
+			BAD("avgpool with %d channels (max 1024)", C);
+		for (int oy = 0; oy < OH; oy++)
+			for (int ox = 0; ox < OW; ox++) {
+				uint8_t *yo = y->data + ((long)oy * OW + ox) * C;
+
+				for (int c = 0; c < C; c++)
+					acc[c] = n / 2;
+				for (int ky = 0; ky < k; ky++)
+					for (int kx = 0; kx < (int)o->kw; kx++) {	/* channels innermost: contiguous reads */
+						const uint8_t *xp = x->data + (((long)oy * s + ky) * W + ox * s + kx) * C;
+
+						for (int c = 0; c < C; c++)
+							acc[c] += xp[c];
+					}
+				for (int c = 0; c < C; c++)
+					yo[c] = (uint8_t)(sh >= 0 ? acc[c] >> sh : acc[c] / n);
+			}
 	}
 	return 0;
 }
@@ -567,7 +601,7 @@ int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check
 	for (int i = 0; i < m->no; i++) {
 		double t0 = m->ms ? now_ms() : 0;
 
-		if ((m->op[i].type == T_CONV ? run_conv(m, i, be, check) : run_copy(m, i)))
+		if ((m->op[i].type == T_CONV ? run_conv(m, i, be, check) : run_copy(m, i, be, check)))
 			return -1;
 		if (m->ms)
 			m->ms[i] += now_ms() - t0;
