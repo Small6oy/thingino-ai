@@ -32,3 +32,29 @@ Open (accuracy track): every activation has zero point 128, but SiLU only reache
 layers use ~7 effective bits; measure before blaming PTQ. Keep zmin <= -8 (at -4 the clamp below zmin
 costs up to 4 LSB). **Not yet checked against a venus table** (no venus `.bin` in the repo); do that
 with `tools/nnaop/rqall.py` on a yolov5n `.bin` when one is at hand.
+
+## M1 vertical slice: stem (+ layer 2) of yolov9-t, ONNX -> OGX -> golden -> C -> NNA oracle
+Format: `docs/ogx-format.md`. Pieces: `convert.py` (ONNX -> OGX, per-channel int8, calibration with
+onnxruntime), `ogx.py` (writer/reader + NumPy golden), `tools/onna/ogx.c` (executor on `nnaeng` +
+`nnacpu`), `ogx_cmp.py` (golden vs C).
+
+```
+python3 convert.py yolov9-t-v22-best_320.onnx s2.ogx --layers 2     # also prints error vs float ONNX
+make -C tools/onna ogx                                               # CPU engine
+python3 -I ogx_cmp.py s2.ogx ../onna/ogx img.rgb                     # C -e cpu == golden
+make -C tools/onna ORACLE=1 ogx && python3 -I ogx_cmp.py -e oracle s2.ogx ../onna/ogx img.rgb
+```
+Results (synthetic 320x320 images):
+- vs the float ONNX (onnxruntime), dequantized output: 1 layer max 1.2 LSB (mean 0.26), 2 layers
+  max 2.8 LSB. This is the check that catches converter bugs (transposed weights, wrong zp/padval,
+  dropped bias), which bit-exact golden == C cannot see.
+- C `-e cpu` == golden, and `-e oracle -c` (NNA engine sums == CPU conv, output == golden): 0 of
+  409600 / 204800 bytes differ, for the 3-channel 3x3/2 stem (generic `nna_conv` path, ps = 3,
+  no stem flag needed) and the 16->32 3x3/2 layer (padval 128).
+- Sums are over RAW uint8 codes, so `B = rint((bias - zmin)/s_acc) - zp_in * sum(w)`; the stem has
+  zp 0 / padval 0, later layers 128.
+- Only a plain Conv+SiLU chain converts so far; layer 3 of yolov9-t starts with a Slice.
+
+Oracle caveat: `tools/onna/oracle/prelude.h` lacks `port_phase[2]` that newer QEMU `ingenic-nna.c`
+has; this session built the oracle from a patched copy of the prelude outside the repo.
+Not done: MXU3 requant (`nna_vrq`) on the device, multi-layer calibration on real images.

@@ -1,0 +1,29 @@
+/*
+ * ogx: executor for the general OGX model format (docs/ogx-format.md), beside onnaq.
+ * M1 slice: Conv (+ SiLU or float head) on HWC uint8 codes. Convs run through nnaeng (a backend
+ * `be`, or the CPU reference when be == NULL); the requant is nnacpu's.
+ *
+ * Copyright (C) 2026 Thingino Project
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef OGX_H
+#define OGX_H
+#include <stdint.h>
+#include "nnaeng.h"
+
+struct ogx;
+
+/* load a model from memory (copied; 64-byte aligned inside). rec ids for nnaeng's W cache are
+ * assigned here, unique over every model in the process. NULL + message on stderr on error. */
+struct ogx *ogx_load(const uint8_t *file, long size);
+void ogx_free(struct ogx *m);
+
+int ogx_ntensors(const struct ogx *m);
+/* tensor info: dims (rank 3/4 NHWC -> h, w, c) and size in bytes */
+long ogx_tensor_bytes(const struct ogx *m, int t);
+const uint8_t *ogx_tensor(const struct ogx *m, int t);
+
+/* run the model. in: the input tensor's bytes (HWC). be NULL: the CPU reference conv. check != 0:
+ * with a backend, also run the CPU conv and compare the sums. 0 on success. */
+int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check);
+#endif

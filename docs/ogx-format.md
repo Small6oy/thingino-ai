@@ -1,0 +1,47 @@
+# OGX: the general model format of the T41 runtime (version 1)
+
+Written by `tools/onnx2nna/` from ONNX, read by `tools/onna/ogx.c` (executor) and
+`tools/onnx2nna/ogx.py` (NumPy executor = golden). Not venus `.bin`. Little-endian throughout; every
+blob starts 64-byte aligned (MXU3 needs aligned `q`).
+
+```
+header   64 B   char magic[4] = "OGX1"; u32 version = 1; u32 ntensors, nops, nblobs, flags(0);
+                u64 off_tensors, off_ops, off_blobs   (off_* are file offsets of the tables)
+tensors  ntensors x 96 B
+ops      nops x 128 B
+blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned)
+```
+
+## Tensor record (96 B)
+`char name[32]; u32 rank; u32 dims[6]; u8 dtype; u8 flags; u8 pad[2]; f32 scale; i32 zp;
+ i32 view_parent; u32 view_ch_off; u32 view_ps; u32 reserved[1]`
+- dims for rank 4 are **NHWC** (N = 1); rank 3 is HWC. Other ranks are plain row-major. The runtime
+  keeps HWC uint8 code tensors with pixel stride `ps` (>= C) as `nna_conv` consumes them.
+- dtype: 0 u8 code, 1 i8, 2 i32, 3 f32, 4 f16. Real value = `scale * (code - zp)`.
+- flags: bit0 model input, bit1 model output, bit2 **persistent state** (survives between calls;
+  M1 ignores it, reserved for GRU/Conv1D caches).
+- view: `view_parent >= 0` means this tensor is a channel slice of the parent (channel offset
+  `view_ch_off`, parent pixel stride `view_ps`). Zero-copy Concat/Split later; M1 sets -1.
+
+## Op record (128 B)
+`u32 type; u32 act; u32 nin; i32 in[4]; u32 nout; i32 out[2];
+ u32 kh, kw, stride, pad; i32 padval; u32 groups; u32 oc, ic;
+ i32 w_blob, b_blob, fl_blob, tab_blob; u32 reserved[...]` (zero-filled to 128 B)
+- type: 1 Conv (M1). act: 0 none, 1 relu, 3 silu, 4 head (float32 output = f32(S + B) * Fl).
+- Conv weights blob: int8 `[ky][kx][oc][ic]`; depthwise (`groups == oc == ic`) `[ky][kx][oc]`.
+  Symmetric per-output-channel, w in [-127, 127].
+- Requant, in the form the kernels consume (`tools/onna/nnacpu.c`): `B` int32[oc], `Fl` f32[oc],
+  and for act 3 the raw `int16[64]` SiLU table (`nna_silu_load` order). S is the NNA's sum of
+  `int8 w * uint8 code` over RAW codes (no zero point subtracted), so
+  `B[c] = rint((bias[c] - zmin) / s_acc[c]) - zp_in * sum(w[c])`, `Fl[c] = s_acc[c] / dz`,
+  `s_acc = s_in * s_w[c]`, and `dz = (zmax - zmin) / 32767` (`tools/onnx2nna/silu_table.py`).
+- **padval** is the input tensor's zero point (padding contributes real 0): 0 for the image stem,
+  128 for every later activation.
+- **No `rec` ids in the file.** nnaeng's weight cache is a static global keyed by `nna_node.rec`
+  (`NNA_MAXREC`); the executor assigns rec ids at load time, unique across every model in the
+  process (one process runs N models).
+
+## Conventions
+- Activations: uint8 codes, zero point 128 (SiLU/ReLU outputs, concat rescale, 16384 = 128*128 in
+  the table); image input: zero point 0, scale 1/255 (the ONNX input is RGB in [0,1]).
+- Image pixel layout: HWC RGB, 3 bytes per pixel.

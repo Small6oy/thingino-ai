@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Thingino Project
+# SPDX-License-Identifier: MIT
+"""OGX model format (docs/ogx-format.md): writer, reader, and the NumPy golden executor.
+
+The executor imports the kernel arithmetic from silu_table.kernel (== nna_requant_silu, checked
+bit-exact against nnacpu.c by silu_cmp.py); the integer conv is the NNA's: sums of int8 w * uint8
+RAW code, padding with padval.
+"""
+import struct
+import numpy as np
+import silu_table as st
+
+U8, I8, I32, F32, F16 = range(5)
+T_CONV = 1
+A_NONE, A_RELU, A_SILU, A_HEAD = 0, 1, 3, 4
+TENSOR_SZ, OP_SZ = 96, 128
+
+
+class Tensor:
+    def __init__(self, name, dims, dtype=U8, flags=0, scale=1.0, zp=128, view=(-1, 0, 0)):
+        self.name, self.dims, self.dtype, self.flags, self.scale, self.zp, self.view = \
+            name, list(dims), dtype, flags, scale, zp, view
+
+
+class Op:
+    def __init__(self, **k):
+        d = dict(type=T_CONV, act=A_NONE, inp=[], out=[], kh=1, kw=1, stride=1, pad=0, padval=128,
+                 groups=1, oc=0, ic=0, w=None, B=None, Fl=None, table=None)
+        d.update(k)
+        self.__dict__.update(d)
+
+
+class Model:
+    def __init__(self):
+        self.tensors, self.ops = [], []
+
+
+def _align(n, a=64):
+    return (n + a - 1) // a * a
+
+
+def write(m, path):
+    blobs = []
+
+    def blob(arr):
+        if arr is None:
+            return -1
+        blobs.append(np.ascontiguousarray(arr).tobytes())
+        return len(blobs) - 1
+    ops = b''
+    for o in m.ops:
+        wb, bb, fb, tb = blob(o.w), blob(o.B), blob(o.Fl), blob(o.table)
+        inp = (list(o.inp) + [-1] * 4)[:4]
+        out = (list(o.out) + [-1] * 2)[:2]
+        r = struct.pack('<III4iI2i', o.type, o.act, len(o.inp), *inp, len(o.out), *out)
+        r += struct.pack('<IIIIiIII4i', o.kh, o.kw, o.stride, o.pad, o.padval, o.groups, o.oc, o.ic,
+                         wb, bb, fb, tb)
+        ops += r.ljust(OP_SZ, b'\0')
+    ts = b''
+    for t in m.tensors:
+        d = (t.dims + [0] * 6)[:6]
+        r = struct.pack('<32sI6IBBxxfiiII', t.name.encode()[:31], len(t.dims), *d, t.dtype, t.flags,
+                        t.scale, t.zp, *t.view)
+        ts += r.ljust(TENSOR_SZ, b'\0')
+    off_t = 64
+    off_o = off_t + len(ts)
+    off_b = off_o + len(ops)
+    data0 = _align(off_b + 16 * len(blobs))
+    tab, body, pos = b'', b'', data0
+    for b in blobs:
+        tab += struct.pack('<QQ', pos, len(b))
+        pad = _align(pos + len(b)) - pos - len(b)
+        body += b + b'\0' * pad
+        pos += len(b) + pad
+    hdr = struct.pack('<4sIIIIIQQQ', b'OGX1', 1, len(m.tensors), len(m.ops), len(blobs), 0, off_t, off_o, off_b)
+    out = hdr.ljust(64, b'\0') + ts + ops + tab
+    out = out.ljust(data0, b'\0') + body
+    open(path, 'wb').write(out)
+
+
+def read(path):
+    b = open(path, 'rb').read()
+    magic, ver, nt, no, nb, _, off_t, off_o, off_b = struct.unpack_from('<4sIIIIIQQQ', b, 0)
+    assert magic == b'OGX1' and ver == 1
+    blobs = [struct.unpack_from('<QQ', b, off_b + 16 * i) for i in range(nb)]
+
+    def blob(i, dt):
+        return None if i < 0 else np.frombuffer(b, dt, offset=blobs[i][0], count=blobs[i][1] // np.dtype(dt).itemsize)
+    m = Model()
+    for i in range(nt):
+        f = struct.unpack_from('<32sI6IBBxxfiiII', b, off_t + TENSOR_SZ * i)
+        m.tensors.append(Tensor(f[0].rstrip(b'\0').decode(), f[2:2 + f[1]], f[8], f[9], f[10], f[11], tuple(f[12:15])))
+    for i in range(no):
+        base = off_o + OP_SZ * i
+        ty, act, nin, i0, i1, i2, i3, nout, o0, o1 = struct.unpack_from('<III4iI2i', b, base)
+        kh, kw, s, p, pv, g, oc, ic, wb, bb, fb, tb = struct.unpack_from('<IIIIiIII4i', b, base + 40)
+        m.ops.append(Op(type=ty, act=act, inp=[i0, i1, i2, i3][:nin], out=[o0, o1][:nout], kh=kh, kw=kw,
+                        stride=s, pad=p, padval=pv, groups=g, oc=oc, ic=ic, w=blob(wb, np.int8),
+                        B=blob(bb, '<i4'), Fl=blob(fb, '<f4'), table=blob(tb, '<i2')))
+    return m
+
+
+def conv_int(x, w, o):
+    """sums of int8 w * uint8 RAW codes, padded with padval; x [H][W][C], w [ky][kx][oc][ic]"""
+    H, W, C = x.shape
+    pd, s, kh, kw = o.pad, o.stride, o.kh, o.kw
+    xp = np.full((H + 2 * pd, W + 2 * pd, C), o.padval, np.int64)
+    xp[pd:pd + H, pd:pd + W] = x
+    OH, OW = (H + 2 * pd - kh) // s + 1, (W + 2 * pd - kw) // s + 1
+    S = np.zeros((OH, OW, o.oc), np.int64)
+    w = w.reshape(kh, kw, o.oc, o.ic).astype(np.int64)
+    for ky in range(kh):
+        for kx in range(kw):
+            S += np.einsum('hwc,oc->hwo', xp[ky:ky + s * OH:s, kx:kx + s * OW:s, :], w[ky, kx])
+    return S
+
+
+def run(m, inputs):
+    """inputs: {tensor index: uint8 HWC array}; returns {tensor index: array} for all tensors"""
+    v = dict(inputs)
+    for o in m.ops:
+        assert o.type == T_CONV and o.act in (A_SILU, A_HEAD)
+        S = conv_int(v[o.inp[0]], o.w, o)
+        if o.act == A_SILU:
+            tb = o.table.astype(np.int16)
+            dy = np.concatenate([tb[0:32:2], tb[1:32:2]])
+            y = np.concatenate([tb[32::2], tb[33::2]])
+            v[o.out[0]] = st.kernel(S, o.B.astype(np.int64), o.Fl, dy, y).astype(np.uint8)
+        else:
+            v[o.out[0]] = ((S + o.B).astype(np.float32) * o.Fl).astype(np.float32)
+    return v
