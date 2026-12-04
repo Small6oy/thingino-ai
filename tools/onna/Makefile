@@ -99,3 +99,7 @@ endif
 # ogx.mips: static T41 build of the CPU executor (-e cpu); MIPSCC=mipsel-linux-gnu-gcc works (glibc static runs on the uClibc board)
 ogx.mips: ogxmain.c ogx.c nnaeng.c nnacpu.c ogx.h nnacpu.h nnaeng.h
 	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -static -o $@ ogxmain.c ogx.c nnaeng.c nnacpu.c -lm
+
+# ogx-nna.mips: the same with `-e nna` (the real NNA through the MXU3 backend). Run it only with rvd stopped.
+ogx-nna.mips: ogxmain.c ogx.c nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ ogxmain.c ogx.c nnaeng.c nnacpu.c be_mxu3.c -lm
