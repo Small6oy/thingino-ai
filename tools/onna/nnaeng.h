@@ -49,6 +49,9 @@ struct nna_rq {
 	const uint8_t *post;	/* QSUM: a 256-byte table applied to every output byte, or NULL */
 };
 
+/* drop a record's cached W entries (the record id may then be reused by another conv) */
+void nna_rec_free(int rec);
+
 /* one conv on the NNA: in = HWC uint8 codes (C channels, ps bytes per pixel: C, or 32 for C = 16). With rq == NULL the int32 sums go to
  * S (OH x OW x oc); with rq they are requantized straight into rq->q.
  * 0 on success, -1 if the layer does not fit this tiling (message on stderr). */

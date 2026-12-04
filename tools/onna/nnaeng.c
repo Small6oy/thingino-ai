@@ -71,6 +71,12 @@ static void put_entries(const struct nna_be *be, const uint8_t *e, int n)
  * rejects a record past the end (YOLO-style graphs have 300+) */
 static uint8_t *wcache[NNA_MAXREC];
 
+void nna_rec_free(int rec)
+{
+	if (rec >= 0 && rec < NNA_MAXREC)
+		free(wcache[rec]), wcache[rec] = NULL;
+}
+
 static void common_regs(const struct nna_be *be, int padval, int fw, int fh, int r21)
 {
 	be->cmd(be->ctx, 0);				/* reset */

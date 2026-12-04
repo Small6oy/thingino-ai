@@ -33,3 +33,5 @@ tools/onna/oracle/nnaoracle.c
 tools/onna/oracle/nnaoracle.o
 tools/onna/ogxdec
 tools/onna/ogxdec.mips
+tools/onna/ogxmulti
+tools/onna/ogxmulti.mips

@@ -54,6 +54,13 @@ PY
 	done
 	make -s -C "$ONNA" ogxdec
 	python3 "$HERE/dec_test.py" "$ONNX" "$EVAL" "$ONNA/ogxdec" 20 | tail -n 2
+	# multi-model: the whole network + a cut in one process, interleaved, then 12 load/run/free cycles
+	python3 "$HERE/convert.py" "$ONNX" "$W/cut.ogx" --until /m/model.22/cv5/act/Mul_output_0 --cal "$CAL" --eval "$EVAL" --scales "$SCALES" --act $ACT >/dev/null
+	make -s -C "$ONNA" ORACLE=1 QEMU_NNA_C="$QNNA" ogxmulti
+	for E in cpu oracle; do
+		"$ONNA/ogxmulti" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | tail -n 2
+		"$ONNA/ogxmulti" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | grep -q "interleaved x3: 0 outputs differ" || { echo "ogxmulti $E FAILED"; exit 1; }
+	done
 fi
 rm -rf "$W"
 echo "GATE OK"

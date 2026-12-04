@@ -13,6 +13,13 @@
 
 struct ogx;
 
+/* Contexts: one ogx per model, any number alive at once (a YOLO and an audio model share one process and
+ * one NNA). Concurrency rule: ONE ogx_run at a time across ALL contexts (the caller serializes): there is
+ * one NNA, its register state, the nnaeng/MXU3 caches and the CPU0 pinning are process-wide. Loads and
+ * frees are not safe against a running ogx_run either. Runs of different models may interleave freely
+ * between calls (ogxmulti checks that each output stays byte-identical to the model's solo run).
+ * ogx_free returns the model's NNA weight-cache records, so load/run/free can repeat indefinitely. */
+
 /* load a model from memory (copied; 64-byte aligned inside). rec ids for nnaeng's W cache are
  * assigned here, unique over every model in the process. NULL + message on stderr on error. */
 struct ogx *ogx_load(const uint8_t *file, long size);

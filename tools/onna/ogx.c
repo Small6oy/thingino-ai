@@ -70,7 +70,16 @@ struct ogx {
 
 static long tpx(const struct otensor *t) { return (long)t->dims[t->rank - 3] * (long)t->dims[t->rank - 2]; }
 
-static int next_rec;			/* nnaeng's W cache is keyed by rec: unique over all models */
+/* nnaeng's W cache is keyed by rec: unique over the models alive in the process; ogx_free gives them back */
+static uint8_t rec_used[NNA_MAXREC];
+
+static int rec_alloc(void)
+{
+	for (int r = 0; r < NNA_MAXREC; r++)
+		if (!rec_used[r])
+			return rec_used[r] = 1, r;
+	return -1;
+}
 
 #define ERR(...) do { fprintf(stderr, "ogx: " __VA_ARGS__); fputc('\n', stderr); goto fail; } while (0)
 
@@ -157,10 +166,15 @@ void ogx_free(struct ogx *m)
 {
 	if (!m)
 		return;
+	for (int i = 0; m->op && i < m->no; i++)
+		if (m->op[i].type == T_CONV && m->op[i].nd.wq) {	/* nd.wq is set together with the rec */
+			nna_rec_free(m->op[i].nd.rec);
+			rec_used[m->op[i].nd.rec] = 0;
+		}
 	free(m->arena), free(m->ms);
 	free(m->S), free(m->lut);
 #ifdef ONNA_MXU3
-	for (int i = 0; i < m->no; i++)
+	for (int i = 0; m->op && i < m->no; i++)
 		free(m->op[i].vrq);
 #endif
 	free(m->t), free(m->op), free(m->buf);
@@ -260,9 +274,11 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 				nna_silu_load(&o->tb, bp[3]);
 			else if (o->act == A_SILU_LUT)
 				o->lut = bp[3];
-			if (next_rec >= NNA_MAXREC)
-				ERR("more than %d convs in the process (nnaeng's W cache)", NNA_MAXREC);
-			o->nd = (struct nna_node){ .rec = next_rec++, .oc = (int)o->oc, .ic = (int)o->ic, .kh = (int)o->kh,
+			int rec = rec_alloc();
+
+			if (rec < 0)
+				ERR("more than %d convs alive in the process (nnaeng's W cache)", NNA_MAXREC);
+			o->nd = (struct nna_node){ .rec = rec, .oc = (int)o->oc, .ic = (int)o->ic, .kh = (int)o->kh,
 						   .kw = (int)o->kw, .stride = (int)o->stride, .pad = (int)o->pad,
 						   .padval = o->padval, .dw = 0, .wq = (int8_t *)(uintptr_t)o->w };
 			long ns = tpx(&m->t[o->out[0]]) * (long)o->oc;

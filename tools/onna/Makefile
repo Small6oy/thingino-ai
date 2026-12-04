@@ -77,7 +77,7 @@ check-vadd: vaddtest.mips
 	$(QEMU) -cpu XBurst2-MXU3.1 ./vaddtest.mips $(MODEL) | tail -1
 
 clean:
-	rm -f ogx ogxdec ogxdec.mips test_cpu test_cpu.mips onnaq onnaq.mips mxu3test.mips vrqtest.mips vaddtest.mips vrqbench.mips rqbench.mips oracle/nnaoracle.c oracle/nnaoracle.o
+	rm -f ogx ogxdec ogxdec.mips ogxmulti ogxmulti.mips test_cpu test_cpu.mips onnaq onnaq.mips mxu3test.mips vrqtest.mips vaddtest.mips vrqbench.mips rqbench.mips oracle/nnaoracle.c oracle/nnaoracle.o
 
 .PHONY: all mips check check-mips check-vrq check-vadd clean
 
@@ -99,6 +99,16 @@ endif
 # ogxdec.mips: the decode on the T41 (a CPU job: no NNA, no rvd stop needed)
 ogxdec.mips: ogxdec_main.c ogxdec.c ogxdec.h
 	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -static -o $@ ogxdec_main.c ogxdec.c -lm
+
+# ogxmulti: the multi-model / reload test (ORACLE=1 for -e oracle)
+ogxmulti: ogxmulti.c $(OGXSRC) ogx.h nnacpu.h nnaeng.h
+ifeq ($(ORACLE),1)
+ogxmulti: oracle/nnaoracle.o
+endif
+	$(CC) $(CFLAGS) $(WARN) $(FP) -Wno-unused-function -o $@ ogxmulti.c $(filter-out ogxmain.c,$(OGXSRC)) -lm
+
+ogxmulti.mips: ogxmulti.c ogxmain.c ogx.c nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -Wno-unused-function -o $@ ogxmulti.c ogx.c nnaeng.c nnacpu.c be_mxu3.c -lm
 
 # ogx.mips: static T41 build of the CPU executor (-e cpu); MIPSCC=mipsel-linux-gnu-gcc works (glibc static runs on the uClibc board)
 ogx.mips: ogxmain.c ogx.c nnaeng.c nnacpu.c ogx.h nnacpu.h nnaeng.h

@@ -20,6 +20,7 @@ echo "== frame 400 with -c"
 ./ogx-nna.mips -e nna -c full.ogx f400.rgb n400 2> n400.log; rc=$?; echo rc=$rc
 [ $rc -eq 0 ] || { tail -5 n400.log; exit 1; }
 echo "fused lines: $(grep -c 'fused requant' n400.log), nonzero fused: $(grep 'fused requant' n400.log | grep -vc ': 0 ')"
+echo "vector-add lines: $(grep -c 'vector add vs reference' n400.log), nonzero: $(grep 'vector add vs reference' n400.log | grep -vc ': 0 bytes')"
 echo "engine-sum lines: $(grep -c 'engine sums' n400.log), nonzero: $(grep 'engine sums' n400.log | grep -vc ': 0 of')"
 tail -3 n400.log
 for h in 130 131 171 172 207 208; do same n400.$h d400.$h && echo head $h same || echo "DIFF 400 $h"; done
@@ -36,5 +37,9 @@ if [ -x ./ogxdec.mips ]; then
 		time ./ogxdec.mips 320 18 0.05 0.4 x$i.full x$i.dets t$i.207 t$i.208 t$i.171 t$i.172 t$i.130 t$i.131
 		same x$i.dets r$i.dets && echo "dets $i same as host" || echo "DIFF dets $i (host $(wc -l < r$i.dets), device $(wc -l < x$i.dets) lines)"
 	done
+fi
+if [ -x ./ogxmulti.mips ] && [ -f cut.ogx ]; then
+	echo "== two models in one process (interleaved) + 12 reloads, on the NNA"
+	./ogxmulti.mips -e nna f400.rgb full.ogx cut.ogx 2>&1 | tail -3
 fi
 echo "rvd-running samples: $(grep -c running $D/poll.log)"
