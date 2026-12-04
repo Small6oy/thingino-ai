@@ -30,16 +30,15 @@ SIZE = 320
 
 import quant
 
-load_images = quant.load_images
 body_and_classes = quant.body_and_classes
 
 
-def silu_lut_q(s, zp, kind, zmin=None, zhi=0.0):
+def silu_lut_q(s, zp, kind, zmin=None, zhi=0.0, fit=False):
     """uint8 code for every table index i (t = i - 1, t in -1 .. 32767) and the (zmin, dz) mapping.
     kind 'pwl': the device's 32-segment table (nna_silu_lut); 'exact': exact SiLU on the same grid."""
     import silu_table as st
     zmin = cv.ZMIN if zmin is None else zmin
-    dy, y, zmax = st.silu_table(zmin, zhi, s, zp)
+    dy, y, zmax = st.silu_table(zmin, zhi, s, zp, fit)
     dz = (zmax - zmin) / (st.NSEG * st.SEG)
     t = np.arange(-1, st.TMAX + 1, dtype=np.int64)
     if kind == 'pwl':
@@ -93,7 +92,7 @@ def make_sim(m, qpoints, table, init, act='qdq', prerange=None):
                 continue
             zl, zh = prerange[o] if prerange else (None, 0.0)
             zl = None if zl is None else float(np.clip(min(zl, -1.5), -8.0, -1.5))
-            q, dz, zmin_ = silu_lut_q(s, zp, 'pwl' if act in ('pwl', 'pwlrange') else 'exact', zl, zh)
+            q, dz, zmin_ = silu_lut_q(s, zp, 'pwl' if act.startswith('pwl') else 'exact', zl, zh, act.endswith('fit') or act.endswith('fitrange'))
             c = silu_conv[o]
             mm.graph.initializer.append(nh.from_array(q, o + '_lut'))
             for nm, val in (('zmin', zmin_), ('dz', dz), ('lo', -1.0), ('hi', 32767.0)):
@@ -186,30 +185,39 @@ def agreement(fl, qs, gray):
 
 def run(a):
     m = onnx.load(a.onnx)
-    cal, ev = quant.load_images(a.images, a.cal)
-    print(f'images: {len(cal)} calibration, {len(ev)} evaluation; kmax {a.kmax}, zp {a.zp}, act {a.act}')
-    table, info = quant.scale_table(m, cal, a.kmax, a.zp)
+    table, info = quant.get_scales(m, a.cal, a.kmax, a.zp, a.scales)
+    ev = quant.load_dir(a.eval)
+    print(f'{len(quant.files_of(a.cal))} calibration images, {len(ev)} evaluation; kmax {a.kmax}, zp {a.zp}, act {a.act}')
     body, qpoints, find, prod, init = quant.body_and_classes(m)
-    print(f'body tensors {len(body)}, quantization points {len(qpoints)}, scale classes {len(info["cls"])}')
-    sim = make_sim(m, qpoints, table, init, a.act, info['pre'] if a.act in ('pwlrange',) else None)
+    sim = make_sim(m, qpoints, table, init, a.act, info['pre'] if a.act in ('pwlrange', 'pwlfitrange') else None)
     fs, ss = session(m), session(sim)
     inp = m.graph.input[0].name
-    F, S, gray = [], [], []
+    F, S6, S5, S1, gray = [], [], [], [], []
     sq = {'box': [], 'cls': []}
     for i, im in enumerate(ev):
         x = (im.astype(np.float32) / 255).transpose(2, 0, 1)[None]
         f = fs.run(None, {inp: x})[0]; s = ss.run(None, {inp: x})[0]
-        F.append(decode(f)); S.append(decode(s)); gray.append(bool((im[..., 0] == im[..., 1]).all() and (im[..., 1] == im[..., 2]).all()))
+        F.append(decode(f)); S6.append(decode(s)); S5.append(decode(s, 0.5)); S1.append(decode(s, 0.1))
+        gray.append(bool((im[..., 0] == im[..., 1]).all() and (im[..., 1] == im[..., 2]).all()))
         for k, sl in (('box', slice(0, 4)), ('cls', slice(4, 22))):
             ff, ss_ = f[0, sl], s[0, sl]
             sq[k].append(10 * np.log10((ff ** 2).sum() / max(((ff - ss_) ** 2).sum(), 1e-12)))
     gray = np.array(gray)
-    for name, sel in (('all', np.ones(len(ev), bool)), ('color', ~gray), ('gray', gray)):
+    n = len(ev)
+    sets = [('all', np.ones(n, bool)), ('color', ~gray), ('gray', gray)]
+    if a.split:
+        first = np.arange(n) < a.split
+        sets = [('tune[:%d]' % a.split, first), ('report', ~first), ('report-gray', (~first) & gray)]
+    for name, sel in sets:
         idx = np.where(sel)[0]
-        r = agreement([F[i] for i in idx], [S[i] for i in idx], None)
+        r = agreement([F[i] for i in idx], [S6[i] for i in idx], None)
         lo, hi = wilson(r['hit'], r['n_float_dets'])
-        print(f'  {name:5s} n={len(idx):4d} float dets {r["n_float_dets"]:4d} | recall {100 * r["recall"]:5.1f}% [{100 * lo:.1f}, {100 * hi:.1f}] | '
-              f'new FP/img {r["new_fp_per_img"]:.3f} | score drift med {r["drift_med"]:.3f} max {r["drift_max"]:.3f}')
+        r5 = agreement([F[i] for i in idx], [S5[i] for i in idx], None)
+        r1 = agreement([F[i] for i in idx], [S1[i] for i in idx], None)
+        miss = r['n_float_dets'] - r['hit']
+        print(f'  {name:11s} n={len(idx):4d} float dets {r["n_float_dets"]:4d} | recall(q>=.6) {100 * r["recall"]:5.1f}% [{100 * lo:.1f}, {100 * hi:.1f}] '
+              f'| recall(q>=.5) {100 * r5["recall"]:5.1f}% | box exists at any score>=.1 for {100 * (r1["hit"] - r["hit"]) / max(miss, 1):.0f}% of the {miss} misses '
+              f'| new FP/img {r["new_fp_per_img"]:.3f} | drift med {r["drift_med"]:.3f} max {r["drift_max"]:.3f}')
     print(f'  head SQNR: boxes median {np.median(sq["box"]):.1f} dB, class scores median {np.median(sq["cls"]):.1f} dB (worst {min(sq["cls"]):.1f})')
 
 
@@ -227,9 +235,10 @@ def validate(a):
     """sim vs golden on a cut; both use quant.scale_table, asserted equal; per-tensor SQNR compared"""
     import ogx
     m = onnx.load(a.onnx)
-    cal_i, ev_i = quant.load_images(a.images, a.cal)
-    mdl, nodes, idx, _ = cv.convert(a.onnx, a.validate, quant.SIZE, cal_i, a.kmax, a.zp)
-    table, _ = quant.scale_table(m, cal_i, a.kmax, a.zp)
+    scales = quant.get_scales(m, a.cal, a.kmax, a.zp, a.scales)
+    ev_i = quant.load_dir(a.eval)
+    mdl, nodes, idx, _ = cv.convert(a.onnx, a.validate, quant.SIZE, scales)
+    table = scales[0]
     for t, i in idx.items():
         if t in table:
             assert abs(mdl.tensors[i].scale - table[t][0]) <= 1e-7 * table[t][0] and mdl.tensors[i].zp == table[t][1], t
@@ -260,12 +269,14 @@ def validate(a):
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
-    ap.add_argument('onnx'), ap.add_argument('images', nargs='+')
-    ap.add_argument('--cal', type=int, default=100)
+    ap.add_argument('onnx')
+    ap.add_argument('--cal', nargs='+', required=True), ap.add_argument('--eval', nargs='+', required=True)
+    ap.add_argument('--scales', help='scale table file (shared with convert.py): read if present, else written')
     ap.add_argument('--kmax', type=int, default=5)
     ap.add_argument('--zp', default='fit', choices=['fit', '128'])
-    ap.add_argument('--act', default='pwl', choices=['qdq', 'pwl', 'pwlrange', 'exactlut'],
-                    help='qdq: exact SiLU; pwl: the device table (default); exactlut: exact SiLU through the t grid')
+    ap.add_argument('--act', default='pwlfit', choices=['qdq', 'pwl', 'pwlrange', 'pwlfit', 'pwlfitrange', 'exactlut'],
+                    help='pwlfit (default): what the converter emits; exactlut: converter --act lut; pwl: interpolated table; qdq: exact SiLU')
+    ap.add_argument('--split', type=int, default=0, help='report the first N eval images as "tune", the rest as "report"')
     ap.add_argument('--validate', help='tensor name: sim vs golden on this cut')
     a = ap.parse_args()
     validate(a) if a.validate else run(a)

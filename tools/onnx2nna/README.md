@@ -76,35 +76,41 @@ rejects non-u8 tensors), multi-output save, the 6 `group=4` head convs.
 ## Go/no-go: whole-network int8 fake-quant (evalsim.py), published yolov9-t-v22 @320, PTQ only
 `evalsim.py` simulates the full int8 network in onnxruntime (int8 per-channel weights, u8 activations
 with the converter's class scales and zero points, Slice/Concat/MaxPool/Resize on the grid, float head
-convs and DFL decode) and scores detection agreement against the float model. It shares `quant.py`
-with `convert.py` (image loader, scale classes over the whole body, one calibration statistic;
-the two scale tables are asserted equal by `--validate`).
-Data: 100 COCO val2017 images calibrate, 1200 disjoint ones evaluate (ids from
-`train/manifest/val.tsv.gz`, fetched to a scratch dir, never committed), every 4th grayscale,
-squash-resized to 320x320 as Frigate does. Decode as dbro's `frigate_shim.py`; the float model's
-detections at conf 0.6 (872) are the pseudo ground truth. Recall CI is Wilson 95%.
+convs and DFL decode) and scores detection agreement against the float model. `convert.py` and
+`evalsim.py` share `quant.py` and one saved scale table (`--scales FILE`, calibrated once;
+`--validate` asserts the converter's tensor scales equal it). Activation modes match the converter:
+`pwlfit` (default) = `convert.py --act pwl`, `exactlut` = `--act lut`, `pwl` = interpolated table,
+`qdq` = exact SiLU (optimistic: ~5 dB). Each is validated against the golden on the model.4 cut
+(per-tensor SQNR vs float, median |sim - golden| 0.05-0.12 dB; at the cut 17.4 vs 17.4 dB for pwlfit).
+Data (scratch dirs, never committed): `--cal` 100 COCO val2017 images, `--eval` 1200 disjoint ones
+(ids from `train/manifest/val.tsv.gz`), every 4th grayscale, squash-resized to 320x320 as Frigate
+does. Decode as dbro's `frigate_shim.py`; float detections at conf 0.6 are the pseudo ground truth
+(872; 305 in the first 400 images, 565 in the other 800). Wilson 95% CIs.
 Calibration statistic (quant.py): a class's `hi` is the k-th largest per-image max over the
-calibration images (kmax = k, default 5), `lo` the k-th smallest per-image min; zp 'fit' makes
-[lo, hi] span 0..255, '128' uses s = hi/127. (An earlier "p99.999" statistic pooled random samples
-and is gone.)
+calibration images (kmax, default 5), `lo` the k-th smallest per-image min; zp 'fit' makes
+[lo, hi] span 0..255.
 
-**The device's 32-segment SiLU table is the bottleneck, not the quantization.** Uniform segments
-over [-8, z(q=255)] can be 4+ wide for layers with a big output scale, so one segment spans SiLU's
-whole curved region (error up to ~1.5 codes). The simulator emulates the real table (`--act pwl`,
-validated: per-tensor SQNR vs float agrees with the golden to a median 0.12 dB; the exact-SiLU `qdq`
-mode was 5.4 dB optimistic). All with zp fit, kmax 5:
+**Finding: venus's 32-segment SiLU table loses accuracy only because its lines interpolate at the
+segment edges.** A chord of SiLU's convex middle always overshoots, so the error is one-signed and sits
+exactly where activations live (|z| < 4). Fitting each segment's line by least squares (segments need
+not join; same table format, same fast vector requant) removes it. Held-out 800 images, kmax 5, zp fit
+(the 78.2% / 94.6% rows are on all 1200; kmax chosen on the first 400 was not distinguishable):
 
-| activation path | recall of float dets [95% CI] | new FP/img | score drift (med/max) | class SQNR |
-|---|---|---:|---|---:|
-| 32-segment table (act 3) | 78.2% [75.4, 80.8] (gray 75.8) | 0.011 | 0.030 / 0.216 | 11.0 dB |
-| same, per-conv tight range | 80.5% [77.7, 83.0] (gray 76.7) | 0.013 | 0.028 / 0.274 | 11.5 dB |
-| **exact SiLU LUT (act 5)** | **94.6% [92.9, 95.9]** (color 94.8, gray 94.2 [90.3, 96.6]) | 0.023 | 0.010 / 0.112 | 19.3 dB |
+| activation path | recall of float dets, q>=.6 [95% CI] | recall at q>=.5 | new FP/img | class SQNR |
+|---|---|---:|---:|---:|
+| interpolated 32-segment table (venus) | 78.2% [75.4, 80.8] (all 1200) | - | 0.011 | 11.0 dB |
+| **least-squares-fitted table (converter default)** | **95.0% [92.9, 96.5]** (gray 94.8 [90.1, 97.4]) | 99.8% | 0.029 | 19.1 dB |
+| exact 32 KB LUT (`--act lut`) | 95.0% [92.9, 96.5] (gray 91.6 [86.2, 95.0]) | 100% | 0.028 | 19.2 dB |
 
-The converter therefore emits act 5 (`uint8[32769]` LUT through `nna_requant_lut`, the path onnaq's
-SiLU kind already uses on the NNA). Verified: LUT == compiled `nna_requant_lut` bit-exact
-(silu_cmp), model.4 cut per-layer error worst conv 0.52 LSB / Add 0.76, C cpu and oracle == golden,
-padval = a non-128 zero point works on the NNA oracle, output SQNR at model.4 17.2 dB (table: 12.3).
-Open: device speed of the LUT requant vs the vector PWL requant (nna_vrq) is unmeasured; a LUT per
-scale class is 32 KB (<= ~4.4 MB per model, stored once per class).
-Earlier numbers in this file (p99.9 etc.) came from the exact-SiLU simulator and the old statistic;
-treat them as superseded. Gate: `gate.sh model.onnx imgdir...` (run before commits).
+Almost every "miss" is a threshold flip, not a lost detection: recall against quantized detections at
+>= 0.5 is 99.6-100%, and for nearly every miss a same-class IoU>=0.5 box exists at a lower score.
+So the 95% figure is about threshold calibration (a float 0.61 landing at 0.59), not about PTQ losing
+objects. kmax 1/3/5/10 on the held-out 800: 93.6 / 95.0 / 95.0 / 94.2%, all inside each other's CI.
+Speed: the fitted table runs on the existing all-vector `nna_vrq` requant; the exact LUT would not
+(docs/nna-runtime.md speed round 4: lookup-table requant 302 ms vs vector 220 ms at that stage), which is why
+the fitted table, not the LUT, is the default.
+Verified: fitted tables within 1 code of exact SiLU and bit-exact vs compiled nnacpu.c (silu_cmp, 2.9M
+values); gate (`gate.sh model.onnx caldir evaldir`, run before commits): worst conv 0.86 LSB per layer,
+Add <= 0.76, copy ops exact, C cpu and oracle == golden at four cuts, padval = a non-128 zero point.
+Open: the whole-network verdict above is for COCO; the right final calibration/eval set is real
+Wyze v4 frames, day and night (COCO grayscale is a weak night-IR stand-in).

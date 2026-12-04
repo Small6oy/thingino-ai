@@ -27,11 +27,12 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
 `u32 type; u32 act; u32 nin; i32 in[4]; u32 nout; i32 out[2];
  u32 kh, kw, stride, pad; i32 padval; u32 groups; u32 oc, ic;
  i32 w_blob, b_blob, fl_blob, tab_blob; i32 attr[4]` (at byte 88; zero-filled to 128 B)
-- act 5 **SiLU LUT** (the converter's default): the op's table blob is `uint8[32769]` (index `t + 1`) and
+- act 3 is the converter's default; its table is least-squares fitted per segment (silu_table.py `fit`),
+  not interpolated at the edges (the interpolation error is one-signed and costs ~16 points of detection recall).
+- act 5 **SiLU LUT** (`convert.py --act lut`): the op's table blob is `uint8[32769]` (index `t + 1`) and
   `q = lut[clip(rint(f32(S + B) * Fl), -1, 32767) + 1]` (`nna_requant_lut`); `silu_table.silu_lut`
   builds it from exact SiLU on a grid that ends where q reaches 255. LUTs are shared between ops
-  (stored once). act 3 (the 32-segment piecewise-linear table venus uses) stays supported but is
-  1-2 codes off for wide ranges (see tools/onnx2nna/README.md).
+  (stored once). A lookup requant is slower on the camera than the vector one act 3 uses.
 - type: 1 Conv, 2 Slice (channels attr[0] .. attr[0]+attr[1]), 3 Concat (channel axis, <= 4 inputs),
   4 AvgPool (kh x kw, stride, no pad: q = (sum + n/2) / n, integer, round half up), 5 Add
   (attr = wA, wB, B, T: the NNA's QSUM add, `out = clip(floor((64 (wA a + wB b) + B) / T) + 128)`,

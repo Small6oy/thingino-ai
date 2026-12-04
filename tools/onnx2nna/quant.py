@@ -22,22 +22,49 @@ import onnxruntime as ort
 SIZE = 320
 
 
-def load_images(dirs, ncal, seed=0):
-    """(calibration, evaluation) lists of SIZE x SIZE RGB uint8, squash-resized as Frigate does;
-    every 4th image is grayscale replicated to 3 channels (night-IR stand-in); shuffled once with
-    `seed`; the first `ncal` calibrate, the rest evaluate (disjoint)."""
+def load_dir(dirs):
+    """SIZE x SIZE RGB uint8 images of every *.jpg in `dirs` (sorted by path, no shuffling),
+    squash-resized as Frigate does; every 4th image is grayscale replicated to 3 channels (a
+    night-IR stand-in). Calibration and evaluation sets are separate directories, so they are
+    disjoint by construction and no tool depends on a shuffle."""
     from PIL import Image
     if isinstance(dirs, str):
         dirs = [dirs]
-    files = sorted(f for d in dirs for f in glob.glob(d + '/*.jpg'))
-    np.random.default_rng(seed).shuffle(files)
     out = []
-    for i, f in enumerate(files):
+    for i, f in enumerate(sorted(f for d in dirs for f in glob.glob(d + '/*.jpg'))):
         im = Image.open(f).convert('RGB')
         if i % 4 == 3:
             im = im.convert('L').convert('RGB')
         out.append(np.asarray(im.resize((SIZE, SIZE), Image.BILINEAR)))
-    return out[:ncal], out[ncal:]
+    return out
+
+
+def files_of(dirs):
+    if isinstance(dirs, str):
+        dirs = [dirs]
+    return sorted(f for d in dirs for f in glob.glob(d + '/*.jpg'))
+
+
+def get_scales(m, cal_dirs, kmax, zpmode, path=None):
+    """The scale table (+ info), from `path` if that file exists and was made with the same
+    calibration files / kmax / zp mode, else calibrated now and written to `path`."""
+    import json, hashlib, os
+    files = files_of(cal_dirs)
+    key = hashlib.sha1('\n'.join(os.path.basename(f) for f in files).encode()).hexdigest()[:12]
+    if path and os.path.exists(path):
+        j = json.load(open(path))
+        if (j['kmax'], j['zp'], j['cal_key']) == (kmax, zpmode, key):
+            table = {t: (float(v[0]), int(v[1])) for t, v in j['table'].items()}
+            info = dict(pre={t: tuple(v) for t, v in j['pre'].items()}, cls={}, members={}, find=None)
+            return table, info
+        raise SystemExit(f'{path}: made with kmax {j["kmax"]} zp {j["zp"]} cal {j["cal_key"]}, '
+                         f'asked for {kmax} {zpmode} {key}; delete it to recalibrate')
+    table, info = scale_table(m, load_dir(cal_dirs), kmax, zpmode)
+    if path:
+        json.dump(dict(kmax=kmax, zp=zpmode, cal_key=key, n_cal=len(files),
+                       table={t: list(v) for t, v in table.items()},
+                       pre={t: list(v) for t, v in info['pre'].items()}), open(path, 'w'))
+    return table, info
 
 
 def body_and_classes(m, until=None):

@@ -22,8 +22,8 @@ def main():
     rng = np.random.default_rng(1)
     bad = tot = 0
     for zmin, zmaxc, s_out, zp in [(-8, 8, .1, 128), (-8, 16, .07, 128), (-10, 6, .05, 128), (-8, 24, .2, 128), (-8, 3, .02, 128),
-                                   (-12, 40, .5, 128), (-8, 8, .05, 6), (-8, 8, .03, 9), (-8, 8, .1, 3), (-8, 8, .2, 40)]:
-        dy, y, zmax = st.silu_table(zmin, 0.0, s_out, zp)
+                                   (-12, 40, .5, 128), (-8, 8, .05, 6), (-8, 8, .03, 9), (-8, 8, .1, 3), (-8, 8, .2, 40), (-8, 8, .53, 1)]:
+        dy, y, zmax = st.silu_table(zmin, 0.0, s_out, zp, fit=True)
         noc, npx = 48, 4000
         s_acc = 10 ** rng.uniform(-4, -2.5, noc)
         B, Fl = st.requant_params(s_acc, zmin, zmax)
