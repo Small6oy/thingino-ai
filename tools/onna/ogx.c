@@ -47,6 +47,9 @@ struct oop {
 	struct nna_silu tb;
 	const uint8_t *lut;	/* A_SILU_LUT: NNA_SILU_LUT bytes, shared between ops by the file */
 	struct nna_node nd;
+#ifdef ONNA_MXU3
+	struct nna_vrq *vrq;	/* per 32-oc block, for the MXU3 requant (made on first use) */
+#endif
 };
 
 struct ogx {
@@ -54,6 +57,7 @@ struct ogx {
 	int nt, no;
 	struct otensor *t;
 	struct oop *op;
+	uint8_t *lut;		/* scratch NNA_SILU_LUT for a fused A_SILU conv on an engine without the MXU3 requant */
 	int32_t *S;		/* one sums buffer for every conv, sized to the largest */
 	long smax;
 };
@@ -74,7 +78,11 @@ void ogx_free(struct ogx *m)
 		return;
 	for (int i = 0; i < m->nt; i++)
 		free(m->t[i].data);
-	free(m->S);
+	free(m->S), free(m->lut);
+#ifdef ONNA_MXU3
+	for (int i = 0; i < m->no; i++)
+		free(m->op[i].vrq);
+#endif
 	free(m->t), free(m->op), free(m->buf);
 	free(m);
 }
@@ -189,6 +197,8 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 			ERR("op %d: type %u", i, o->type);
 		}
 	}
+	if (!(m->lut = malloc(NNA_SILU_LUT)))
+		ERR("out of memory");
 	if (m->smax && !(m->S = malloc(sizeof(int32_t) * (size_t)m->smax)))
 		ERR("out of memory");
 	return m;
@@ -239,6 +249,84 @@ static int dimc(const struct otensor *t) { return (int)t->dims[t->rank - 1]; }
 
 #define BAD(fmt, ...) do { fprintf(stderr, "ogx: op %d: " fmt "\n", i, __VA_ARGS__); return -1; } while (0)
 
+/* the fused-requant description of a conv (0), or -1 when this conv/engine goes through the sums */
+static int fused_rq(struct ogx *m, struct oop *o, const struct nna_be *be, struct otensor *y, struct nna_rq *rq)
+{
+	(void)be;
+	memset(rq, 0, sizeof(*rq));
+	rq->B = o->B, rq->Fl = o->Fl;
+	if (o->act == A_HEAD)
+		rq->f = (float *)(void *)y->data;
+	else
+		rq->q = y->data;
+#ifdef ONNA_MXU3
+	if (o->act == A_SILU_LUT)
+		goto lut;		/* an exact-LUT conv has no MXU3 requant */
+	if (!o->vrq) {
+		int nob = ((int)o->oc + 31) / 32;
+
+		if (posix_memalign((void **)&o->vrq, 64, sizeof(struct nna_vrq) * (size_t)nob))
+			return -1;
+		for (int ob = 0; ob < nob; ob++) {
+			struct nna_vrq *v = &o->vrq[ob];
+
+			memset(v, 0, sizeof(*v));
+			for (int h = 0; h < 2; h++)
+				for (int c = 0; c < 16; c++)
+					if (32 * ob + 16 * h + c < (int)o->oc) {
+						v->B[h][c] = o->B[32 * ob + 16 * h + c];
+						v->Fl[h][c] = o->Fl[32 * ob + 16 * h + c];
+					}
+			if ((int)o->oc - 32 * ob == 16)		/* paired pixels use half 0's numbers twice */
+				for (int c = 0; c < 16; c++)
+					v->B[1][c] = v->B[0][c], v->Fl[1][c] = v->Fl[0][c];
+			if (o->act == A_SILU)
+				v->tb = o->tb;
+		}
+	}
+	rq->vrq = o->vrq;
+	if ((uintptr_t)y->data & 63)
+		return -1;
+	if (be->direct)
+		return 0;
+lut:
+#endif
+	if (o->act == A_SILU_LUT) {
+		rq->lut = o->lut;
+	} else if (o->act == A_SILU) {
+		nna_silu_lut(&o->tb, m->lut);
+		rq->lut = m->lut;
+	}
+	return 0;
+}
+
+/* -c after a fused conv: m->S holds the CPU sums; requantize them and compare with y */
+static int requant_check(struct ogx *m, int i, const struct oop *o, long npx, const struct otensor *y)
+{
+	long bad = 0, n = npx * (long)o->oc;
+	uint8_t *q = NULL;
+	float *f = NULL;
+
+	if (o->act == A_HEAD) {
+		if (!(f = malloc(sizeof(float) * (size_t)n)))
+			return -1;
+		nna_head(m->S, (int)npx, (int)o->oc, o->B, o->Fl, f);
+		bad = memcmp(f, y->data, sizeof(float) * (size_t)n) != 0;
+	} else {
+		if (!(q = malloc((size_t)n)))
+			return -1;
+		if (o->act == A_SILU_LUT)
+			nna_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, q);
+		else
+			nna_requant_silu(m->S, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, q);
+		for (long k = 0; k < n; k++)
+			bad += q[k] != y->data[k];
+	}
+	free(q), free(f);
+	fprintf(stderr, "ogx: op %d: fused requant vs CPU: %ld %s\n", i, bad, o->act == A_HEAD ? "(1 = differs)" : "bytes differ");
+	return bad ? -1 : 0;
+}
+
 static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 {
 	struct oop *o = &m->op[i];
@@ -248,6 +336,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	int OW = (W + 2 * (int)o->pad - (int)o->kw) / (int)o->stride + 1;
 	long npx = (long)OH * OW, want = npx * (long)o->oc * (o->act == A_HEAD ? 4 : 1);
 	int oh, ow;
+	struct nna_rq rq;
 
 	if (y->dtype != (o->act == A_HEAD ? 3 : 0))
 		BAD("conv output dtype %d for act %u", y->dtype, o->act);
@@ -255,6 +344,15 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	if (C != (int)o->ic || want != y->bytes || OH != dimh(y) || OW != dimw(y))
 		BAD("conv shape: C %d vs ic %u, out %dx%d vs %dx%d, %ld vs %ld bytes", C, o->ic, OH, OW, dimh(y), dimw(y),
 		    want, y->bytes);
+	if (be && !(o->oc & 15) && !fused_rq(m, o, be, y, &rq)) {
+		/* fused: the engine requantizes as it reads the sums back (y is written by nna_conv) */
+		if (nna_conv(be, x->data, H, W, C, C, &o->nd, NULL, &rq, &oh, &ow) || oh != OH || ow != OW)
+			BAD("nna_conv (fused) failed (%dx%d in)", H, W);
+		if (!check)
+			return 0;
+		conv_cpu(o, x->data, H, W, C, m->S);
+		return requant_check(m, i, o, npx, y);
+	}
 	if (be) {
 		if (nna_conv(be, x->data, H, W, C, C, &o->nd, m->S, NULL, &oh, &ow) || oh != OH || ow != OW)
 			BAD("nna_conv failed (%dx%d in)", H, W);
