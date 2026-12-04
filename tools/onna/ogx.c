@@ -25,7 +25,7 @@
 struct otensor {
 	char name[32];
 	uint32_t rank, dims[6];
-	uint8_t dtype, flags;
+	uint8_t dtype, flags;	/* dtype 0 u8 codes, 3 f32 (a head's float output) */
 	float scale;
 	int32_t zp;
 	int32_t view_parent;
@@ -113,11 +113,11 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 		t->dtype = p[60], t->flags = p[61];
 		t->scale = rdf(p + 64), t->zp = (int32_t)rd32(p + 68);
 		t->view_parent = (int32_t)rd32(p + 72);
-		if (t->rank < 3 || t->rank > 4 || t->dtype != 0)
-			ERR("tensor %d: rank %u dtype %u (M1: u8 HWC/NHWC)", i, t->rank, t->dtype);
+		if (t->rank < 3 || t->rank > 4 || (t->dtype != 0 && t->dtype != 3))
+			ERR("tensor %d: rank %u dtype %u (u8 or f32, rank 3/4 HWC/NHWC)", i, t->rank, t->dtype);
 		if (t->view_parent >= 0)
 			ERR("tensor %d: views are not supported yet", i);
-		t->bytes = 1;
+		t->bytes = t->dtype == 3 ? 4 : 1;	/* sized by dtype */
 		for (uint32_t k = 0; k < t->rank; k++)
 			t->bytes *= t->dims[k];
 		if (posix_memalign((void **)&t->data, 64, (size_t)t->bytes))
@@ -248,6 +248,9 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	int OW = (W + 2 * (int)o->pad - (int)o->kw) / (int)o->stride + 1;
 	long npx = (long)OH * OW, want = npx * (long)o->oc * (o->act == A_HEAD ? 4 : 1);
 	int oh, ow;
+
+	if (y->dtype != (o->act == A_HEAD ? 3 : 0))
+		BAD("conv output dtype %d for act %u", y->dtype, o->act);
 
 	if (C != (int)o->ic || want != y->bytes || OH != dimh(y) || OW != dimw(y))
 		BAD("conv shape: C %d vs ic %u, out %dx%d vs %dx%d, %ld vs %ld bytes", C, o->ic, OH, OW, dimh(y), dimw(y),

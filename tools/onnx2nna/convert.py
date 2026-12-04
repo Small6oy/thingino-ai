@@ -79,6 +79,8 @@ def attrs(n):
 
 
 def build(m, until):
+    quant.body_and_classes(m)
+    decode_outs = quant.body_and_classes.decode_conv      # the float DFL decode conv: not ours
     shp_c = {v.name: v.type.tensor_type.shape.dim[1].dim_value
              for v in list(m.graph.value_info) + list(m.graph.input)}
     """fused node list in topological order, restricted to the ancestors of `until`"""
@@ -97,7 +99,13 @@ def build(m, until):
                 mu = [c for c in cons[n.output[0]] if c.op_type == 'Mul']
                 if not (len(sg) == 1 and len(mu) == 1 and len(cons[n.output[0]]) == 2 and
                         set(mu[0].input) == {n.output[0], sg[0].output[0]}):
-                    nodes.append(N('unsupported', [n.input[0]], n.output[0], name=f'{n.name} (conv without SiLU: head)'))
+                    grp = a.get('group', 1)
+                    if n.output[0] in decode_outs or not (a['dilations'] == [1, 1] and len(set(a['pads'])) == 1 and
+                                                          init[n.input[1]].shape[0] % grp == 0):
+                        nodes.append(N('unsupported', [n.input[0]], n.output[0], name=f'{n.name} (conv without SiLU: decode)'))
+                    else:           # a raw head conv: float output (A_HEAD), grouped ones densified
+                        nodes.append(N('head', [n.input[0]], n.output[0], w=densify(init[n.input[1]], grp),
+                                       b=init[n.input[2]], s=a['strides'][0], p=a['pads'][0], name=n.name))
                     continue
                 grp = a.get('group', 1)
                 if not (a['dilations'] == [1, 1] and len(set(a['pads'])) == 1 and
@@ -222,13 +230,17 @@ def convert(path, until, size, scales, act='pwl'):
     table[img] = (1 / 255, 0)
     model = ogx.Model()
     idx, lutcache = {}, {}
+    head_outs = {n.out for n in nodes if n.kind == 'head'}
 
     def tens(name, flags=0):
         if name in idx:
             return idx[name]
         d = shp[name]                                   # NCHW -> NHWC
-        sc, zp = table[name]
-        model.tensors.append(ogx.Tensor(name[-31:], [d[0], d[2], d[3], d[1]], ogx.U8, flags, sc, zp))
+        if name in head_outs:                           # a head's raw output: float32, no scale
+            model.tensors.append(ogx.Tensor(name[-31:], [d[0], d[2], d[3], d[1]], ogx.F32, flags, 1.0, 0))
+        else:
+            sc, zp = table[name]
+            model.tensors.append(ogx.Tensor(name[-31:], [d[0], d[2], d[3], d[1]], ogx.U8, flags, sc, zp))
         idx[name] = len(model.tensors) - 1
         return idx[name]
     tens(img, 1)
@@ -259,6 +271,21 @@ def convert(path, until, size, scales, act='pwl'):
             model.ops.append(ogx.Op(act=a_, inp=ii, out=[o], kh=kh, kw=kw, stride=n.s, pad=n.p,
                                     padval=zp_in, oc=oc, ic=ic, w=wq.transpose(2, 3, 0, 1).reshape(-1),
                                     B=B.astype('<i4'), Fl=Fl.astype('<f4'), table=tab))
+        elif n.kind == 'head':
+            W, bias = n.w, n.b
+            oc, ic, kh, kw = W.shape
+            s_in, zp_in = table[n.ins[0]]
+            sw = wscale(W)
+            wq = np.clip(np.rint(W / sw[:, None, None, None]), -127, 127).astype(np.int8)
+            s_acc = s_in * sw
+            wsum = wq.astype(np.int64).reshape(oc, -1).sum(1)
+            # out = f32(S + B) * Fl with real = s_acc (S - zp_in sum w) + bias; B carries the bias and the zero point
+            B = np.rint(bias / s_acc).astype(np.int64) - zp_in * wsum
+            smax = 255 * np.abs(wq.astype(np.int64)).reshape(oc, -1).sum(1)
+            assert (smax + np.abs(B)).max() < 2 ** 31, f'{n.name}: S + B can overflow int32'
+            model.ops.append(ogx.Op(act=ogx.A_HEAD, inp=ii, out=[o], kh=kh, kw=kw, stride=n.s, pad=n.p,
+                                    padval=zp_in, oc=oc, ic=ic, w=wq.transpose(2, 3, 0, 1).reshape(-1),
+                                    B=B.astype('<i4'), Fl=s_acc.astype('<f4')))
         elif n.kind == 'add':
             # the NNA's QSUM add: q = clip(floor((64 (wA a + wB b) + B) / T) + 128), integer wA, wB <= 255
             (sa, za), (sb, zb), (so, zo) = table[n.ins[0]], table[n.ins[1]], table[n.out]
@@ -283,8 +310,8 @@ def convert(path, until, size, scales, act='pwl'):
     return model, nodes, idx, m
 
 
-def fconv_silu(x, W, b, s, p):
-    """float conv (x [H][W][C], W [oc][ic][kh][kw]) + SiLU"""
+def fconv_silu(x, W, b, s, p, act=True):
+    """float conv (x [H][W][C], W [oc][ic][kh][kw]) + SiLU (act=False: the raw conv)"""
     H, Wd, C = x.shape
     oc, ic, kh, kw = W.shape
     xp = np.zeros((H + 2 * p, Wd + 2 * p, C))
@@ -294,7 +321,7 @@ def fconv_silu(x, W, b, s, p):
     for ky in range(kh):
         for kx in range(kw):
             z += np.einsum('hwc,oc->hwo', xp[ky:ky + s * OH:s, kx:kx + s * OW:s], W[:, :, ky, kx].astype(np.float64))
-    return z / (1 + np.exp(-z))
+    return z / (1 + np.exp(-z)) if act else z
 
 
 def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
@@ -305,12 +332,25 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
     worst = {'conv': (0, ''), 'add': (0, '')}
     wq_err, e2e, nclip, bad_copy = [], 0, 0, 0
     sq, cs = [], []
+    head_worst, head_sq = 0.0, []
     for i, img in enumerate(imgs):
         v = ogx.run(model, {0: img})
         T = lambda name: model.tensors[idx[name]]
         deq = lambda name: (v[idx[name]].astype(np.float64) - T(name).zp) * T(name).scale
         for nd in nodes:
             t = T(nd.out)
+            if nd.kind == 'head':       # float output: vs a float conv with the same quantized weights, in units of s_acc
+                W = nd.w
+                sw = wscale(W)
+                Wd = np.clip(np.rint(W / sw[:, None, None, None]), -127, 127) * sw[:, None, None, None]
+                x = deq(nd.ins[0])
+                yw = fconv_silu(x, Wd, nd.b, nd.s, nd.p, act=False)
+                s_acc = T(nd.ins[0]).scale * sw
+                e = np.abs(v[idx[nd.out]].astype(np.float64) - yw) / s_acc
+                head_worst = max(head_worst, float(e.max()))
+                f = ref[nd.out][i].transpose(1, 2, 0)
+                head_sq.append(10 * np.log10((f ** 2).sum() / max(((f - v[idx[nd.out]]) ** 2).sum(), 1e-12)))
+                continue
             lo, hi = (0 - t.zp) * t.scale, (255 - t.zp) * t.scale
             if nd.kind in ('conv', 'add'):
                 if nd.kind == 'conv':
@@ -358,9 +398,13 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
           f'({nclip} clipped values excluded):')
     print(f'   worst conv {worst["conv"][0]:.2f} LSB ({worst["conv"][1]}), worst add {worst["add"][0]:.2f} LSB '
           f'({worst["add"][1]}); copy ops differing from their integer definition: {bad_copy}')
+    if head_sq:
+        print(f'head convs (float output): worst |golden - float conv with the same quantized weights| = {head_worst:.3f} s_acc '
+              f'(bias rounding gives <= 0.5); head output SQNR vs float, worst {min(head_sq):.1f} dB')
     print('int8 weight quantization alone (accuracy track), worst 3: ' +
           ', '.join(f'{e:.1f} {nme.split("/")[-3] + "/" + nme.split("/")[-2]}' for e, nme in wq_err[:3]) + ' LSB')
-    print(f'model output vs float: SQNR {min(sq):.1f} dB, cosine {min(cs):.5f} (worst over images)')
+    if sq:
+        print(f'model output vs float: SQNR {min(sq):.1f} dB, cosine {min(cs):.5f} (worst over images)')
     print(f'end to end, worst over tensors: {e2e:.2f} LSB (accuracy; drifts with depth)')
     shared = [(c, ms) for c, ms in model.classes.items() if len(ms) > 1 and c in model.cls_hi]
     print(f'scale classes with >1 producer: {len(shared)}; worst effective positive bits of a member '
@@ -372,6 +416,7 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
     if strict:
         if any(n.kind in ('slice', 'concat', 'avgpool', 'maxpool', 'resize') for n in nodes):
             assert shared, 'the cut has copy ops but the class report is empty (scale file without class data?)'
+        assert head_worst <= 0.51, f'head float output off by {head_worst} s_acc'
         assert worst['conv'][0] <= 1.05 and worst['add'][0] <= 1.0 and bad_copy == 0, 'per-layer assertions failed'
     return worst['conv'][0]
 

@@ -5,6 +5,7 @@
 #   1. silu_table self-test and silu_cmp: Python == compiled nnacpu.c (PWL table and exact LUT)
 #   2. for each --until cut: convert --strict (per-layer converter error, copy ops exact), then
 #      ogx_cmp: C -e cpu == golden, C -e oracle -c (NNA engine) == golden
+#   FULL=1 adds the whole network with the six float head outputs (bitwise) and the C decode test.
 #   gate.sh model.onnx caldir evaldir [env: CUTS="t1 t2 ..." ACT=pwl|lut SCALES=file QEMU_NNA_C=...
 #                                         PYTHONPATH=dir-with-onnx,onnxruntime,PIL]
 #   Calibrates once (scale table saved, shared by every cut and by evalsim.py --scales).
@@ -36,5 +37,23 @@ PY
 		python3 -I "$HERE/ogx_cmp.py" -e $E "$W/m.ogx" "$ONNA/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
 	done
 done
+if [ "${FULL:-0}" = 1 ]; then
+	# the whole network: six raw float head outputs (A_HEAD) bitwise on both engines, then the C decode
+	# against onnxruntime and the real integer pipeline end to end (set HEADS="six tensors" for other models)
+	HEADS=${HEADS:-$(for L in 0 1 2; do printf "/m/model.29/cv2.$L/cv2.$L.2/Conv_output_0 /m/model.29/cv3.$L/cv3.$L.2/Conv_output_0 "; done)}
+	echo "== full network heads"
+	python3 "$HERE/convert.py" "$ONNX" "$W/full.ogx" --until $HEADS --cal "$CAL" --eval "$EVAL" --scales "$SCALES" --act $ACT --check 1 --strict | grep -E "worst conv|head convs|ops,"
+	python3 - "$HERE" "$W" "$EVAL" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import quant
+quant.load_dir(sys.argv[3])[0].tofile(sys.argv[2] + '/img.rgb')
+PY
+	for E in cpu oracle; do
+		python3 -I "$HERE/ogx_cmp.py" -e $E "$W/full.ogx" "$ONNA/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
+	done
+	make -s -C "$ONNA" ogxdec
+	python3 "$HERE/dec_test.py" "$ONNX" "$EVAL" "$ONNA/ogxdec" 20 | tail -n 2
+fi
 rm -rf "$W"
 echo "GATE OK"

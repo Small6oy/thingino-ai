@@ -27,6 +27,8 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
 `u32 type; u32 act; u32 nin; i32 in[4]; u32 nout; i32 out[2];
  u32 kh, kw, stride, pad; i32 padval; u32 groups; u32 oc, ic;
  i32 w_blob, b_blob, fl_blob, tab_blob; i32 attr[4]` (at byte 88; zero-filled to 128 B)
+- act 4 **head**: the output tensor is float32 (dtype 3) and `out = f32(S + B) * Fl` (no table); the raw head
+  convs. `B` carries the bias and `-zp_in * sum w`; the converter asserts `S + B` fits int32.
 - act 3 is the converter's default; its table is least-squares fitted per segment (silu_table.py `fit`),
   not interpolated at the edges (the interpolation error is one-signed and costs ~16 points of detection recall).
 - act 5 **SiLU LUT** (`convert.py --act lut`): the op's table blob is `uint8[32769]` (index `t + 1`) and

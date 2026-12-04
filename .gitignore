@@ -29,3 +29,4 @@ models/**/*.pt
 tools/onna/ogx
 tools/onna/oracle/nnaoracle.c
 tools/onna/oracle/nnaoracle.o
+tools/onna/ogxdec

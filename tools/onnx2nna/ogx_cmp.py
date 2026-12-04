@@ -26,9 +26,11 @@ for p in imgs:
     assert r.returncode == 0, r.returncode
     for t in outs:
         d = m.tensors[t].dims[1:]
-        q = np.fromfile(f'{out}.{t}', np.uint8).reshape(d)
+        f32 = m.tensors[t].dtype == ogx.F32
+        q = np.fromfile(f'{out}.{t}', '<f4' if f32 else np.uint8).reshape(d)
         os.unlink(f'{out}.{t}')
-        nbad = int((q != gold[t]).sum())
+        # f32 heads are compared bitwise (both sides are float32 with -ffp-contract=off)
+        nbad = int((q.view('<u4') != gold[t].astype('<f4').view('<u4')).sum()) if f32 else int((q != gold[t]).sum())
         print(f'{os.path.basename(p)} {m.tensors[t].name}: {eng} vs golden: {nbad} of {q.size} differ')
         assert nbad == 0
 print('ok')

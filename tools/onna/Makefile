@@ -77,9 +77,13 @@ check-vadd: vaddtest.mips
 	$(QEMU) -cpu XBurst2-MXU3.1 ./vaddtest.mips $(MODEL) | tail -1
 
 clean:
-	rm -f ogx test_cpu test_cpu.mips onnaq onnaq.mips mxu3test.mips vrqtest.mips vaddtest.mips vrqbench.mips rqbench.mips oracle/nnaoracle.c oracle/nnaoracle.o
+	rm -f ogx ogxdec test_cpu test_cpu.mips onnaq onnaq.mips mxu3test.mips vrqtest.mips vaddtest.mips vrqbench.mips rqbench.mips oracle/nnaoracle.c oracle/nnaoracle.o
 
 .PHONY: all mips check check-mips check-vrq check-vadd clean
+
+# ogxdec: the YOLOv9 DFL head decode + NMS for ogx models (tools/onnx2nna/dec_test.py tests it)
+ogxdec: ogxdec_main.c ogxdec.c ogxdec.h
+	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ ogxdec_main.c ogxdec.c -lm
 
 # ogx: the general OGX-format executor (docs/ogx-format.md); ORACLE=1 adds `-e oracle`
 OGXSRC = ogxmain.c ogx.c nnaeng.c nnacpu.c

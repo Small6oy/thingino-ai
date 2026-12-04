@@ -141,7 +141,7 @@ def decode(out, thr=0.6, iou=0.4):
     k = ms >= thr
     box, ms, cid = box[k], ms[k], cid[k]
     xy = np.stack([box[:, 0] - box[:, 2] / 2, box[:, 1] - box[:, 3] / 2, box[:, 0] + box[:, 2] / 2, box[:, 1] + box[:, 3] / 2], 1)
-    order = np.argsort(-ms)
+    order = np.argsort(-ms, kind='stable')           # ties: lower anchor index first (the C decode does the same)
     keep = []
     while len(order):
         i = order[0]; keep.append(i)

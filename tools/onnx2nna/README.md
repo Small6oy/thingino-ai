@@ -129,12 +129,24 @@ the fitted table, not the LUT, is the default. Not yet checked: that `nna_vrq` m
 on generated fitted tables (it has only been verified on venus tables), which needs QEMU
 `-cpu XBurst2-MXU3.1` or the camera; `ogx` also has to fill `nna_vrq` per 32-channel block.
 
-## Backbone + neck: all of yolov9-t up to the six head-conv inputs (202 ops)
-`convert.py --until <six tensors>` (several outputs allowed) converts Conv+SiLU (grouped convs
-densified to block-diagonal), Slice, Concat, AvgPool 2x2/1, Add, MaxPool 5x5 (window clamped to the
-image: padding never wins, any zero point), nearest x2 Resize. Bit-exact: C `-e cpu` and `-e oracle -c`
-== golden on the whole body (0 differing bytes on all six outputs); per-layer error worst conv 0.85 LSB,
-Add 0.74, copy ops exact; 19 shared scale classes, worst member keeps 6.7 effective bits (the neck's
-`Concat(Resize(deep), backbone)` unification costs little). Block-diagonal 3x3 head convs (Cin 64) fit
-`nna_conv` on the oracle. Not yet: float head outputs (`A_HEAD`) and bitwise f32 comparison, the C DFL
-decode + NMS, the loader's non-u8 tensor dtypes.
+## Whole yolov9-t, image to detections (208 ops + C decode)
+`convert.py --until <six raw head outputs>` (a fused `quant`/`convert` run; several outputs allowed) converts
+Conv+SiLU (grouped convs densified to block-diagonal), Slice, Concat, AvgPool 2x2/1, Add, MaxPool 5x5 (window
+clamped to the image: padding never wins, any zero point), nearest x2 Resize, and the six raw head convs as
+`A_HEAD` ops with float32 outputs (`out = f32(S + B) * Fl`, `Fl = s_acc`, `B = rint(bias/s_acc) - zp_in*sum w`;
+convert asserts `S + B` cannot overflow int32). Verified:
+- C `-e cpu` and `-e oracle -c` == golden on all six float32 head outputs, **bitwise** (`ogx_cmp.py`);
+  per-layer: worst conv 0.86 LSB, Add 0.74, head 0.502 `s_acc` (bias rounding <= 0.5), copy ops exact;
+  19 shared scale classes, worst member keeps 6.7 effective bits.
+- `tools/onna/ogxdec.c`: DFL decode (softmax over 16 bins x 4 sides, anchors = cell centres, row-major
+  levels in order, strides 8/16/32, sigmoid class scores) + class-agnostic NMS (IoU 0.4). Tested on its own
+  (`dec_test.py`): anchor/stride assumptions match the constants inside the ONNX; fed onnxruntime's float
+  raw heads, boxes agree to <= 1.8e-4 px and scores to 1.5e-7 (the box difference is the last-ulp
+  difference between ORT's vectorized exp and libm in the DFL softmax, scaled by the stride: it cannot be
+  bitwise), and the NMS detections equal the Python decode on 100 images (70 detections).
+- Real integer pipeline end to end (`e2e_real.py`: image -> .ogx via C `-e cpu` -> C decode), 300 held-out
+  images vs the float ONNX, t = 0.6: recall 95.7% [92.2, 97.6], 0.023 new FP/img, mean score delta -0.003; the
+  fake-quant simulator on the same images: 96.5%, 0.020, so the simulator was a faithful proxy.
+Gate: `FULL=1 gate.sh model.onnx caldir evaldir` runs all of it. Not yet: `nna_vrq` check of fitted tables,
+`ogx -e nna` (CPU0 pinning + `nna_pin_isp_cpu0`), the fused `nna_rq` requant, per-model-size memory arena,
+real Wyze frames.
