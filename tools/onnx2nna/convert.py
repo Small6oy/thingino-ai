@@ -23,6 +23,7 @@ from onnx import numpy_helper, shape_inference
 import onnxruntime as ort
 import ogx
 import silu_table as st
+import quant
 
 ZMIN = -8.0
 
@@ -181,48 +182,25 @@ def float_run(m, names, imgs):
     return {n: np.concatenate([r[j] for r in runs]) for j, n in enumerate(names)}
 
 
-def convert(path, until, size, ncalib, calib_imgs=None):
+def convert(path, until, size, cal_imgs, kmax=5, zpmode='fit'):
+    """ONNX -> OGX. Scales/zero points come from quant.scale_table over the WHOLE network body (the
+    same table evalsim.py uses), whatever the cut."""
     m = shape_inference.infer_shapes(onnx.load(path))
     nodes = build(m, until)
     img = m.graph.input[0].name
     shp = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim]
            for v in list(m.graph.value_info) + list(m.graph.input) + list(m.graph.output)}
-    # scale classes: copy-like ops share one scale
-    par = {}
-
-    def find(t):
-        par.setdefault(t, t)
-        while par[t] != t:
-            par[t] = par[par[t]]
-            t = par[t]
-        return t
-    for n in nodes:
-        if n.kind in ('slice', 'concat', 'avgpool'):
-            for i in n.ins:
-                par[find(i)] = find(n.out)
-    # calibrate: ymax per class from every SiLU conv output; zmax from each pre-activation
-    need = [n.pre for n in nodes if n.kind == 'conv'] + [n.out for n in nodes if n.kind in ('conv', 'add')]
-    cal = float_run(m, need, calib_imgs if calib_imgs else images(ncalib, size, 1))
-    ymax = {}
-    for n in nodes:
-        if n.kind in ('conv', 'add'):
-            c = find(n.out)
-            ymax[c] = max(ymax.get(c, 0), amax(cal[n.out]))
-    members = {}
-    for n in nodes:
-        if n.kind in ('conv', 'add'):
-            members.setdefault(find(n.out), []).append((amax(cal[n.out]), n.name))
-    scale = {t: ymax[find(t)] / 127 for t in {x for n in nodes for x in n.ins + [n.out]} if t != img}
-    scale[img] = 1 / 255
+    table, info = quant.scale_table(m, cal_imgs, kmax, zpmode)
+    table[img] = (1 / 255, 0)
     model = ogx.Model()
-    idx = {}
+    idx, lutcache = {}, {}
 
     def tens(name, flags=0):
         if name in idx:
             return idx[name]
         d = shp[name]                                   # NCHW -> NHWC
-        zp = 0 if name == img else 128
-        model.tensors.append(ogx.Tensor(name[-31:], [d[0], d[2], d[3], d[1]], ogx.U8, flags, scale[name], zp))
+        sc, zp = table[name]
+        model.tensors.append(ogx.Tensor(name[-31:], [d[0], d[2], d[3], d[1]], ogx.U8, flags, sc, zp))
         idx[name] = len(model.tensors) - 1
         return idx[name]
     tens(img, 1)
@@ -232,23 +210,27 @@ def convert(path, until, size, ncalib, calib_imgs=None):
         if n.kind == 'conv':
             W, bias = n.w, n.b
             oc, ic, kh, kw = W.shape
-            s_in, zp_in = scale[n.ins[0]], 0 if n.ins[0] == img else 128
+            s_in, zp_in = table[n.ins[0]]
+            s_out, zp_out = table[n.out]
             sw = wscale(W)
             wq = np.clip(np.rint(W / sw[:, None, None, None]), -127, 127).astype(np.int8)
             s_acc = s_in * sw
-            dy, y, zmax = st.silu_table(ZMIN, float(cal[n.pre].max()), scale[n.out])
+            if (s_out, zp_out) not in lutcache:
+                lutcache[(s_out, zp_out)] = st.silu_lut(ZMIN, s_out, zp_out)
+            lut, zmax = lutcache[(s_out, zp_out)]
             wsum = wq.astype(np.int64).reshape(oc, -1).sum(1)
+            # S sums int8 w * RAW u8 codes: real = s_acc (S - zp_in * sum w) + bias
             B = np.rint((bias - ZMIN) / s_acc).astype(np.int64) - zp_in * wsum
             _, Fl = st.requant_params(s_acc, ZMIN, zmax)
-            model.ops.append(ogx.Op(act=ogx.A_SILU, inp=ii, out=[o], kh=kh, kw=kw, stride=n.s, pad=n.p,
+            model.ops.append(ogx.Op(act=ogx.A_SILU_LUT, inp=ii, out=[o], kh=kh, kw=kw, stride=n.s, pad=n.p,
                                     padval=zp_in, oc=oc, ic=ic, w=wq.transpose(2, 3, 0, 1).reshape(-1),
-                                    B=B.astype('<i4'), Fl=Fl.astype('<f4'), table=st.pack_table(dy, y)))
+                                    B=B.astype('<i4'), Fl=Fl.astype('<f4'), table=lut))
         elif n.kind == 'add':
-            # the NNA's QSUM add: out = clip(floor((64 (wA a + wB b) + B) / T) + 128), integer wA, wB <= 255
-            sa, sb, so = scale[n.ins[0]], scale[n.ins[1]], scale[n.out]
+            # the NNA's QSUM add: q = clip(floor((64 (wA a + wB b) + B) / T) + 128), integer wA, wB <= 255
+            (sa, za), (sb, zb), (so, zo) = table[n.ins[0]], table[n.ins[1]], table[n.out]
             wa, wb = (int(np.rint(255 * x / max(sa, sb))) for x in (sa, sb))
             T = int(np.rint(64 * 255 * so / max(sa, sb)))
-            B = T // 2 - 8192 * (wa + wb)
+            B = T * (zo - 128) + T // 2 - 64 * (wa * za + wb * zb)
             model.ops.append(ogx.Op(type=ogx.T_ADD, inp=ii, out=[o], attr=[wa, wb, B, T]))
         elif n.kind == 'slice':
             model.ops.append(ogx.Op(type=ogx.T_SLICE, inp=ii, out=[o], attr=[n.c0, n.c1 - n.c0, 0, 0]))
@@ -256,7 +238,10 @@ def convert(path, until, size, ncalib, calib_imgs=None):
             model.ops.append(ogx.Op(type=ogx.T_CONCAT, inp=ii, out=[o]))
         elif n.kind == 'avgpool':
             model.ops.append(ogx.Op(type=ogx.T_AVGPOOL, inp=ii, out=[o], kh=n.k, kw=n.k, stride=n.s))
-    model.classes = members
+    model.classes = {c: [(h, t) for h, t in v if t in idx] for c, v in info['members'].items()}
+    model.classes = {c: v for c, v in model.classes.items() if v}
+    model.cls_hi = {c: info['cls'][c][0] for c in model.classes}
+    model.table = table
     return model, nodes, idx, m
 
 
@@ -332,8 +317,9 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
     print(f'end to end, worst over tensors: {e2e:.2f} LSB (accuracy; drifts with depth)')
     shared = [(c, ms) for c, ms in model.classes.items() if len(ms) > 1]
     print(f'scale classes with >1 producer: {len(shared)}; worst effective positive bits of a member '
-          f'(log2(127 * member_ymax / class_ymax)):')
-    rows = sorted(((np.log2(127 * y / max(max(z for z, _ in ms), 1e-9)), nme) for _, ms in shared for y, nme in ms))
+          f'(log2((255 - zp) * member_hi / class_hi)):')
+    rows = sorted(((np.log2(max(1.0, (255 - model.table[nme][1]) * y / max(model.cls_hi[c], 1e-9))), nme)
+                   for c, ms in shared for y, nme in ms))
     for bits, nme in rows[:4]:
         print(f'   {bits:4.1f} bits  {nme}')
     if strict:
@@ -344,15 +330,20 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('onnx'), ap.add_argument('out')
-    ap.add_argument('--until'), ap.add_argument('--size', type=int, default=320)
-    ap.add_argument('--calib', type=int, default=8), ap.add_argument('--check', type=int, default=3), ap.add_argument('--strict', action='store_true'), ap.add_argument('--pct', type=float, default=99.999, help='activation scale percentile (100 = max)'), ap.add_argument('--wclip', action='store_true', help='MSE-optimal per-channel weight clipping'), ap.add_argument('--images', help='dir of real images for calibration/check')
+    ap.add_argument('--until', help='convert only what this tensor needs (scales are still from the whole body)')
+    ap.add_argument('--images', nargs='+', required=True, help='dirs of *.jpg: calibration + check images (quant.load_images)')
+    ap.add_argument('--ncal', type=int, default=100)
+    ap.add_argument('--kmax', type=int, default=5, help='class hi = k-th largest per-image max (quant.py)')
+    ap.add_argument('--zp', default='fit', choices=['fit', '128'])
+    ap.add_argument('--check', type=int, default=3, help='images for the per-layer check (0: skip)')
+    ap.add_argument('--strict', action='store_true')
+    ap.add_argument('--wclip', action='store_true', help='MSE-optimal per-channel weight clipping')
     a = ap.parse_args()
-    WCLIP, PCT = a.wclip, a.pct
-    cal_i, chk_i = real_images(a.images, a.size) if a.images else (None, None)
-    if a.images:
-        print(f'real images: {len(cal_i)} calibration, {len(chk_i)} check (from the same few sources)')
-    mdl, nodes, idx, m = convert(a.onnx, a.until, a.size, a.calib, cal_i)
+    WCLIP = a.wclip
+    cal_i, ev_i = quant.load_images(a.images, a.ncal)
+    print(f'images: {len(cal_i)} calibration, {len(ev_i)} for checks; kmax {a.kmax}, zp {a.zp}')
+    mdl, nodes, idx, m = convert(a.onnx, a.until, quant.SIZE, cal_i, a.kmax, a.zp)
     ogx.write(mdl, a.out)
     print(f'{a.out}: {len(mdl.ops)} ops, {len(mdl.tensors)} tensors')
     if a.check:
-        check(mdl, nodes, idx, m, a.size, a.check, a.strict, chk_i)
+        check(mdl, nodes, idx, m, quant.SIZE, a.check, a.strict, ev_i[:a.check])

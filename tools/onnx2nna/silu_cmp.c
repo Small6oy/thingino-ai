@@ -7,15 +7,31 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "../onna/nnacpu.h"
 
-int main(void)
+int main(int argc, char **argv)
 {
 	int16_t raw[64];
 	int32_t npx, noc;
 	struct nna_silu tb;
 	static uint8_t lut[NNA_SILU_LUT];
+	if (argc > 1 && !strcmp(argv[1], "lut")) {		/* a given LUT through nna_requant_lut */
+		int32_t n1, n2;
 
+		if (fread(lut, 1, NNA_SILU_LUT, stdin) != NNA_SILU_LUT || fread(&n1, 4, 1, stdin) != 1 || fread(&n2, 4, 1, stdin) != 1)
+			return 1;
+		int32_t *B1 = malloc(4 * n2), *S1 = malloc(4L * n1 * n2);
+		float *F1 = malloc(4 * n2);
+		uint8_t *o1 = malloc((long)n1 * n2);
+
+		if (fread(B1, 4, n2, stdin) != (size_t)n2 || fread(F1, 4, n2, stdin) != (size_t)n2 ||
+		    fread(S1, 4, (long)n1 * n2, stdin) != (size_t)((long)n1 * n2))
+			return 1;
+		nna_requant_lut(S1, n1, n2, B1, F1, lut, o1);
+		fwrite(o1, 1, (long)n1 * n2, stdout);
+		return 0;
+	}
 	if (fread(raw, 2, 64, stdin) != 64 || fread(&npx, 4, 1, stdin) != 1 || fread(&noc, 4, 1, stdin) != 1)
 		return 1;
 	int32_t *B = malloc(4 * noc), *S = malloc(4L * npx * noc);

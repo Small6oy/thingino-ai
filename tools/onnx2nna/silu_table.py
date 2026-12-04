@@ -11,7 +11,7 @@ So the table covers pre-activation z in [zmin, zmax] linearly: z = zmin + t*dz, 
 Everything else is per channel and falls out of that mapping:
     Fl = s_acc / dz        (s_acc = real value of one accumulator unit = s_in * s_w[c])
     B  = rint(-zmin / s_acc)
-    y  = 16384 + SiLU(z) * 128 / s_out
+    y  = zp * 128 + SiLU(z) * 128 / s_out        (zp = 128 gives venus's 16384)
 The table is per layer (output scale), identical for all channels; zmin/zmax are per layer too, so
 Fl, B differ per channel only through s_acc. zmin below ~-8 buys nothing (SiLU(-8) = -0.0027).
 
@@ -29,29 +29,49 @@ def silu(z):
     return z / (1.0 + np.exp(-z))
 
 
-def zmax_for(s_out, zmax_cal=0.0):
-    """smallest zmax whose table can reach q = 255 (SiLU(z) / s_out = 127), or the calibrated max"""
+def zmax_for(s_out, zp=128):
+    """the z where the output reaches q = 255: SiLU(z) / s_out = 255.5 - zp"""
     lo, hi = 0.0, 1e4
     for _ in range(200):
         mid = (lo + hi) / 2
-        lo, hi = (mid, hi) if silu(mid) / s_out < 127.5 else (lo, mid)
-    return max(hi, zmax_cal)
+        lo, hi = (mid, hi) if silu(mid) / s_out < 255.5 - zp else (lo, mid)
+    return hi
 
 
-def silu_table(zmin, zmax_cal, s_out):
-    """The table spans [zmin, zmax] with zmax = the z that reaches q = 255 (zmax_cal is ignored:
-    nothing above it can matter, the output saturates). The saturation knee is then the END of the
+def silu_table(zmin, zmax_cal, s_out, zp=128):
+    """The table spans [zmin, zmax] with zmax = the z that reaches q = 255, or the smaller calibrated
+    zmax_cal (> 0: values above it saturate there, as calibration says nothing larger occurs). The saturation knee is then the END of the
     last segment, never inside one (a clamp mid-segment costs 2-6 LSB). Returns (dy, y, zmax)."""
-    zmax = zmax_for(s_out, 0.0)
+    zmax = zmax_for(s_out, zp)
+    if zmax_cal > 0:                                   # a tight table: the conv's own calibrated range
+        zmax = min(zmax, max(zmax_cal, zmin + 1.0))
     dz = (zmax - zmin) / (NSEG * SEG)                  # 32 segments of 1024 t-units: t = 32768 at zmax
     z = zmin + np.arange(NSEG + 1) * SEG * dz          # segment edges
-    v = np.clip(16384.0 + silu(z) * 128.0 / s_out, 0.0, 32640.0)   # venus tables saturate at 255 * 128
+    v = np.clip(zp * 128.0 + silu(z) * 128.0 / s_out, 0.0, 32640.0)   # venus tables saturate at 255 * 128
     y = np.clip(np.rint(v[:NSEG]), -32768, 32767)
     dy = np.rint(v[1:] - y)                            # end of segment = start of next, exact in int16
     # int16 range: |dy| <= 32767 holds for any sane s_out; check rather than wrap
     assert np.abs(dy).max() <= 32767 and y.max() <= 32767
-    assert np.rint(v[-1] / 128) >= 255 or v[-1] >= 255 * 128 - 64, 'q = 255 unreachable'
+    assert zmax_cal > 0 or np.rint(v[-1] / 128) >= 255 or v[-1] >= 255 * 128 - 64, 'q = 255 unreachable'
     return dy.astype(np.int16), y.astype(np.int16), zmax
+
+
+def silu_lut(zmin, s_out, zp=128):
+    """The exact-SiLU table for nna_requant_lut: uint8[32769], index t + 1 (t = -1 .. 32767),
+    t = rint(f32(S + B) * Fl). z = zmin + t * dz with dz = (zmax - zmin) / 32768, zmax = where q
+    reaches 255. t < 0 holds the value at zmin. Returns (lut, zmax). Needs no 32-segment
+    interpolation, so it has none of its error (a segment can be wider than SiLU's curved region)."""
+    zmax = zmax_for(s_out, zp)
+    dz = (zmax - zmin) / (NSEG * SEG)
+    t = np.arange(-1, TMAX + 1, dtype=np.float64)
+    z = zmin + np.maximum(t, 0) * dz
+    return np.clip(np.rint(zp + silu(z) / s_out), 0, 255).astype(np.uint8), zmax
+
+
+def kernel_lut(S, B, Fl, lut):
+    """nna_requant_lut: q = lut[clip(rint(f32(S + B) * Fl), -1, 32767) + 1]"""
+    t = np.rint((S + B).astype(np.float32) * Fl).astype(np.int64)
+    return lut[np.clip(t, -1, TMAX) + 1].astype(np.int64)
 
 
 def pack_table(dy, y):
@@ -81,14 +101,15 @@ def kernel(S, B, Fl, dy, y):
 
 def selftest():
     worst = 0
-    for zmin, zmax, s_out, s_acc in [(-8, 8, 0.1, 1e-3), (-8, 16, 0.07, 5e-4), (-6, 6, 0.05, 2e-3),
-                                     (-8, 24, 0.2, 1e-3), (-4, 4, 0.02, 1e-3)]:
-        dy, y, zmax = silu_table(zmin, zmax, s_out)
+    for zmin, zmax, s_out, s_acc, zp in [(-8, 8, 0.1, 1e-3, 128), (-8, 16, 0.07, 5e-4, 128), (-6, 6, 0.05, 2e-3, 128),
+                                         (-8, 24, 0.2, 1e-3, 128), (-4, 4, 0.02, 1e-3, 128),
+                                         (-8, 8, 0.05, 1e-3, 6), (-8, 8, 0.03, 1e-3, 9), (-8, 8, 0.1, 1e-3, 3)]:
+        dy, y, zmax = silu_table(zmin, 0.0, s_out, zp)
         zs = np.linspace(zmin - 4, zmax + 4, 200001)
         S = np.rint(zs / s_acc).astype(np.int64)
         B, Fl = requant_params([s_acc], zmin, zmax)
         q = kernel(S[:, None], B, Fl, dy, y)[:, 0]
-        ref = np.clip(np.rint(128 + silu(np.clip(S * s_acc, -1e9, 1e9)) / s_out), 0, 255)
+        ref = np.clip(np.rint(zp + silu(np.clip(S * s_acc, -1e9, 1e9)) / s_out), 0, 255)
         # beyond zmax the table saturates (SiLU(z) ~ z there): only compare inside the range
         ok = (S * s_acc >= zmin) & (S * s_acc <= zmax)
         err = np.abs(q - ref)[ok].max()

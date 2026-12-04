@@ -13,7 +13,7 @@ import silu_table as st
 
 U8, I8, I32, F32, F16 = range(5)
 T_CONV, T_SLICE, T_CONCAT, T_AVGPOOL, T_ADD = 1, 2, 3, 4, 5
-A_NONE, A_RELU, A_SILU, A_HEAD = 0, 1, 3, 4
+A_NONE, A_RELU, A_SILU, A_HEAD, A_SILU_LUT = 0, 1, 3, 4, 5
 TENSOR_SZ, OP_SZ = 96, 128
 
 
@@ -41,12 +41,16 @@ def _align(n, a=64):
 
 
 def write(m, path):
-    blobs = []
+    blobs, seen = [], {}
 
     def blob(arr):
         if arr is None:
             return -1
-        blobs.append(np.ascontiguousarray(arr).tobytes())
+        b = np.ascontiguousarray(arr).tobytes()
+        if len(b) > 4096 and b in seen:             # big shared tables (LUTs) are stored once
+            return seen[b]
+        blobs.append(b)
+        seen[b] = len(blobs) - 1
         return len(blobs) - 1
     ops = b''
     for o in m.ops:
@@ -99,7 +103,7 @@ def read(path):
         attr = list(struct.unpack_from('<4i', b, base + 88))
         m.ops.append(Op(attr=attr, type=ty, act=act, inp=[i0, i1, i2, i3][:nin], out=[o0, o1][:nout], kh=kh, kw=kw,
                         stride=s, pad=p, padval=pv, groups=g, oc=oc, ic=ic, w=blob(wb, np.int8),
-                        B=blob(bb, '<i4'), Fl=blob(fb, '<f4'), table=blob(tb, '<i2')))
+                        B=blob(bb, '<i4'), Fl=blob(fb, '<f4'), table=blob(tb, np.uint8 if act == A_SILU_LUT else '<i2')))
     return m
 
 
@@ -123,9 +127,11 @@ def run(m, inputs):
     v = dict(inputs)
     for o in m.ops:
         if o.type == T_CONV:
-            assert o.act in (A_SILU, A_HEAD)
+            assert o.act in (A_SILU, A_HEAD, A_SILU_LUT)
             S = conv_int(v[o.inp[0]], o.w, o)
-            if o.act == A_SILU:
+            if o.act == A_SILU_LUT:
+                v[o.out[0]] = st.kernel_lut(S, o.B.astype(np.int64), o.Fl, o.table.view(np.uint8)).astype(np.uint8)
+            elif o.act == A_SILU:
                 tb = o.table.astype(np.int16)
                 dy = np.concatenate([tb[0:32:2], tb[1:32:2]])
                 y = np.concatenate([tb[32::2], tb[33::2]])

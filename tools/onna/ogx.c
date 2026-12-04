@@ -18,6 +18,7 @@
 #define T_ADD 5
 #define A_SILU 3
 #define A_HEAD 4
+#define A_SILU_LUT 5
 
 struct otensor {
 	char name[32];
@@ -42,6 +43,7 @@ struct oop {
 	const int32_t *B;
 	const float *Fl;
 	struct nna_silu tb;
+	const uint8_t *lut;	/* A_SILU_LUT: NNA_SILU_LUT bytes, shared between ops by the file */
 	struct nna_node nd;
 };
 
@@ -125,6 +127,7 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 		struct oop *o = &m->op[i];
 		int32_t bi[4];
 		const void *bp[4];
+		uint64_t bsz[4] = { 0, 0, 0, 0 };
 
 		o->type = rd32(p), o->act = rd32(p + 4), o->nin = rd32(p + 8);
 		for (int k = 0; k < 4; k++)
@@ -146,6 +149,7 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 				if (off + sz > (uint64_t)size || (off & 63))
 					ERR("op %d: blob %d range/alignment", i, bi[k]);
 				bp[k] = f + off;
+				bsz[k] = sz;
 			}
 		}
 		for (int k = 0; k < 4; k++)
@@ -156,13 +160,19 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 			if (o->in[k] < 0 || o->in[k] >= m->nt)
 				ERR("op %d: tensor index", i);
 		if (o->type == T_CONV) {
-			if (o->nin != 1 || (o->act != A_SILU && o->act != A_HEAD))
-				ERR("op %d: conv act %u (M1: SiLU/head)", i, o->act);
-			if (o->groups != 1 || !bp[0] || !bp[1] || !bp[2] || (o->act == A_SILU && !bp[3]))
+			if (o->nin != 1 || (o->act != A_SILU && o->act != A_HEAD && o->act != A_SILU_LUT))
+				ERR("op %d: conv act %u (M1: SiLU, SiLU LUT, head)", i, o->act);
+			if (o->groups != 1 || !bp[0] || !bp[1] || !bp[2] || ((o->act == A_SILU || o->act == A_SILU_LUT) && !bp[3]))
 				ERR("op %d: groups %u or missing blobs (M1: dense)", i, o->groups);
+			if (o->act == A_SILU_LUT && bsz[3] != NNA_SILU_LUT)
+				ERR("op %d: SiLU LUT of %llu bytes, want %d", i, (unsigned long long)bsz[3], NNA_SILU_LUT);
+			if (o->act == A_SILU && bsz[3] != 128)
+				ERR("op %d: SiLU table of %llu bytes, want 128", i, (unsigned long long)bsz[3]);
 			o->w = bp[0], o->B = bp[1], o->Fl = bp[2];
 			if (o->act == A_SILU)
 				nna_silu_load(&o->tb, bp[3]);
+			else if (o->act == A_SILU_LUT)
+				o->lut = bp[3];
 			if (next_rec >= NNA_MAXREC)
 				ERR("more than %d convs in the process (nnaeng's W cache)", NNA_MAXREC);
 			o->nd = (struct nna_node){ .rec = next_rec++, .oc = (int)o->oc, .ic = (int)o->ic, .kh = (int)o->kh,
@@ -260,7 +270,9 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	} else {
 		conv_cpu(o, x->data, H, W, C, m->S);
 	}
-	if (o->act == A_SILU)
+	if (o->act == A_SILU_LUT)
+		nna_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, y->data);
+	else if (o->act == A_SILU)
 		nna_requant_silu(m->S, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, y->data);
 	else
 		nna_head(m->S, (int)npx, (int)o->oc, o->B, o->Fl, (float *)(void *)y->data);

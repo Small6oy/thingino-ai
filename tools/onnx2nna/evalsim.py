@@ -23,120 +23,58 @@ from onnx import helper, numpy_helper as nh, TensorProto
 import onnxruntime as ort
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convert as cv
+import quant
 
 SIZE = 320
 
 
-def load_images(d, ncal, seed=0):
-    from PIL import Image
-    files = sorted(glob.glob(d + '/*.jpg'))
-    rng = np.random.default_rng(seed)
-    rng.shuffle(files)
-    out = []
-    for i, f in enumerate(files):
-        im = Image.open(f).convert('RGB')
-        if i % 4 == 3:                                   # 25% grayscale, 3 channels (night IR stand-in)
-            im = im.convert('L').convert('RGB')
-        out.append(np.asarray(im.resize((SIZE, SIZE), Image.BILINEAR)))   # squash, as Frigate
-    return out[:ncal], out[ncal:]
+import quant
+
+load_images = quant.load_images
+body_and_classes = quant.body_and_classes
 
 
-def body_and_classes(m, until=None):
-    g = m.graph
-    prod = {o: n for n in g.node for o in n.output}
-    cons = {}
-    for n in g.node:
-        for i in n.input:
-            cons.setdefault(i, []).append(n)
-    init = {i.name for i in g.initializer}
-    # SiLU convs: Conv -> Sigmoid -> Mul
-    silu_out, silu_nodes = {}, set()
-    for n in g.node:
-        if n.op_type == 'Conv':
-            c = cons[n.output[0]]
-            sg = [x for x in c if x.op_type == 'Sigmoid']
-            mu = [x for x in c if x.op_type == 'Mul']
-            if len(c) == 2 and len(sg) == 1 and len(mu) == 1 and set(mu[0].input) == {n.output[0], sg[0].output[0]}:
-                silu_out[mu[0].output[0]] = n
-                silu_nodes |= {id(n), id(sg[0]), id(mu[0])}
-    head = [n for n in g.node if n.op_type == 'Conv' and id(n) not in silu_nodes]
-    # body = ancestors of the head convs' inputs (or of `until`)
-    body, stack = set(), [until] if until else [h.input[0] for h in head]
-    while stack:
-        t = stack.pop()
-        if t in body or t not in prod:
-            continue
-        body.add(t)
-        stack += [i for i in prod[t].input if i not in init]
-    par = {}
-
-    def find(t):
-        par.setdefault(t, t)
-        while par[t] != t:
-            par[t] = par[par[t]]
-            t = par[t]
-        return t
-    qpoints = []                                         # tensors that get a QDQ
-    for t in body:
-        n = prod[t]
-        ins = [i for i in n.input if i not in init]
-        if n.op_type in ('Slice', 'Concat', 'MaxPool', 'Resize'):
-            for i in ins[:1] if n.op_type in ('Slice', 'MaxPool', 'Resize') else ins:
-                par[find(i)] = find(t)
-        elif n.op_type == 'AveragePool':
-            par[find(ins[0])] = find(t)
-            qpoints.append(t)
-        elif n.op_type == 'Add':
-            qpoints.append(t)
-        elif t in silu_out:
-            qpoints.append(t)
-    return body, qpoints, find, prod, init
+def silu_lut_q(s, zp, kind, zmin=None, zhi=0.0):
+    """uint8 code for every table index i (t = i - 1, t in -1 .. 32767) and the (zmin, dz) mapping.
+    kind 'pwl': the device's 32-segment table (nna_silu_lut); 'exact': exact SiLU on the same grid."""
+    import silu_table as st
+    zmin = cv.ZMIN if zmin is None else zmin
+    dy, y, zmax = st.silu_table(zmin, zhi, s, zp)
+    dz = (zmax - zmin) / (st.NSEG * st.SEG)
+    t = np.arange(-1, st.TMAX + 1, dtype=np.int64)
+    if kind == 'pwl':
+        sc = np.clip(t >> 10, 0, st.NSEG - 1)
+        v = y[sc].astype(np.float32) + dy[sc].astype(np.float32) * (np.clip(t, 0, st.TMAX) - sc * st.SEG).astype(np.float32) / np.float32(st.SEG)
+        v = np.where(t < 0, np.float32(y[0]), v)
+        q = np.clip(np.rint(v / np.float32(128)), 0, 255)
+    else:
+        q, _ = st.silu_lut(zmin, s, zp)
+    return q.astype(np.uint8), dz, zmin
 
 
-def calibrate(m, qpoints, find, imgs, pct, mode):
-    sess_names = qpoints
-    mm = onnx.ModelProto(); mm.CopyFrom(m)
-    del mm.graph.output[:]
-    for t in sess_names:
-        mm.graph.output.append(onnx.ValueInfoProto(name=t))
-    sess = ort.InferenceSession(mm.SerializeToString())
-    rng = np.random.default_rng(1)
-    samp = {t: [] for t in sess_names}
-    for im in imgs:
-        outs = sess.run(sess_names, {m.graph.input[0].name: (im.astype(np.float32) / 255).transpose(2, 0, 1)[None]})
-        for t, o in zip(sess_names, outs):
-            f = o.ravel()
-            samp[t].append(f[rng.integers(0, f.size, 4000)])
-            samp[t].append(np.array([f.max(), f.min()], np.float32))
-    cls = {}
-    for t in sess_names:
-        a = np.concatenate(samp[t])
-        cls.setdefault(find(t), []).append((float(np.percentile(a, pct)), float(np.percentile(a, 100 - pct))))
-    par = {}
-    for c, v in cls.items():
-        hi = max(h for h, _ in v)
-        lo = min(l for _, l in v)
-        if mode == 'zp128':
-            s, zp = hi / 127, 128
-        else:                                            # zpfit: the observed [lo, hi] spans 0..255
-            lo = min(lo, 0.0)
-            s = (hi - lo) / 255
-            zp = int(np.clip(np.rint(-lo / s), 0, 255))
-        par[c] = (s, zp)
-    return par
-
-
-def make_sim(m, qpoints, find, scales, init):
+def make_sim(m, qpoints, table, init, act='qdq', prerange=None):
+    """act: 'qdq' = exact SiLU then quantize; 'pwl' / 'exactlut' = the conv output goes through the
+    device's table lookup (t = rint((z - zmin) / dz), clip, gather), PWL or exact SiLU on that grid"""
     g = m.graph
     mm = onnx.ModelProto(); mm.CopyFrom(m)
     nodes = list(mm.graph.node)
-    # int8-quantize every conv weight (per output channel), dequantized
     for i in mm.graph.initializer:
         if len(i.dims) == 4 and i.name.endswith('weight'):
             W = nh.to_array(i)
             sw = cv.wscale(W)
             Wd = np.clip(np.rint(W / sw[:, None, None, None]), -127, 127) * sw[:, None, None, None]
             i.CopyFrom(nh.from_array(Wd.astype(np.float32), i.name))
+    cons = {}
+    for n in g.node:
+        for i in n.input:
+            cons.setdefault(i, []).append(n)
+    silu_conv = {}                                       # Mul output -> conv output
+    for n in g.node:
+        if n.op_type == 'Conv':
+            c = cons[n.output[0]]
+            mu = [x for x in c if x.op_type == 'Mul']
+            if len(c) == 2 and len(mu) == 1 and any(x.op_type == 'Sigmoid' for x in c):
+                silu_conv[mu[0].output[0]] = n.output[0]
     new_nodes = []
     qs = set(qpoints)
     for n in nodes:
@@ -145,14 +83,38 @@ def make_sim(m, qpoints, find, scales, init):
             new_nodes.append(n)
             continue
         o = outs[0]
-        s, zp = scales[find(o)]
+        s, zp = table[o]
+        sn, zn = o + '_qs', o + '_qz'
+        mm.graph.initializer.append(nh.from_array(np.float32(s), sn))
+        mm.graph.initializer.append(nh.from_array(np.uint8(zp), zn))
+        if act != 'qdq' and o in silu_conv:
+            new_nodes.append(n)                          # the Mul stays (dead): its output is replaced below
+            if n.op_type != 'Mul':
+                continue
+            zl, zh = prerange[o] if prerange else (None, 0.0)
+            zl = None if zl is None else float(np.clip(min(zl, -1.5), -8.0, -1.5))
+            q, dz, zmin_ = silu_lut_q(s, zp, 'pwl' if act in ('pwl', 'pwlrange') else 'exact', zl, zh)
+            c = silu_conv[o]
+            mm.graph.initializer.append(nh.from_array(q, o + '_lut'))
+            for nm, val in (('zmin', zmin_), ('dz', dz), ('lo', -1.0), ('hi', 32767.0)):
+                mm.graph.initializer.append(nh.from_array(np.float32(val), f'{o}_{nm}'))
+            mm.graph.initializer.append(nh.from_array(np.int64(1), o + '_one'))
+            pre = o + '_deadmul'
+            new_nodes[-1] = onnx.NodeProto(); new_nodes[-1].CopyFrom(n)
+            new_nodes[-1].output[0] = pre
+            new_nodes += [helper.make_node('Sub', [c, o + '_zmin'], [o + '_a']),
+                          helper.make_node('Div', [o + '_a', o + '_dz'], [o + '_b']),
+                          helper.make_node('Round', [o + '_b'], [o + '_c']),
+                          helper.make_node('Clip', [o + '_c', o + '_lo', o + '_hi'], [o + '_d']),
+                          helper.make_node('Cast', [o + '_d'], [o + '_e'], to=TensorProto.INT64),
+                          helper.make_node('Add', [o + '_e', o + '_one'], [o + '_f']),
+                          helper.make_node('Gather', [o + '_lut', o + '_f'], [o + '_q'], axis=0),
+                          helper.make_node('DequantizeLinear', [o + '_q', sn, zn], [o], name=o + '_DQ')]
+            continue
         pre = o + '_preq'
         n2 = onnx.NodeProto(); n2.CopyFrom(n)
         n2.output[list(n.output).index(o)] = pre
         new_nodes.append(n2)
-        sn, zn = o + '_qs', o + '_qz'
-        mm.graph.initializer.append(nh.from_array(np.float32(s), sn))
-        mm.graph.initializer.append(nh.from_array(np.uint8(zp), zn))
         new_nodes.append(helper.make_node('QuantizeLinear', [pre, sn, zn], [o + '_q'], name=o + '_Q'))
         new_nodes.append(helper.make_node('DequantizeLinear', [o + '_q', sn, zn], [o], name=o + '_DQ'))
     del mm.graph.node[:]
@@ -218,20 +180,18 @@ def agreement(fl, qs, gray):
             if not len(io) or io.max() < 0.5:
                 fps += 1
     n = max(len(fl), 1)
-    return dict(n_float_dets=nf, recall=hit / max(nf, 1), new_fp_per_img=fps / n,
+    return dict(hit=hit, n_float_dets=nf, recall=hit / max(nf, 1), new_fp_per_img=fps / n,
                 drift_med=float(np.median(drift)) if drift else 0.0, drift_max=float(max(drift)) if drift else 0.0)
 
 
 def run(a):
     m = onnx.load(a.onnx)
-    cal, ev = load_images(a.images, a.cal)
-    print(f'images: {len(cal)} calibration, {len(ev)} evaluation; ptc {a.pct}, mode {a.mode}')
-    cv.PCT = a.pct
-    body, qpoints, find, prod, init = body_and_classes(m)
-    scales = calibrate(m, qpoints, find, cal, a.pct, a.mode)
-    nclass = len(scales)
-    print(f'body tensors {len(body)}, quantization points {len(qpoints)}, scale classes {nclass}')
-    sim = make_sim(m, qpoints, find, scales, init)
+    cal, ev = quant.load_images(a.images, a.cal)
+    print(f'images: {len(cal)} calibration, {len(ev)} evaluation; kmax {a.kmax}, zp {a.zp}, act {a.act}')
+    table, info = quant.scale_table(m, cal, a.kmax, a.zp)
+    body, qpoints, find, prod, init = quant.body_and_classes(m)
+    print(f'body tensors {len(body)}, quantization points {len(qpoints)}, scale classes {len(info["cls"])}')
+    sim = make_sim(m, qpoints, table, init, a.act, info['pre'] if a.act in ('pwlrange',) else None)
     fs, ss = session(m), session(sim)
     inp = m.graph.input[0].name
     F, S, gray = [], [], []
@@ -247,28 +207,41 @@ def run(a):
     for name, sel in (('all', np.ones(len(ev), bool)), ('color', ~gray), ('gray', gray)):
         idx = np.where(sel)[0]
         r = agreement([F[i] for i in idx], [S[i] for i in idx], None)
-        print(f'  {name:5s} n={len(idx):3d} float dets {r["n_float_dets"]:4d} | recall {100 * r["recall"]:5.1f}% | new FP/img {r["new_fp_per_img"]:.2f} | '
-              f'score drift med {r["drift_med"]:.3f} max {r["drift_max"]:.3f}')
+        lo, hi = wilson(r['hit'], r['n_float_dets'])
+        print(f'  {name:5s} n={len(idx):4d} float dets {r["n_float_dets"]:4d} | recall {100 * r["recall"]:5.1f}% [{100 * lo:.1f}, {100 * hi:.1f}] | '
+              f'new FP/img {r["new_fp_per_img"]:.3f} | score drift med {r["drift_med"]:.3f} max {r["drift_max"]:.3f}')
     print(f'  head SQNR: boxes median {np.median(sq["box"]):.1f} dB, class scores median {np.median(sq["cls"]):.1f} dB (worst {min(sq["cls"]):.1f})')
-    return m, sim, scales, find, qpoints
+
+
+def wilson(k, n, z=1.96):
+    if n == 0:
+        return 0.0, 1.0
+    p = k / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return c - h, c + h
 
 
 def validate(a):
-    """sim vs golden on a cut, with the converter's own scales injected"""
+    """sim vs golden on a cut; both use quant.scale_table, asserted equal; per-tensor SQNR compared"""
     import ogx
     m = onnx.load(a.onnx)
-    cal_i, chk_i = cv.real_images(a.images_real, SIZE)
-    cv.PCT = a.pct
-    mdl, nodes, idx, _ = cv.convert(a.onnx, a.validate, SIZE, 0, cal_i)
-    body, qpoints, find, prod, init = body_and_classes(m, a.validate)
-    qpoints = [t for t in qpoints if t in idx]
-    scales = {find(t): (mdl.tensors[idx[t]].scale, mdl.tensors[idx[t]].zp) for t in qpoints}
-    sim = make_sim(m, qpoints, find, scales, init)
+    cal_i, ev_i = quant.load_images(a.images, a.cal)
+    mdl, nodes, idx, _ = cv.convert(a.onnx, a.validate, quant.SIZE, cal_i, a.kmax, a.zp)
+    table, _ = quant.scale_table(m, cal_i, a.kmax, a.zp)
+    for t, i in idx.items():
+        if t in table:
+            assert abs(mdl.tensors[i].scale - table[t][0]) <= 1e-7 * table[t][0] and mdl.tensors[i].zp == table[t][1], t
+    print(f'converter and simulator scale tables equal on {len(idx)} tensors')
+    body, qpoints, find, prod, init = quant.body_and_classes(m)
+    qp = [t for t in qpoints if t in idx]
+    sim = make_sim(m, qp, table, init, a.act)
     names = [n.out for n in nodes]
     ss = session(sim, [t for t in names if t not in [o.name for o in sim.graph.output]])
-    fs = session(m, [t for t in names])
+    fs = session(m, names)
     rows = {}
-    for im in chk_i[:4]:
+    for im in ev_i[:4]:
         v = ogx.run(mdl, {0: im})
         x = (im.astype(np.float32) / 255).transpose(2, 0, 1)[None]
         outs = ss.run(names, {m.graph.input[0].name: x})
@@ -277,30 +250,22 @@ def validate(a):
             t = mdl.tensors[idx[n.out]]
             g = (v[idx[n.out]].astype(np.float64) - t.zp) * t.scale
             o = o[0].transpose(1, 2, 0); f = f[0].transpose(1, 2, 0)
-            e = np.abs(o - g) / t.scale
-            r = rows.setdefault(n.out, [0.0, 0.0, 1e9, 1e9])
-            r[3] = min(r[3], 10 * np.log10((f ** 2).sum() / max(((f - g) ** 2).sum(), 1e-12)))   # golden vs float
-            r[0] = max(r[0], float(e.max())); r[1] = max(r[1], float(np.quantile(e, .999)))
-            r[2] = min(r[2], 10 * np.log10((f ** 2).sum() / max(((f - o) ** 2).sum(), 1e-12)))
-    print('by depth (first 8 tensors, in topological order) [max, p99.9] LSB:', [(round(v[0], 1), round(v[1], 2)) for v in list(rows.values())[:8]])
-    worst = sorted(rows.items(), key=lambda kv: -kv[1][0])[:4]
-    print(f'sim vs golden over {len(rows)} tensors (LSB of the tensor): worst 4 [max, p99.9, sim-vs-float SQNR dB]')
-    for k, (mx, p, sq, _g) in worst:
-        print(f'   {mx:5.2f} {p:5.2f} {sq:5.1f}  {k[-40:]}')
-    dd = [abs(v[2] - v[3]) for v in rows.values()]
-    print(f'per-tensor SQNR vs float, sim vs golden: median |diff| {np.median(dd):.2f} dB, worst {max(dd):.2f} dB over {len(dd)} tensors')
-    last = rows[nodes[-1].out]
-    print(f'at the cut output: max {last[0]:.2f} LSB, p99.9 {last[1]:.2f}, sim-vs-float SQNR {last[2]:.1f} dB (golden: 16.5)')
+            r = rows.setdefault(n.out, [1e9, 1e9])
+            r[0] = min(r[0], 10 * np.log10((f ** 2).sum() / max(((f - o) ** 2).sum(), 1e-12)))
+            r[1] = min(r[1], 10 * np.log10((f ** 2).sum() / max(((f - g) ** 2).sum(), 1e-12)))
+    dd = [abs(v[0] - v[1]) for v in rows.values()]
+    print(f'per-tensor SQNR vs float, sim vs golden ({a.act}): median |diff| {np.median(dd):.2f} dB, worst {max(dd):.2f} dB '
+          f'over {len(dd)} tensors; at the cut: sim {rows[nodes[-1].out][0]:.1f} dB, golden {rows[nodes[-1].out][1]:.1f} dB')
 
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
-    ap.add_argument('onnx'), ap.add_argument('images')
+    ap.add_argument('onnx'), ap.add_argument('images', nargs='+')
     ap.add_argument('--cal', type=int, default=100)
-    ap.add_argument('--mode', default='zp128', choices=['zp128', 'zpfit'])
-    ap.add_argument('--pct', type=float, default=99.9)
+    ap.add_argument('--kmax', type=int, default=5)
+    ap.add_argument('--zp', default='fit', choices=['fit', '128'])
+    ap.add_argument('--act', default='pwl', choices=['qdq', 'pwl', 'pwlrange', 'exactlut'],
+                    help='qdq: exact SiLU; pwl: the device table (default); exactlut: exact SiLU through the t grid')
     ap.add_argument('--validate', help='tensor name: sim vs golden on this cut')
-    ap.add_argument('--images-real', dest='images_real', help='real-image dir for --validate')
     a = ap.parse_args()
     validate(a) if a.validate else run(a)
-

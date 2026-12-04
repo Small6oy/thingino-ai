@@ -74,33 +74,37 @@ Not yet: MaxPool 5x5, Resize, grouped head convs, DFL decode, float head output 
 rejects non-u8 tensors), multi-output save, the 6 `group=4` head convs.
 
 ## Go/no-go: whole-network int8 fake-quant (evalsim.py), published yolov9-t-v22 @320, PTQ only
-`evalsim.py` simulates the full int8 network in onnxruntime (int8 per-channel weights, u8 QDQ after
-every SiLU conv / Add / AvgPool with the converter's class scales, Slice/Concat/MaxPool/Resize on the
-grid, float head convs and DFL decode) and scores detection agreement against the float model.
-Calibration 100 COCO val2017 images, evaluation 200 disjoint ones (from `train/manifest/val.tsv.gz`
-ids, fetched to a scratch dir, never committed), 25% grayscale, squash-resized to 320x320 as
-Frigate does. Decode as dbro's `frigate_shim.py` (xywh rows 0-3, class scores 4-21, class-agnostic
-NMS 0.4); float detections at conf 0.6 are the pseudo ground truth (144 detections).
-Validity: on the model.4 cut with the converter's scales injected, per-tensor SQNR vs float of
-sim and golden agree (median 0.09 dB, worst 0.96 dB; output 16.5 dB both). Code-level sim-vs-golden
-differences grow with depth (1 -> 38 LSB) because a 1-code flip is amplified by scale ratios; the
-per-layer check (same input) is the exact one, and it holds at <= 1 LSB.
+`evalsim.py` simulates the full int8 network in onnxruntime (int8 per-channel weights, u8 activations
+with the converter's class scales and zero points, Slice/Concat/MaxPool/Resize on the grid, float head
+convs and DFL decode) and scores detection agreement against the float model. It shares `quant.py`
+with `convert.py` (image loader, scale classes over the whole body, one calibration statistic;
+the two scale tables are asserted equal by `--validate`).
+Data: 100 COCO val2017 images calibrate, 1200 disjoint ones evaluate (ids from
+`train/manifest/val.tsv.gz`, fetched to a scratch dir, never committed), every 4th grayscale,
+squash-resized to 320x320 as Frigate does. Decode as dbro's `frigate_shim.py`; the float model's
+detections at conf 0.6 (872) are the pseudo ground truth. Recall CI is Wilson 95%.
+Calibration statistic (quant.py): a class's `hi` is the k-th largest per-image max over the
+calibration images (kmax = k, default 5), `lo` the k-th smallest per-image min; zp 'fit' makes
+[lo, hi] span 0..255, '128' uses s = hi/127. (An earlier "p99.999" statistic pooled random samples
+and is gone.)
 
-| zero point | activation scale | recall of float dets | new FP/img | score drift (med/max) | class-score SQNR |
-|---|---|---:|---:|---|---:|
-| 128 | p99.9 | 46.5% | 0.00 | 0.103 / 0.292 | 9.6 dB |
-| 128 | p99.99 | 91.7% | 0.03 | 0.017 / 0.092 | 16.3 dB |
-| 128 | max | 84.7% | 0.03 | 0.021 / 0.141 | 12.9 dB |
-| 128 | p99.999 | 90.3% | 0.02 | 0.022 / 0.178 | 14.8 dB |
-| fit [lo, hi] | p99.9 | 43.8% | 0.00 | 0.102 / 0.295 | 9.9 dB |
-| fit | p99.99 | 93.1% | 0.00 | 0.016 / 0.086 | 18.3 dB |
-| fit | max | 93.1% | 0.01 | 0.013 / 0.076 | 17.5 dB |
-| **fit** | **p99.999** | **95.8%** (color 98.0, gray 90.5) | 0.01 | 0.010 / 0.069 | 19.0 dB |
+**The device's 32-segment SiLU table is the bottleneck, not the quantization.** Uniform segments
+over [-8, z(q=255)] can be 4+ wide for layers with a big output scale, so one segment spans SiLU's
+whole curved region (error up to ~1.5 codes). The simulator emulates the real table (`--act pwl`,
+validated: per-tensor SQNR vs float agrees with the golden to a median 0.12 dB; the exact-SiLU `qdq`
+mode was 5.4 dB optimistic). All with zp fit, kmax 5:
 
-Findings: (1) clipping at p99.9 destroys detections (rare large activations ARE the strong
-objects), even though it gave the best SQNR at model.4; the old converter default was wrong for the
-full net and is now 99.999. (2) Fitting the zero point to the observed [lo, hi] instead of 128 is
-worth ~5 points of recall at the same percentile; implementing it in the converter / golden / C
-(table `y = zp*128 + SiLU*128/s`, Add `B = T/2 - 64(wA zp_a + wB zp_b) + T (zp_o - 128)`) is next.
-(3) Grayscale (night IR stand-in) is the weak spot, 90.5%. Small sample (144 detections): treat
-differences of a few points as noise.
+| activation path | recall of float dets [95% CI] | new FP/img | score drift (med/max) | class SQNR |
+|---|---|---:|---|---:|
+| 32-segment table (act 3) | 78.2% [75.4, 80.8] (gray 75.8) | 0.011 | 0.030 / 0.216 | 11.0 dB |
+| same, per-conv tight range | 80.5% [77.7, 83.0] (gray 76.7) | 0.013 | 0.028 / 0.274 | 11.5 dB |
+| **exact SiLU LUT (act 5)** | **94.6% [92.9, 95.9]** (color 94.8, gray 94.2 [90.3, 96.6]) | 0.023 | 0.010 / 0.112 | 19.3 dB |
+
+The converter therefore emits act 5 (`uint8[32769]` LUT through `nna_requant_lut`, the path onnaq's
+SiLU kind already uses on the NNA). Verified: LUT == compiled `nna_requant_lut` bit-exact
+(silu_cmp), model.4 cut per-layer error worst conv 0.52 LSB / Add 0.76, C cpu and oracle == golden,
+padval = a non-128 zero point works on the NNA oracle, output SQNR at model.4 17.2 dB (table: 12.3).
+Open: device speed of the LUT requant vs the vector PWL requant (nna_vrq) is unmeasured; a LUT per
+scale class is 32 KB (<= ~4.4 MB per model, stored once per class).
+Earlier numbers in this file (p99.9 etc.) came from the exact-SiLU simulator and the old statistic;
+treat them as superseded. Gate: `gate.sh model.onnx imgdir...` (run before commits).

@@ -27,6 +27,11 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
 `u32 type; u32 act; u32 nin; i32 in[4]; u32 nout; i32 out[2];
  u32 kh, kw, stride, pad; i32 padval; u32 groups; u32 oc, ic;
  i32 w_blob, b_blob, fl_blob, tab_blob; i32 attr[4]` (at byte 88; zero-filled to 128 B)
+- act 5 **SiLU LUT** (the converter's default): the op's table blob is `uint8[32769]` (index `t + 1`) and
+  `q = lut[clip(rint(f32(S + B) * Fl), -1, 32767) + 1]` (`nna_requant_lut`); `silu_table.silu_lut`
+  builds it from exact SiLU on a grid that ends where q reaches 255. LUTs are shared between ops
+  (stored once). act 3 (the 32-segment piecewise-linear table venus uses) stays supported but is
+  1-2 codes off for wide ranges (see tools/onnx2nna/README.md).
 - type: 1 Conv, 2 Slice (channels attr[0] .. attr[0]+attr[1]), 3 Concat (channel axis, <= 4 inputs),
   4 AvgPool (kh x kw, stride, no pad: q = (sum + n/2) / n, integer, round half up), 5 Add
   (attr = wA, wB, B, T: the NNA's QSUM add, `out = clip(floor((64 (wA a + wB b) + B) / T) + 128)`,
@@ -48,6 +53,8 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
   process (one process runs N models).
 
 ## Conventions
-- Activations: uint8 codes, zero point 128 (SiLU/ReLU outputs, concat rescale, 16384 = 128*128 in
-  the table); image input: zero point 0, scale 1/255 (the ONNX input is RGB in [0,1]).
+- Activations: uint8 codes with a **per-class zero point** (tensors in one scale class share scale
+  and zp; quant.py fits zp to the observed range, 128 is just one option); image input: zp 0,
+  scale 1/255 (the ONNX input is RGB in [0,1]). Conv padval = the input tensor's zp. Add:
+  `B = T (zp_o - 128) + T/2 - 64 (wA zp_a + wB zp_b)`.
 - Image pixel layout: HWC RGB, 3 bytes per pixel.

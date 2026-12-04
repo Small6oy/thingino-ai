@@ -21,8 +21,9 @@ def main():
                            os.path.join(HERE, '..', 'onna', 'nnacpu.c'), '-lm'])
     rng = np.random.default_rng(1)
     bad = tot = 0
-    for zmin, zmaxc, s_out in [(-8, 8, .1), (-8, 16, .07), (-10, 6, .05), (-8, 24, .2), (-8, 3, .02), (-12, 40, .5)]:
-        dy, y, zmax = st.silu_table(zmin, zmaxc, s_out)
+    for zmin, zmaxc, s_out, zp in [(-8, 8, .1, 128), (-8, 16, .07, 128), (-10, 6, .05, 128), (-8, 24, .2, 128), (-8, 3, .02, 128),
+                                   (-12, 40, .5, 128), (-8, 8, .05, 6), (-8, 8, .03, 9), (-8, 8, .1, 3), (-8, 8, .2, 40)]:
+        dy, y, zmax = st.silu_table(zmin, 0.0, s_out, zp)
         noc, npx = 48, 4000
         s_acc = 10 ** rng.uniform(-4, -2.5, noc)
         B, Fl = st.requant_params(s_acc, zmin, zmax)
@@ -39,6 +40,22 @@ def main():
         print(f's_out={s_out}: zmax={zmax:.3f} q max={qp.max()} mismatches vs C: {nb}')
         bad += nb; tot += qp.size
         assert qp.max() == 255
+    # the exact-SiLU LUT (act 5) through nna_requant_lut
+    for zmin, s_out, zp in [(-8, .1, 128), (-8, .05, 6), (-8, .53, 1), (-8, .02, 20)]:
+        lut, zmax = st.silu_lut(zmin, s_out, zp)
+        noc, npx = 48, 4000
+        s_acc = 10 ** rng.uniform(-4, -2.5, noc)
+        B, Fl = st.requant_params(s_acc, zmin, zmax)
+        z = rng.uniform(zmin - 6, zmax + 6, (npx, noc))
+        S = np.rint(z / s_acc).astype(np.int32)
+        S[:50] = rng.integers(-2**30, 2**30, (50, noc))
+        buf = lut.tobytes() + np.array([npx, noc], '<i4').tobytes() + B.astype('<i4').tobytes() + \
+            Fl.astype('<f4').tobytes() + S.astype('<i4').tobytes()
+        out = np.frombuffer(subprocess.run([exe, 'lut'], input=buf, capture_output=True, check=True).stdout, np.uint8).reshape(npx, noc)
+        want = st.kernel_lut(S.astype(np.int64), B, Fl, lut)
+        nb = int((out != want).sum())
+        print(f'LUT s_out={s_out} zp={zp}: zmax={zmax:.2f} q max={want.max()} mismatches vs C: {nb}')
+        bad += nb; tot += out.size
     assert bad == 0, bad
     print('ok: bit-exact with nna_requant_silu and the LUT path on', tot, 'values')
 
