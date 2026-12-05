@@ -24,7 +24,7 @@ python3 -I "$HERE/silu_table.py" | tail -n 1
 python3 -I "$HERE/silu_cmp.py" "$W" | tail -n 1
 echo "== converter determinism (#2367: same inputs -> byte-identical blob; second run recalibrates from scratch)"
 U1=$(echo "$CUTS" | cut -d' ' -f1)
-python3 "$HERE/convert.py" "$ONNX" "$W/d1.ogx" --until $(echo "$U1" | tr "+" " ") --cal "$CAL" --eval "$EVAL" --scales "$W/d1.json" --act $ACT >/dev/null
+PYTHONHASHSEED=1 python3 "$HERE/convert.py" "$ONNX" "$W/d1.ogx" --until $(echo "$U1" | tr "+" " ") --cal "$CAL" --eval "$EVAL" --scales "$W/d1.json" --act $ACT >/dev/null
 PYTHONHASHSEED=12345 python3 "$HERE/convert.py" "$ONNX" "$W/d2.ogx" --until $(echo "$U1" | tr "+" " ") --cal "$CAL" --eval "$EVAL" --scales "$W/d2.json" --act $ACT >/dev/null
 cmp "$W/d1.ogx" "$W/d2.ogx" || { echo "converter is NOT deterministic (blob)"; exit 1; }
 cmp "$W/d1.json" "$W/d2.json" || { echo "calibration is NOT deterministic (scales)"; exit 1; }
@@ -61,6 +61,9 @@ PY
 	for E in cpu oracle; do
 		python3 -I "$HERE/ogx_cmp.py" -e $E "$W/full.ogx" "$ONNA/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
 	done
+	PYTHONHASHSEED=777 python3 "$HERE/convert.py" "$ONNX" "$W/full2.ogx" --until $HEADS --cal "$CAL" --eval "$EVAL" --scales "$W/full2.json" --act $ACT >/dev/null
+	cmp "$W/full.ogx" "$W/full2.ogx" || { echo "full-network blob is NOT deterministic"; exit 1; }
+	echo "full network deterministic: $(sha256sum < "$W/full.ogx" | cut -c1-16)"
 	make -s -C "$ONNA" ogxdec
 	python3 "$HERE/dec_test.py" "$ONNX" "$EVAL" "$ONNA/ogxdec" 20 | tail -n 2
 	# multi-model: the whole network + a cut in one process, interleaved, then 12 load/run/free cycles

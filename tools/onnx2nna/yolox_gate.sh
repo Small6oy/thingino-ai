@@ -10,7 +10,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ONNA=$HERE/../onna
 W=$(mktemp -d)
 echo "== yoloxn: convert --strict"
-python3 "$HERE/convert.py" "$ONNX" "$W/y.ogx" --cal "$CAL" --eval "$EVAL" --scales "$W/s.json" --check 2 --strict | grep -E "worst conv|head convs|ops,"
+PYTHONHASHSEED=1 python3 "$HERE/convert.py" "$ONNX" "$W/y.ogx" --cal "$CAL" --eval "$EVAL" --scales "$W/s.json" --check 2 --strict | grep -E "worst conv|head convs|ops,"
 PYTHONHASHSEED=12345 python3 "$HERE/convert.py" "$ONNX" "$W/y2.ogx" --cal "$CAL" --eval "$EVAL" --scales "$W/s2.json" >/dev/null
 cmp "$W/y.ogx" "$W/y2.ogx" && cmp "$W/s.json" "$W/s2.json" || { echo "yoloxn converter is NOT deterministic"; exit 1; }
 echo "deterministic: $(sha256sum < "$W/y.ogx" | cut -c1-16) (blob and scales, recalibrated)"
