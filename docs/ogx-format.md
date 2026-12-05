@@ -73,7 +73,7 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
   `B = T (zp_o - 128) + T/2 - 64 (wA zp_a + wB zp_b)`.
 - Image pixel layout: HWC RGB, 3 bytes per pixel.
 
-## Converter op coverage vs the #2367 initial set (2026-12-05)
+## Converter op coverage vs the #2367 initial set (2026-12-04)
 `convert.py` refuses anything else before calibrating: exit status 1, `unsupported op <Op> (node '<name>')` for the first one in graph order that the
 requested outputs need. Every row below is exercised by `tools/onnx2nna/synth_test.py` (synthetic graphs, in `gate.sh`) or by yolov9-t / yoloxn.
 
