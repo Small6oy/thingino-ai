@@ -124,6 +124,10 @@ Per-op (`-TT`, T110): the **3-channel stem conv (op 0, 3x3/1 at 416x320, generic
 the first depthwise (op 1) 3.6 ms; every other conv is <= 1.6 ms. So the stem is the first thing to fix (a stem path or a 4-channel/packed input), then the rest of the conv gap (about 42 vs 27 ms).
 **Stem fix (same day):** a conv with kh*kw*ic <= 32 (the 3-channel stem) now runs on the NNA as ONE 1x1 tap over 32-byte im2col pixels built on the CPU (`ogx.c`, `w2`; exact same sums;
 pad positions get padval): stem 12.3 -> 6.8 ms, **whole network 59 -> 52.4 ms/frame steady state on the T110 (onnaq 55.7 standalone, 46.6 best)**; heads bit-exact, `-c` 0 differ, gate and yolox gate pass.
+**First real-camera frames (192.168.0.124 ch1, 640x360, 769 raw frames over ~2 h, `OGX_NOGRAY=1`):** the scene is nearly empty: yolov9's float model has a detection >= 0.5 in only 5 frames, so `camset`
+keeps **24 day + 1 night deduplicated frames (n = 25; the set was selected by yolov9's detections, not yoloxn's)**. yolov9 OGX vs float on the 24 day frames: 100% recall at t = 0.4 / 0.5 (6 / 5 float detections), 0 new FP/img, score delta +0.03.
+yoloxn on the same 25: OGX recall vs float 94 / 91 / 100 % at t = 0.2 / 0.3 / 0.4 (35 / 22 / 6 float detections), new FP/img 0.12 / 0.08 / 0.32; onnaq 71 / 41 / 17 % (same score-shift effect). Empty room (`cam1_now`, 30 native frames):
+float model has 6 detections at t = 0.2 and none at >= 0.3; OGX adds 0.17 FP/img at 0.2 and 0.03 at 0.3, onnaq 0.17 and 0. Tiny n: agreement with the float model, not AP; it shows the pipeline works on real frames, nothing more.
 Still open (was: NNA numbers on the T110, now done above) (`tools/onna/yoloxrun.sh`: engine sums, steady-state ms/frame for both runtimes, device detections), the T31 side (MXU2 conv, QAT scales).
 
 ## Decisions (user)
