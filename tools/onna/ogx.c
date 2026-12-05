@@ -49,6 +49,7 @@ struct oop {
 	struct nna_silu tb;
 	const uint8_t *lut;	/* A_SILU_LUT: NNA_SILU_LUT bytes, shared between ops by the file */
 	struct nna_node nd;
+	int8_t *w2;		/* im2col weights (oc x kh*kw*ic) when the engine runs this conv as a 1x1 over im2col pixels */
 #ifdef ONNA_MXU3
 	struct nna_vrq *vrq;	/* per 32-oc block, for the MXU3 requant (made on first use) */
 #endif
@@ -66,6 +67,8 @@ struct ogx {
 	int runs;
 	int32_t *S;		/* one sums buffer for every conv, sized to the largest */
 	long smax;
+	uint8_t *cols;		/* im2col scratch (pixel stride 32) for the stem-like convs */
+	long cols_max;
 };
 
 static long tpx(const struct otensor *t) { return (long)t->dims[t->rank - 3] * (long)t->dims[t->rank - 2]; }
@@ -172,7 +175,9 @@ void ogx_free(struct ogx *m)
 			rec_used[m->op[i].nd.rec] = 0;
 		}
 	free(m->arena), free(m->ms);
-	free(m->S), free(m->lut);
+	free(m->S), free(m->lut), free(m->cols);
+	for (int i = 0; m->op && i < m->no; i++)
+		free(m->op[i].w2);
 #ifdef ONNA_MXU3
 	for (int i = 0; m->op && i < m->no; i++)
 		free(m->op[i].vrq);
@@ -283,6 +288,24 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 						   .padval = o->padval, .pad_x = o->attr[0], .dw = o->groups > 1, .wq = (int8_t *)(uintptr_t)o->w };
 			long ns = tpx(&m->t[o->out[0]]) * (long)o->oc;
 
+			/* a stem-like conv (few input channels, kh*kw*ic <= 32): the engine would use 3 of 32 lanes per
+			 * tap; as one 1x1 tap over 32-byte im2col pixels it uses kh*kw*ic of them (same exact sums) */
+			if (o->groups == 1 && o->kh * o->kw > 1 && o->kh * o->kw * o->ic <= 32) {
+				int n = (int)(o->kh * o->kw * o->ic);
+
+				o->w2 = malloc((size_t)o->oc * (size_t)n);
+				if (!o->w2)
+					ERR("out of memory");
+				for (uint32_t t = 0; t < o->kh * o->kw; t++)
+					for (uint32_t c = 0; c < o->oc; c++)
+						for (uint32_t k = 0; k < o->ic; k++)
+							o->w2[(long)c * n + t * o->ic + k] = ((const int8_t *)o->w)[((long)t * o->oc + c) * o->ic + k];
+				o->nd.kh = o->nd.kw = 1, o->nd.stride = 1, o->nd.pad = 0, o->nd.pad_x = 0, o->nd.ic = n;
+				o->nd.wq = o->w2;
+				if (tpx(&m->t[o->out[0]]) * 32 > m->cols_max)
+					m->cols_max = tpx(&m->t[o->out[0]]) * 32;
+			}
+
 			if (ns > m->smax)
 				m->smax = ns;
 		} else if (o->type != T_SLICE && o->type != T_CONCAT && o->type != T_AVGPOOL && o->type != T_ADD &&
@@ -293,6 +316,8 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 	if (plan_arena(m))
 		ERR("out of memory");
 	if (!(m->lut = malloc(NNA_SILU_LUT)))
+		ERR("out of memory");
+	if (m->cols_max && !(m->cols = calloc(1, (size_t)m->cols_max)))
 		ERR("out of memory");
 	if (m->smax && !(m->S = malloc(sizeof(int32_t) * (size_t)m->smax)))
 		ERR("out of memory");
@@ -448,9 +473,53 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	if (C != (o->groups > 1 ? (int)o->oc : (int)o->ic) || want != y->bytes || OH != dimh(y) || OW != dimw(y))
 		BAD("conv shape: C %d vs ic %u, out %dx%d vs %dx%d, %ld vs %ld bytes", C, o->ic, OH, OW, dimh(y), dimw(y),
 		    want, y->bytes);
+	const uint8_t *src = x->data;
+	int sH = H, sW = W, sC = C, sps = C;
+
+	if (be && o->w2) {		/* im2col: pixel (oy, ox) = its window, taps (ky, kx) major, channel minor, padval outside */
+		int n = (int)(o->kh * o->kw * o->ic);
+
+		int kwc = (int)o->kw * C;
+
+		for (int oy = 0; oy < OH; oy++) {
+			int y0 = oy * (int)o->stride - (int)o->pad;
+			int rows_in = y0 >= 0 && y0 + (int)o->kh <= H;
+
+			for (int ox = 0; ox < OW; ox++) {
+				uint8_t *d = m->cols + ((long)oy * OW + ox) * 32;
+				int x0 = ox * (int)o->stride - (int)o->pad;
+
+				if (rows_in && x0 >= 0 && x0 + (int)o->kw <= W) {	/* interior: one contiguous run of kw*C bytes per tap row */
+					const uint8_t *sp = x->data + ((long)y0 * W + x0) * C;
+
+					for (int ky = 0; ky < (int)o->kh; ky++, sp += (long)W * C, d += kwc) {
+						if (kwc == 9) {
+							d[0] = sp[0], d[1] = sp[1], d[2] = sp[2], d[3] = sp[3], d[4] = sp[4];
+							d[5] = sp[5], d[6] = sp[6], d[7] = sp[7], d[8] = sp[8];
+						} else {
+							memcpy(d, sp, (size_t)kwc);
+						}
+					}
+					d -= (long)kwc * (int)o->kh;
+				} else {
+					for (int ky = 0; ky < (int)o->kh; ky++)
+						for (int kx = 0; kx < (int)o->kw; kx++) {
+							int iy = y0 + ky, ix = x0 + kx;
+
+							if (iy < 0 || iy >= H || ix < 0 || ix >= W)
+								memset(d + (ky * (int)o->kw + kx) * C, o->padval, (size_t)C);
+							else
+								memcpy(d + (ky * (int)o->kw + kx) * C, x->data + ((long)iy * W + ix) * C, (size_t)C);
+						}
+				}
+				memset(d + n, 0, (size_t)(32 - n));
+			}
+		}
+		src = m->cols, sH = OH, sW = OW, sC = n, sps = 32;
+	}
 	if (be && !fused_rq(m, o, be, y, &rq)) {
 		/* fused: the engine requantizes as it reads the sums back (y is written by nna_conv) */
-		if (nna_conv(be, x->data, H, W, C, C, &o->nd, NULL, &rq, &oh, &ow) || oh != OH || ow != OW)
+		if (nna_conv(be, src, sH, sW, sC, sps, &o->nd, NULL, &rq, &oh, &ow) || oh != OH || ow != OW)
 			BAD("nna_conv (fused) failed (%dx%d in)", H, W);
 		if (!check)
 			return 0;
@@ -458,7 +527,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 		return requant_check(m, i, o, npx, y);
 	}
 	if (be) {
-		if (nna_conv(be, x->data, H, W, C, C, &o->nd, m->S, NULL, &oh, &ow) || oh != OH || ow != OW)
+		if (nna_conv(be, src, sH, sW, sC, sps, &o->nd, m->S, NULL, &oh, &ow) || oh != OH || ow != OW)
 			BAD("nna_conv failed (%dx%d in)", H, W);
 		if (check) {
 			int32_t *ref = malloc(sizeof(int32_t) * (size_t)(npx * o->oc));

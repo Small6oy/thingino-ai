@@ -122,6 +122,8 @@ the NNA depthwise/tiling path is untuned and the stem is not special-cased; conc
 OGX 96 / 91 / 100 %, onnaq 77 / 68 / 40 % (unshifted thresholds; see the score-shift note above).
 Per-op (`-TT`, T110): the **3-channel stem conv (op 0, 3x3/1 at 416x320, generic path with 3 of 32 lanes) is 12.3 ms of the 54 ms conv time** (onnaq's own stem path: 4.9 ms),
 the first depthwise (op 1) 3.6 ms; every other conv is <= 1.6 ms. So the stem is the first thing to fix (a stem path or a 4-channel/packed input), then the rest of the conv gap (about 42 vs 27 ms).
+**Stem fix (same day):** a conv with kh*kw*ic <= 32 (the 3-channel stem) now runs on the NNA as ONE 1x1 tap over 32-byte im2col pixels built on the CPU (`ogx.c`, `w2`; exact same sums;
+pad positions get padval): stem 12.3 -> 6.8 ms, **whole network 59 -> 52.4 ms/frame steady state on the T110 (onnaq 55.7 standalone, 46.6 best)**; heads bit-exact, `-c` 0 differ, gate and yolox gate pass.
 Still open (was: NNA numbers on the T110, now done above) (`tools/onna/yoloxrun.sh`: engine sums, steady-state ms/frame for both runtimes, device detections), the T31 side (MXU2 conv, QAT scales).
 
 ## Decisions (user)
