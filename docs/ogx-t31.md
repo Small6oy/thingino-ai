@@ -100,14 +100,20 @@ Graph: Conv 322, Relu 208, Add 111, Concat 15, ConvTranspose 2. **What it turned
 Results (host, 300 held-out COCO images at 416x320, agreement with the FLOAT model's detections, not mAP; same matching as yolov9):
 C `-e cpu` and the NNA oracle are bit-identical to the golden; per-layer converter error 0.55 LSB (conv) / 0.60 (add); head cosine vs float
 0.9987-0.9995. Recall vs float / new FP per image at t = 0.2, 0.3, 0.4, 0.5, 0.6: **95.8 / 96.3 / 94.9 / 95.9 / 93.2 %**, 0.14 / 0.08 / 0.06 / 0.04 / 0.03;
-mean score delta +0.01. The **shipped venus `.bin`** (onnaq `-e cpu`, same decode, same images): 79.1 / 75.2 / 72.0 / 46.4 / 27.3 %, score delta
--0.05 to -0.06, head cosine vs float 0.993-0.999 (objectness logits shifted by about -0.3). So OGX's PTQ of the same float ONNX stays closer to the float model than the
-magik export; this says nothing about mAP (needs the 6,223-image set, not on this host) or about the camera.
+mean score delta +0.01. The shipped venus `.bin` (onnaq `-e cpu`, same decode): 79.1 / 75.2 / 72.0 / 46.4 / 27.3 % at the same thresholds, **but most of that
+is a score shift, not lost detections**: its objectness logits sit about 0.3 low (head cosine vs float 0.993-0.999, scores about 0.06 lower), so a fixed
+threshold drops detections. Scored at t - 0.06 onnaq reaches 91.9 / 88.5 / 80.4 % at t = 0.3 / 0.4 / 0.5 (new FP/img 0.16 / 0.09 / 0.06, above OGX's 0.08 / 0.06 / 0.04 at the
+unshifted t), i.e. the gap mostly closes. Threshold-free (AP of each runtime's ranked detections against the float detections >= t as ground truth): t=0.3 OGX .988 vs onnaq .955,
+t=0.5 .982 vs .895, so OGX still ranks the strong detections closer to the float model, by a smaller margin than the recall table suggests.
+**Consequence for deployment:** OGX scores track the float model (about +0.01); the legacy `.bin` scores run about 0.06 lower. The shipped `class_thresholds` (40,30,30,40) were
+set against the legacy scores, so swapping runtimes without retuning them would raise detection counts and false positives (OGX shows 2-3x onnaq's new-FP rate at the same t).
+mAP needs a labelled set (the 6,223-image / 1,500-frame data-v2 val sets are not on this host); agreement with the float model is not the parity yardstick.
+
 **T110 (T41NQ, NNA, `tools/onna/yoloxrun.sh`, rvd stopped and restored, 2026-12-04):** OGX heads are bit-identical to the host CPU run (frame 400, and after 20 runs in one
 process); all 114 fused requants 0 bytes differ; device detections on 60 frames identical to the host's. Steady state **OGX 59 ms/frame** (conv 54 ms,
 concat 2.5, add 2.0; 111 of 114 convs oc%16) vs **onnaq 55.7 ms** (46.6 best; conv 27, concat 12, stem 5, head 4, add 6) standalone. Conv is the OGX gap (54 vs 27 ms):
 the NNA depthwise/tiling path is untuned and the stem is not special-cased; concat is cheaper in OGX. Agreement with float on the 60 device frames, t = 0.3 / 0.4 / 0.5:
-OGX 96 / 91 / 100 %, onnaq 77 / 68 / 40 %.
+OGX 96 / 91 / 100 %, onnaq 77 / 68 / 40 % (unshifted thresholds; see the score-shift note above).
 Still open (was: NNA numbers on the T110, now done above) (`tools/onna/yoloxrun.sh`: engine sums, steady-state ms/frame for both runtimes, device detections), the T31 side (MXU2 conv, QAT scales).
 
 ## Decisions (user)

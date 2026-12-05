@@ -63,5 +63,9 @@ PY
 		"$ONNA/ogxmulti" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | grep -q "interleaved x3: 0 outputs differ" || { echo "ogxmulti $E FAILED"; exit 1; }
 	done
 fi
+if [ -n "${YOLOX:-}" ]; then   # YOLOX="model.onnx model.conf": also the yoloxn path (yolox_gate.sh)
+	set -- $YOLOX
+	"$HERE/yolox_gate.sh" "$1" "$2" "$CAL" "$EVAL"
+fi
 rm -rf "$W"
 echo "GATE OK"
