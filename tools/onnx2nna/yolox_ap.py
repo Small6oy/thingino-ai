@@ -26,7 +26,7 @@ for a in j['annotations']:
     x, y, w, h = a['bbox']
     sx, sy = W / im['width'], H / im['height']
     gt.setdefault(a['image_id'], []).append((cmap[a['category_id']], [x * sx, y * sy, (x + w) * sx, (y + h) * sy]))
-files = quant.files_of(evd) + [] if False else sorted(f for f in __import__('glob').glob(evd + '/*.jpg'))
+files = quant.files_of(evd)
 ids = [int(os.path.basename(f).split('.')[0]) for f in files]
 n = len(P['F'])
 

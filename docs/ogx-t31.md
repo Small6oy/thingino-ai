@@ -111,7 +111,9 @@ set against the legacy scores, so swapping runtimes without retuning them would 
 float ONNX person 30.2, pet 19.3, vehicle 18.0 (mean 22.5); **OGX 30.5 / 20.8 / 17.6 (mean 23.0); onnaq on the venus .bin 29.8 / 20.1 / 19.3 (mean 23.1)**
 (GT boxes 2513 / 138 / 831). So on a labelled metric the three are indistinguishable (differences of 1-2 points, pet has only 138 boxes), i.e. onnaq's lower recall above is the
 score calibration, not worse detection. Absolute numbers are low because COCO is not the model's domain; the release's AP50s (.50 mean) come from its own data-v2 val set, which is not on this host.
-Parity on AP50 for the T41 is therefore met on this evidence (tolerance is the user's; the real-domain set would be the proper check).
+Paired bootstrap over the 1,200 images (200 resamples): mean AP50 OGX minus onnaq = -0.2 points, 95% [-1.2, +0.8]. So: no measurable AP50 difference on 3 of 4 classes on COCO.
+**Package is untested** (COCO has no such class; the float model fires only 20 times on class 2 at >= 0.3 here, all false positives) and it is the class the release calls fragile under T41 PTQ.
+Speed in rvd end to end, memory and soak are also unmeasured. Whether this meets parity, and whether an in-domain set is needed, is the user's call.
 
 **T110 (T41NQ, NNA, `tools/onna/yoloxrun.sh`, rvd stopped and restored, 2026-12-04):** OGX heads are bit-identical to the host CPU run (frame 400, and after 20 runs in one
 process); all 114 fused requants 0 bytes differ; device detections on 60 frames identical to the host's. Steady state **OGX 59 ms/frame** (conv 54 ms,
