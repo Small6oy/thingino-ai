@@ -44,3 +44,7 @@ tools/onna/onnaq.mips
 tools/onna/nntest
 tools/onna/nntest.mips
 tools/onna/nntest-asan
+tools/ojzdl/nv12test
+tools/ojzdl/nv12test.mips
+tools/ojzdl/nv12test.t41
+tools/ojzdl/nv12cvt
