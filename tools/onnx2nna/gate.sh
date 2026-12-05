@@ -81,6 +81,10 @@ PY
 		"$ONNA/nntest" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | tail -n 1 | grep -q "nntest ok" || { echo "nntest $E FAILED"; exit 1; }
 	done
 	echo "nntest ok (cpu, oracle)"
+	# corrupted blobs (truncations, bad magic, bit flips) under ASan + UBSan: refused or loaded, never a crash or a leak
+	make -s -B -C "$ONNA" nntest-asan
+	"$ONNA/nntest-asan" -F "$W/img.rgb" "$W/cut.ogx" 2>&1 | grep -E "^fuzz:|nntest ok|ERROR|SUMMARY|FAIL" | tee "$W/fuzz.txt"
+	grep -q "nntest ok" "$W/fuzz.txt" && ! grep -qE "ERROR|SUMMARY|FAIL" "$W/fuzz.txt" || { echo "nntest-asan FAILED"; exit 1; }
 fi
 if [ -n "${YOLOX:-}" ]; then   # YOLOX="model.onnx model.conf": also the yoloxn path (yolox_gate.sh)
 	set -- $YOLOX

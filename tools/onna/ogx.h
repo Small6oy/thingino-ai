@@ -13,6 +13,9 @@
 
 struct ogx;
 
+/* nn.c: the backend nn_engine_open() selected (NULL = the CPU reference), for tools that drive ogx_run directly */
+const struct nna_be *nn_engine_backend(void);
+
 /* Contexts: one ogx per model, any number alive at once (a YOLO and an audio model share one process and
  * one NNA). Concurrency rule: ONE ogx_run at a time across ALL contexts (the caller serializes): there is
  * one NNA, its register state, the nnaeng/MXU3 caches and the CPU0 pinning are process-wide. Loads and

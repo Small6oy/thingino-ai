@@ -19,6 +19,10 @@
 #define T_ADD 5
 #define T_MAXPOOL 6
 #define T_RESIZE 7
+/* load-time limits: a file from flash or an OTA package is not trusted */
+#define OGX_MAXOBJ 65536u
+#define OGX_MAXDIM 65536
+#define OGX_MAXTENSOR (256ull << 20)
 #define A_SILU 3
 #define A_HEAD 4
 #define A_SILU_LUT 5
@@ -196,14 +200,16 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 		return NULL;
 	if (size < 64 || memcmp(f, "OGX1", 4) || rd32(f + 4) != 1)
 		ERR("not an OGX version 1 file");
+	if (rd32(f + 8) > OGX_MAXOBJ || rd32(f + 12) > OGX_MAXOBJ || rd32(f + 16) > OGX_MAXOBJ)
+		ERR("table sizes out of range");
 	m->nt = (int)rd32(f + 8), m->no = (int)rd32(f + 12), nb = rd32(f + 16);
 	ot = rd64(f + 24), oo = rd64(f + 32), ob = rd64(f + 40);
 	if (posix_memalign((void **)&m->buf, 64, (size_t)size))
 		ERR("out of memory");
 	memcpy(m->buf, f, (size_t)size);
 	f = m->buf;
-	if (ot + (uint64_t)m->nt * TENSOR_SZ > (uint64_t)size || oo + (uint64_t)m->no * OP_SZ > (uint64_t)size ||
-	    ob + 16ull * nb > (uint64_t)size)
+	if (ot > (uint64_t)size || oo > (uint64_t)size || ob > (uint64_t)size || (uint64_t)m->nt * TENSOR_SZ > (uint64_t)size - ot ||
+	    (uint64_t)m->no * OP_SZ > (uint64_t)size - oo || 16ull * nb > (uint64_t)size - ob)
 		ERR("tables out of range");
 	m->t = calloc((size_t)m->nt, sizeof(*m->t));
 	m->op = calloc((size_t)m->no, sizeof(*m->op));
@@ -225,8 +231,11 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 		if (t->view_parent >= 0)
 			ERR("tensor %d: views are not supported yet", i);
 		t->bytes = t->dtype == 3 ? 4 : 1;	/* sized by dtype */
-		for (uint32_t k = 0; k < t->rank; k++)
+		for (uint32_t k = 0; k < t->rank; k++) {
+			if (t->dims[k] < 1 || t->dims[k] > OGX_MAXDIM || (unsigned long long)t->bytes > OGX_MAXTENSOR / t->dims[k])
+				ERR("tensor %d: dims out of range", i);
 			t->bytes *= t->dims[k];
+		}
 	}
 	for (int i = 0; i < m->no; i++) {
 		const uint8_t *p = f + oo + (uint64_t)i * OP_SZ;
@@ -252,7 +261,7 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 				if ((uint32_t)bi[k] >= nb)
 					ERR("op %d: blob %d", i, bi[k]);
 				off = rd64(f + ob + 16ull * (uint32_t)bi[k]), sz = rd64(f + ob + 16ull * (uint32_t)bi[k] + 8);
-				if (off + sz > (uint64_t)size || (off & 63))
+				if (off > (uint64_t)size || sz > (uint64_t)size - off || (off & 63))
 					ERR("op %d: blob %d range/alignment", i, bi[k]);
 				bp[k] = f + off;
 				bsz[k] = sz;
@@ -274,6 +283,11 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 				ERR("op %d: SiLU LUT of %llu bytes, want %d", i, (unsigned long long)bsz[3], NNA_SILU_LUT);
 			if (o->act == A_SILU && bsz[3] != 128)
 				ERR("op %d: SiLU table of %llu bytes, want 128", i, (unsigned long long)bsz[3]);
+			if (o->oc < 1 || o->oc > OGX_MAXDIM || o->ic < 1 || o->ic > OGX_MAXDIM || o->kh < 1 || o->kh > 15 || o->kw < 1 || o->kw > 15 ||
+			    o->stride < 1 || o->stride > 8 || o->pad > 15 ||
+			    bsz[0] != (uint64_t)o->oc * o->ic * o->kh * o->kw || bsz[1] < 4ull * o->oc || bsz[2] < 4ull * o->oc)
+				ERR("op %d: conv %ux%u s%u oc %u ic %u with blobs of %llu/%llu/%llu bytes", i, o->kh, o->kw, o->stride, o->oc, o->ic,
+				    (unsigned long long)bsz[0], (unsigned long long)bsz[1], (unsigned long long)bsz[2]);
 			o->w = bp[0], o->B = bp[1], o->Fl = bp[2];
 			if (o->act == A_SILU)
 				nna_silu_load(&o->tb, bp[3]);

@@ -20,7 +20,10 @@ static int timing_per_op;
 static int engine_init(const char *eng, struct nna_be *be, struct nna_be **bp)
 {
 	(void)be;
-	return nn_engine_open(eng, bp);
+	if (nn_engine_open(eng))
+		return 1;
+	*bp = (struct nna_be *)nn_engine_backend();
+	return 0;
 }
 
 static double now_ms(void)

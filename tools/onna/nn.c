@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #define _GNU_SOURCE	/* sched_setaffinity for the nna engine */
+#include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,22 +28,30 @@ struct nn {
 static struct nna_be g_be;
 #endif
 static struct nna_be *g_bp;
-static volatile char g_lock;
+static const char *g_name;	/* the engine once opened */
+static int g_nloaded;		/* models alive */
+#ifdef ONNA_MXU3
+static int g_pin_cpu0;		/* the nna engine: callers run on CPU0 */
+#endif
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void lock(void)
-{
-	while (__atomic_test_and_set(&g_lock, __ATOMIC_ACQUIRE))
-		sched_yield();
-}
+static void lock(void) { pthread_mutex_lock(&g_mu); }
+static void unlock(void) { pthread_mutex_unlock(&g_mu); }
 
-static void unlock(void) { __atomic_clear(&g_lock, __ATOMIC_RELEASE); }
+const struct nna_be *nn_engine_backend(void) { return g_bp; }
 
-int nn_engine_open(const char *eng, struct nna_be **be_out)
+int nn_engine_open(const char *eng)
 {
 	struct nna_be *bp = NULL;
 
 	if (!eng)
 		eng = "cpu";
+	if (g_name)
+		return strcmp(g_name, eng) ? (fprintf(stderr, "nn: engine is %s already, cannot switch to %s\n", g_name, eng), 1) : 0;
+	if (g_nloaded) {
+		fprintf(stderr, "nn: engine must be opened before the first model is loaded\n");
+		return 1;
+	}
 	if (!strcmp(eng, "oracle")) {
 #ifdef ONNA_ORACLE
 		memset(&g_be, 0, sizeof(g_be));
@@ -68,6 +77,7 @@ int nn_engine_open(const char *eng, struct nna_be **be_out)
 		nna_be_mxu3(&g_be);
 		nna_pin_isp_cpu0();
 		bp = &g_be;
+		g_pin_cpu0 = 1;
 #else
 		fprintf(stderr, "not a T41 build (make ogx-nna.mips)\n");
 		return 1;
@@ -77,8 +87,7 @@ int nn_engine_open(const char *eng, struct nna_be **be_out)
 		return 2;
 	}
 	g_bp = bp;
-	if (be_out)
-		*be_out = bp;
+	g_name = !strcmp(eng, "oracle") ? "oracle" : !strcmp(eng, "nna") ? "nna" : "cpu";
 	return 0;
 }
 
@@ -107,6 +116,7 @@ struct nn *nn_load_mem(const void *blob, size_t size)
 	}
 	if (h && !h->m)
 		free(h), h = NULL;
+	g_nloaded += h != NULL;
 	unlock();
 	return h;
 }
@@ -144,6 +154,7 @@ void nn_free(struct nn *h)
 		return;
 	lock();
 	ogx_free(h->m);
+	g_nloaded--;
 	unlock();
 	free(h);
 }
@@ -185,7 +196,26 @@ int nn_run(struct nn *h, const void *const *in, void *const *out)
 		if (!out[i])
 			return -1;
 	lock();
+#ifdef ONNA_MXU3
+	cpu_set_t was, c0;
+	int pinned = 0;
+
+	if (g_pin_cpu0 && !pthread_getaffinity_np(pthread_self(), sizeof(was), &was)) {
+		CPU_ZERO(&c0);
+		CPU_SET(0, &c0);
+		if (pthread_setaffinity_np(pthread_self(), sizeof(c0), &c0)) {
+			unlock();
+			fprintf(stderr, "nn: cannot pin the calling thread to CPU0\n");
+			return -1;
+		}
+		pinned = 1;
+	}
+#endif
 	rc = ogx_run(h->m, in[0], g_bp, 0);
+#ifdef ONNA_MXU3
+	if (pinned)
+		pthread_setaffinity_np(pthread_self(), sizeof(was), &was);
+#endif
 	if (!rc)
 		for (int t = 0; t < ogx_ntensors(h->m); t++)
 			if (ogx_is_output(h->m, t))

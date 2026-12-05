@@ -7,6 +7,9 @@
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
  */
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +64,109 @@ static int same_as_ogx(const uint8_t *blob, long bn, const uint8_t *img, struct 
 	return bad + (k != no);
 }
 
+struct targ {
+	struct nn *h;
+	const uint8_t *img;
+	uint8_t **ref;
+	int nref, reps, pin_other, moved;
+	int bad;
+};
+
+static void *worker(void *p)
+{
+	struct targ *a = p;
+	cpu_set_t was, now;
+	int ncpu = sched_getaffinity(0, sizeof(was), &was) ? 0 : CPU_COUNT(&was);
+
+	if (a->pin_other && ncpu > 1) {		/* run on the last CPU we may use, not CPU0 */
+		cpu_set_t one;
+		int c;
+
+		for (c = CPU_SETSIZE - 1; c > 0 && !CPU_ISSET(c, &was); c--)
+			;
+		CPU_ZERO(&one);
+		CPU_SET(c, &one);
+		pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
+		was = one;
+	}
+	for (int r = 0; r < a->reps; r++) {
+		uint8_t *o[16];
+		size_t sz[16];
+		int no;
+
+		if (run_nn(a->h, a->img, o, &no, sz) || no != a->nref)
+			a->bad++;
+		for (int k = 0; k < no; k++) {
+			a->bad += memcmp(o[k], a->ref[k], sz[k]) != 0;
+			free(o[k]);
+		}
+	}
+	if (a->pin_other && ncpu > 1) {
+		pthread_getaffinity_np(pthread_self(), sizeof(now), &now);
+		a->moved = !CPU_EQUAL(&now, &was);
+	}
+	return NULL;
+}
+
+/* corrupted blobs: truncations, a bad magic, random byte flips. Each must be refused or load; one that loads is also run once
+ * (the run must not crash either). Under -fsanitize=address,undefined any out-of-bounds access aborts the test. */
+static void fuzz_blob(const uint8_t *blob, long n, const uint8_t *img)
+{
+	uint8_t *b = malloc((size_t)n);
+	unsigned long long x = 88172645463325252ULL;
+	int loaded = 0, ran = 0, tried = 0;
+
+	for (long len = 0; len < n; len += len < 4096 ? 97 : n / 150 + 1) {	/* byte-exact copies so ASan sees the end */
+		uint8_t *t = malloc((size_t)len + 1);
+
+		memcpy(t, blob, (size_t)len);
+		struct nn *h = len ? nn_load_mem(t, (size_t)len) : NULL;
+
+		tried++, loaded += h != NULL;
+		nn_free(h);
+		free(t);
+	}
+	memcpy(b, blob, (size_t)n);
+	b[0] ^= 0xff;
+	{
+		struct nn *h = nn_load_mem(b, (size_t)n);
+
+		CHECK(!h, "a blob with a bad magic loaded");
+		nn_free(h);
+	}
+	for (int i = 0; i < 400; i++) {
+		memcpy(b, blob, (size_t)n);
+		for (int k = 0; k < 1 + i % 3; k++) {
+			x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+			long off = i % 4 ? (long)(x % (unsigned long long)(n < 24000 ? n : 24000)) : (long)(x % (unsigned long long)n);	/* mostly the tables at the front */
+
+			b[off] ^= (uint8_t)(1u << (x >> 40 & 7));
+		}
+		struct nn *h = nn_load_mem(b, (size_t)n);
+
+		tried++;
+		if (h) {
+			loaded++;
+			if (ran < 40) {
+				uint8_t *o[16];
+				size_t sz[16];
+				int no;
+
+				ran++;
+				if (!run_nn(h, img, o, &no, sz))
+					for (int k = 0; k < no; k++)
+						free(o[k]);
+				else
+					for (int k = 0; k < no; k++)
+						free(o[k]);
+			}
+		}
+		nn_free(h);
+	}
+	free(b);
+	printf("fuzz: %d corrupted blobs, %d loaded, %d of those also run: no crash\n", tried, loaded, ran);
+}
+
 int main(int argc, char **argv)
 {
 	const char *eng = "cpu";
@@ -69,10 +175,16 @@ int main(int argc, char **argv)
 
 	if (argc > 2 && !strcmp(argv[1], "-e"))
 		eng = argv[2], ai = 3;
-	if (argc - ai < 2 || argc - ai > 3 || nn_engine_open(eng, &bp)) {
-		fprintf(stderr, "usage: nntest [-e engine] input.raw model.ogx [model2.ogx]\n");
+	int fuzz = 0;
+
+	if (ai < argc && !strcmp(argv[ai], "-F"))
+		fuzz = 1, ai++;
+	if (argc - ai < 2 || argc - ai > 3 || nn_engine_open(eng)) {
+		fprintf(stderr, "usage: nntest [-e engine] [-F] input.raw model.ogx [model2.ogx]   (-F: corrupted-blob fuzz, use a sanitizer build)\n");
 		return 2;
 	}
+	bp = (struct nna_be *)nn_engine_backend();
+	CHECK(nn_engine_open(eng) == 0 && nn_engine_open(!strcmp(eng, "cpu") ? "oracle" : "cpu") != 0, "engine: same name ok, switching refused");
 	long ni, bn[2];
 	uint8_t *img = slurp(argv[ai], &ni), *blob[2];
 	int nm = argc - ai - 1;
@@ -140,8 +252,30 @@ int main(int argc, char **argv)
 		}
 		nn_free(x);
 	}
-	for (int i = 0; i < nm; i++)
+	/* threads: (a) two threads on two models at once (or one model twice), each output equal to the solo run; (b) a thread that
+	 * pinned itself away from CPU0 (the nna engine must pin it for the call and restore its mask afterwards) */
+	{
+		struct targ ta[2] = { { h[0], img, ref[0], nref[0], 4, 0, 0, 0 }, { h[nm - 1], img, ref[nm - 1], nref[nm - 1], 4, 0, 0, 0 } };
+		pthread_t th[3];
+		struct targ tp = { h[0], img, ref[0], nref[0], 2, 1, 0, 0 };
+
+		for (int i = 0; i < 2; i++)
+			pthread_create(&th[i], NULL, worker, &ta[i]);
+		pthread_create(&th[2], NULL, worker, &tp);
+		for (int i = 0; i < 3; i++)
+			pthread_join(th[i], NULL);
+		CHECK(!ta[0].bad && !ta[1].bad && !tp.bad, "threads: %d %d %d bad runs", ta[0].bad, ta[1].bad, tp.bad);
+		CHECK(!tp.moved, "the pinned thread's CPU mask was not restored");
+	}
+	if (fuzz)
+		fuzz_blob(blob[0], bn[0], img);
+	for (int i = 0; i < nm; i++) {
 		nn_free(h[i]);
+		for (int k = 0; k < nref[i]; k++)
+			free(ref[i][k]);
+		free(blob[i]);
+	}
+	free(img);
 	printf(fails ? "nntest FAILED (%d)\n" : "nntest ok\n", fails);
 	return fails != 0;
 }

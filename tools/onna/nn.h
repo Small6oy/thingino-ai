@@ -11,8 +11,9 @@
  *
  * Tensors are NHWC, as stored: dtype NN_U8 = codes, real = scale * (code - zp); NN_F32 = float (a head's raw output;
  * scale 1, zp 0). The in-process library has N model contexts at once. Concurrency: nn_load, nn_run and nn_free are
- * serialized by an internal lock (one NNA, one register state, one CPU0 pin), so callers may use several threads, but
- * inferences never overlap: a daemon (nnvd) adds scheduling, rates and fairness on top.
+ * serialized by an internal mutex (one NNA, one register state), so callers may use several threads, but inferences never
+ * overlap: a daemon (nnvd) adds scheduling, rates and fairness on top. With the nna engine nn_run pins the CALLING thread to
+ * CPU0 for the duration of the call (NN instructions fault elsewhere) and restores its mask afterwards.
  * One input tensor per model in this version (nn_load refuses others by message).
  *
  * Copyright (C) 2026 Thingino Project
@@ -21,7 +22,6 @@
 #ifndef NN_H
 #define NN_H
 #include <stddef.h>
-#include "nnaeng.h"
 
 enum nn_dtype { NN_U8 = 0, NN_F32 = 3 };	/* the OGX file's dtype codes */
 
@@ -37,8 +37,10 @@ struct nn_tensor {
 
 struct nn;
 
-/* 0 on success; *be_out (optional) receives the engine for callers that drive ogx.h directly */
-int nn_engine_open(const char *name, struct nna_be **be_out);
+/* Select the backend, once per process, before the first nn_load: "cpu" (NULL = cpu) the scalar reference, "nna" the T41 NNA
+ * (MXU3 build only), "oracle" the host NNA model (ORACLE build). 0 on success; repeating the same name is fine, changing it,
+ * or opening after a model is loaded, fails: the backend is process-wide (one NNA, one register state), not per model. */
+int nn_engine_open(const char *name);
 
 struct nn *nn_load(const char *path);
 struct nn *nn_load_mem(const void *blob, size_t size);	/* the blob is copied */

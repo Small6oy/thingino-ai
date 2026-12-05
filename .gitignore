@@ -43,3 +43,4 @@ tools/onna/onnaq
 tools/onna/onnaq.mips
 tools/onna/nntest
 tools/onna/nntest.mips
+tools/onna/nntest-asan

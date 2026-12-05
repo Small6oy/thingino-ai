@@ -77,7 +77,7 @@ check-vadd: vaddtest.mips
 	$(QEMU) -cpu XBurst2-MXU3.1 ./vaddtest.mips $(MODEL) | tail -1
 
 clean:
-	rm -f nntest nntest.mips ogx ogxdec ogxdec.mips ogxdec5 ogxdec5.mips ogxmulti ogxmulti.mips test_cpu test_cpu.mips onnaq onnaq.mips mxu3test.mips vrqtest.mips vaddtest.mips vrqbench.mips rqbench.mips oracle/nnaoracle.c oracle/nnaoracle.o
+	rm -f nntest nntest-asan nntest.mips ogx ogxdec ogxdec.mips ogxdec5 ogxdec5.mips ogxmulti ogxmulti.mips test_cpu test_cpu.mips onnaq onnaq.mips mxu3test.mips vrqtest.mips vaddtest.mips vrqbench.mips rqbench.mips oracle/nnaoracle.c oracle/nnaoracle.o
 
 .PHONY: all mips check check-mips check-vrq check-vadd clean
 
@@ -94,7 +94,7 @@ ogx: $(OGXSRC) ogx.h nnacpu.h nnaeng.h
 ifeq ($(ORACLE),1)
 ogx: oracle/nnaoracle.o
 endif
-	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(OGXSRC) -lm
+	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(OGXSRC) -pthread -lm
 
 # nntest: conformance test of the nn_* API (nn.h); ORACLE=1 for -e oracle
 NNSRC = nntest.c ogx.c nn.c nnaeng.c nnacpu.c
@@ -105,10 +105,14 @@ nntest: $(NNSRC) nn.h ogx.h nnacpu.h nnaeng.h
 ifeq ($(ORACLE),1)
 nntest: oracle/nnaoracle.o
 endif
-	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(NNSRC) -lm
+	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(NNSRC) -pthread -lm
+
+# nntest-asan: the same under ASan + UBSan (host CPU engine), for `nntest -F` (corrupted blobs)
+nntest-asan: nntest.c ogx.c nn.c nnaeng.c nnacpu.c nn.h ogx.h nnacpu.h nnaeng.h
+	$(CC) -O1 -g $(WARN) $(FP) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ nntest.c ogx.c nn.c nnaeng.c nnacpu.c -pthread -lm
 
 nntest.mips: nntest.c ogx.c nn.c nn.h nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ nntest.c ogx.c nn.c nnaeng.c nnacpu.c be_mxu3.c -lm
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ nntest.c ogx.c nn.c nnaeng.c nnacpu.c be_mxu3.c -pthread -lm
 
 # ogxdec5: the anchor-based (YOLOv5-style, yoloxn) head decode + per-class NMS
 ogxdec5: ogxdec5_main.c ogxdec5.c ogxdec5.h ogxdec.h
@@ -126,15 +130,15 @@ ogxmulti: ogxmulti.c $(OGXSRC) ogx.h nnacpu.h nnaeng.h
 ifeq ($(ORACLE),1)
 ogxmulti: oracle/nnaoracle.o
 endif
-	$(CC) $(CFLAGS) $(WARN) $(FP) -Wno-unused-function -o $@ ogxmulti.c $(filter-out ogxmain.c,$(OGXSRC)) -lm
+	$(CC) $(CFLAGS) $(WARN) $(FP) -Wno-unused-function -o $@ ogxmulti.c $(filter-out ogxmain.c,$(OGXSRC)) -pthread -lm
 
 ogxmulti.mips: ogxmulti.c ogxmain.c ogx.c nn.c nn.h nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -Wno-unused-function -o $@ ogxmulti.c ogx.c nn.c nnaeng.c nnacpu.c be_mxu3.c -lm
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -Wno-unused-function -o $@ ogxmulti.c ogx.c nn.c nnaeng.c nnacpu.c be_mxu3.c -pthread -lm
 
 # ogx.mips: static T41 build of the CPU executor (-e cpu); MIPSCC=mipsel-linux-gnu-gcc works (glibc static runs on the uClibc board)
 ogx.mips: ogxmain.c ogx.c nn.c nn.h nnaeng.c nnacpu.c ogx.h nnacpu.h nnaeng.h
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -static -o $@ ogxmain.c ogx.c nn.c nnaeng.c nnacpu.c -lm
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -static -o $@ ogxmain.c ogx.c nn.c nnaeng.c nnacpu.c -pthread -lm
 
 # ogx-nna.mips: the same with `-e nna` (the real NNA through the MXU3 backend). Run it only with rvd stopped.
 ogx-nna.mips: ogxmain.c ogx.c nn.c nn.h nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ ogxmain.c ogx.c nn.c nnaeng.c nnacpu.c be_mxu3.c -lm
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ ogxmain.c ogx.c nn.c nnaeng.c nnacpu.c be_mxu3.c -pthread -lm
