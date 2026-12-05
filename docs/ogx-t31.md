@@ -81,6 +81,25 @@ all three runtimes coexist meanwhile (longer on the T31).
   <= 2^bits-1 codes at scale s, is exactly representable as OGX u8 codes with zp 0; requant rounding differs slightly from jzdl's Q31;
   needs the GPU team's checkpoint); (2) a `.bin` importer, which brings jzdl's low-bit arithmetic into OGX (much bigger).
 
+## yoloxn v1 gap list for OGX (release `model-yoloxn-v1` of Small6oy/thingino-ai, files in `~/ogxwork/yoloxn/`, not committed)
+The release has `yoloxn-v1_t41.onnx` (float, 416x320, 0.354 GMAC), the venus `.bin` (T41), the jzdl `.bin` (T31), the QAT
+checkpoint and the conf sidecar (4 classes person/pet/package/vehicle, anchor-based YOLOv5-style heads h8/h16/h32 of 27 channels,
+`preprocess = stretch`). `inventory.py`: Conv 322, Relu 208, Add 111, Concat 15, ConvTranspose 2; every op is in the covered set.
+What `convert.py` / `ogx` would still need (none of it exists yet):
+1. **Clamp chain -> one activation.** `min(relu(y), t)` is built as Relu -> depthwise 1x1 Conv (w=-1, b=t) -> Relu -> depthwise 1x1
+   Conv (w=-1, b=t); pattern-match it (about 100 of the 322 convs are these) into a ReLU-with-ceiling on the producing conv. No new
+   executor op should be needed: ReLU+ceiling is piecewise linear with two breakpoints, so the converter can emit it as a table
+   activation (the fitted 32-segment table or the exact LUT, act 3 / 5), which the fused requant already runs. To be checked.
+2. **ConvTranspose 2x2/2 with kernel [[1,0],[0,0]]** (depthwise): a zero-insertion upsample; pattern-match to an op
+   (zero-fill in code space = the zero point), the existing nearest Resize is not the same operation.
+3. **Add 111:** OGX's QSUM-style add exists; check the scale handling when both inputs come from clamped ReLU outputs.
+4. **Heads:** anchor-based, 3 x (5 + 4) channels: needs a YOLOv5-style decode (the existing `ogxdec` is the YOLOv9 DFL one) or
+   the same float-head conv trick with a second decoder.
+5. **Converter structure:** the converter is shaped around yolov9's SiLU fusion and Slice/Concat scale classes; ReLU networks need the
+   activation detection generalized, then the usual per-layer check against the golden.
+Then: compare on the T110 against onnaq on `yoloxn-v1_t41.bin` (speed with `-T`; detection agreement). Full-val AP50 needs the
+6,223-image set; it is not known to be on this host yet.
+
 ## Decisions (user)
 - (a) New models the legacy runtimes cannot carry (yolov9: magik crashes on Resize/Gather) go through OGX; the legacy runtimes stay the shipping path per chip and per model until parity. All three coexist. (agreed in principle: parity gates retirement)
 - (b) For new models the OGX golden plus agreement with onnxruntime defines correctness; bit-exactness to the legacy `.bin` only if the importer route is chosen. (pending: parity by measurement vs by bit-exactness)
