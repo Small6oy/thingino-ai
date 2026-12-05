@@ -103,7 +103,12 @@ C `-e cpu` and the NNA oracle are bit-identical to the golden; per-layer convert
 mean score delta +0.01. The **shipped venus `.bin`** (onnaq `-e cpu`, same decode, same images): 79.1 / 75.2 / 72.0 / 46.4 / 27.3 %, score delta
 -0.05 to -0.06, head cosine vs float 0.993-0.999 (objectness logits shifted by about -0.3). So OGX's PTQ of the same float ONNX stays closer to the float model than the
 magik export; this says nothing about mAP (needs the 6,223-image set, not on this host) or about the camera.
-Still open: NNA numbers on the T110 (`tools/onna/yoloxrun.sh`: engine sums, steady-state ms/frame for both runtimes, device detections), the T31 side (MXU2 conv, QAT scales).
+**T110 (T41NQ, NNA, `tools/onna/yoloxrun.sh`, rvd stopped and restored, 2026-12-04):** OGX heads are bit-identical to the host CPU run (frame 400, and after 20 runs in one
+process); all 114 fused requants 0 bytes differ; device detections on 60 frames identical to the host's. Steady state **OGX 59 ms/frame** (conv 54 ms,
+concat 2.5, add 2.0; 111 of 114 convs oc%16) vs **onnaq 55.7 ms** (46.6 best; conv 27, concat 12, stem 5, head 4, add 6) standalone. Conv is the OGX gap (54 vs 27 ms):
+the NNA depthwise/tiling path is untuned and the stem is not special-cased; concat is cheaper in OGX. Agreement with float on the 60 device frames, t = 0.3 / 0.4 / 0.5:
+OGX 96 / 91 / 100 %, onnaq 77 / 68 / 40 %.
+Still open (was: NNA numbers on the T110, now done above) (`tools/onna/yoloxrun.sh`: engine sums, steady-state ms/frame for both runtimes, device detections), the T31 side (MXU2 conv, QAT scales).
 
 ## Decisions (user)
 - (a) New models the legacy runtimes cannot carry (yolov9: magik crashes on Resize/Gather) go through OGX; the legacy runtimes stay the shipping path per chip and per model until parity. All three coexist. (agreed in principle: parity gates retirement)
