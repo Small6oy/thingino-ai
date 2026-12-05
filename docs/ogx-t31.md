@@ -81,24 +81,29 @@ all three runtimes coexist meanwhile (longer on the T31).
   <= 2^bits-1 codes at scale s, is exactly representable as OGX u8 codes with zp 0; requant rounding differs slightly from jzdl's Q31;
   needs the GPU team's checkpoint); (2) a `.bin` importer, which brings jzdl's low-bit arithmetic into OGX (much bigger).
 
-## yoloxn v1 gap list for OGX (release `model-yoloxn-v1` of Small6oy/thingino-ai, files in `~/ogxwork/yoloxn/`, not committed)
+## yoloxn v1 through OGX (release `model-yoloxn-v1` of Small6oy/thingino-ai, files in `~/ogxwork/yoloxn/`, not committed)
 The release has `yoloxn-v1_t41.onnx` (float, 416x320, 0.354 GMAC), the venus `.bin` (T41), the jzdl `.bin` (T31), the QAT
-checkpoint and the conf sidecar (4 classes person/pet/package/vehicle, anchor-based YOLOv5-style heads h8/h16/h32 of 27 channels,
-`preprocess = stretch`). `inventory.py`: Conv 322, Relu 208, Add 111, Concat 15, ConvTranspose 2; every op is in the covered set.
-What `convert.py` / `ogx` would still need (none of it exists yet):
-1. **Clamp chain -> one activation.** `min(relu(y), t)` is built as Relu -> depthwise 1x1 Conv (w=-1, b=t) -> Relu -> depthwise 1x1
-   Conv (w=-1, b=t); pattern-match it (about 100 of the 322 convs are these) into a ReLU-with-ceiling on the producing conv. No new
-   executor op should be needed: ReLU+ceiling is piecewise linear with two breakpoints, so the converter can emit it as a table
-   activation (the fitted 32-segment table or the exact LUT, act 3 / 5), which the fused requant already runs. To be checked.
-2. **ConvTranspose 2x2/2 with kernel [[1,0],[0,0]]** (depthwise): a zero-insertion upsample; pattern-match to an op
-   (zero-fill in code space = the zero point), the existing nearest Resize is not the same operation.
-3. **Add 111:** OGX's QSUM-style add exists; check the scale handling when both inputs come from clamped ReLU outputs.
-4. **Heads:** anchor-based, 3 x (5 + 4) channels: needs a YOLOv5-style decode (the existing `ogxdec` is the YOLOv9 DFL one) or
-   the same float-head conv trick with a second decoder.
-5. **Converter structure:** the converter is shaped around yolov9's SiLU fusion and Slice/Concat scale classes; ReLU networks need the
-   activation detection generalized, then the usual per-layer check against the golden.
-Then: compare on the T110 against onnaq on `yoloxn-v1_t41.bin` (speed with `-T`; detection agreement). Full-val AP50 needs the
-6,223-image set; it is not known to be on this host yet.
+checkpoint and the conf sidecar (4 classes person/pet/package/vehicle, anchor-based YOLOv5-style heads h8/h16/h32 of 27 channels =
+3 anchors x 9, channel = anchor * 9 + k, `preprocess = stretch`, RGB 0..255, the model divides by 255).
+Graph: Conv 322, Relu 208, Add 111, Concat 15, ConvTranspose 2. **What it turned out to need (all done, 2026-12-04, host):**
+1. **Clamp chain** = `Conv -> Relu(x) -> dw1x1(w=+1, b=-t) -> Relu -> dw1x1(w=-1) -> Add(x, .)` = `min(relu(y), t)`, t uniform per layer: 104
+   producers (+208 chain convs, 104 chain Adds). `quant.fusions` matches it exactly (anything else stays unfused and fails as an unsupported
+   op) and the converter emits one conv with a 32-segment **table activation** (`silu_table.act_table`): ReLU domain `[0, min(t, (255 - zp) s)]`
+   puts both kinks on the domain edges, so no executor change. The 7 real residual Adds are the QSUM add as before; **7 linear convs**
+   (no activation, signed output) use the identity table over the whole code range.
+2. **ConvTranspose 2x2/2 is all-ones** (not [[1,0],[0,0]]): depthwise, no bias = exactly nearest x2, so it maps to the existing Resize.
+3. **Asymmetric pad**: 7 convs are 3x3/2 with ONNX pads `0 0 1 1` (TF SAME): conv `attr[0]` = extra bottom/right padding (`nna_node.pad_x`;
+   works on the NNA oracle bit-exactly).
+4. **Depthwise**: 24 dw 3x3 convs. Densified (block-diagonal) the net is 1.089 GMAC instead of 0.337; `groups == oc, ic == 1` convs now run
+   as the NNA's depthwise mode (`nna_node.dw`) and per channel on the CPU path. (This is not yolov9-specific: audio will want it too.)
+5. **Heads**: anchor decode `ogxdec5.c` (C == Python `yolox_dec.py` on 40 images: 0 differ, worst box diff 6e-5 px).
+Results (host, 300 held-out COCO images at 416x320, agreement with the FLOAT model's detections, not mAP; same matching as yolov9):
+C `-e cpu` and the NNA oracle are bit-identical to the golden; per-layer converter error 0.55 LSB (conv) / 0.60 (add); head cosine vs float
+0.9987-0.9995. Recall vs float / new FP per image at t = 0.2, 0.3, 0.4, 0.5, 0.6: **95.8 / 96.3 / 94.9 / 95.9 / 93.2 %**, 0.14 / 0.08 / 0.06 / 0.04 / 0.03;
+mean score delta +0.01. The **shipped venus `.bin`** (onnaq `-e cpu`, same decode, same images): 79.1 / 75.2 / 72.0 / 46.4 / 27.3 %, score delta
+-0.05 to -0.06, head cosine vs float 0.993-0.999 (objectness logits shifted by about -0.3). So OGX's PTQ of the same float ONNX stays closer to the float model than the
+magik export; this says nothing about mAP (needs the 6,223-image set, not on this host) or about the camera.
+Still open: NNA numbers on the T110 (`tools/onna/yoloxrun.sh`: engine sums, steady-state ms/frame for both runtimes, device detections), the T31 side (MXU2 conv, QAT scales).
 
 ## Decisions (user)
 - (a) New models the legacy runtimes cannot carry (yolov9: magik crashes on Resize/Gather) go through OGX; the legacy runtimes stay the shipping path per chip and per model until parity. All three coexist. (agreed in principle: parity gates retirement)
