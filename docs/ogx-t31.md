@@ -38,7 +38,36 @@ SiLU table/LUT, heads, Add, pools, arena, multi-model) is shared.
    legacy runtime for new models.
 5. M3 as one raptor-hal OGX backend that builds for both chips.
 
+## First T31 measurement (2026-12-04, Wyze Cam v3, Xburst, 3.10 kernel, 96 MB, `rvd` running, files in `/mnt/mmcblk0p1/ogx/`)
+`ogx.mips -e cpu -T full.ogx` (static mips32r2, scalar C, `nice -n 19`, one run): **11.9 s wall, 9.6 s CPU**, all six heads
+byte-identical to the host (so the whole OGX path runs correctly on a T31 with no NNA). Conv is 98.9% (11.8 s; the 104
+oc%16 convs 11.0 s); add 0.10 s, avgpool 0.016 s, the rest negligible. About 0.8 GMAC in ~10 s of CPU is ~80 MMAC/s: the
+conv kernel is the whole problem. For reference persondet takes ~104 ms on this chip. Real-time yolov9-t is not
+plausible even with a good MXU2 kernel (a 10x gain would still be ~1 s/frame); this is an estimate, not a measurement.
+Smaller models (yoloxn-class, which ship here) and audio are the realistic T31 targets.
+
+## Parity: what "OGX replaces the legacy runtime" means (proposed; tolerances are the user's)
+Until a row passes, onnaq/ojzdl stay the shipping path on that chip, per shipped model. "Frozen" = no new features, bug fixes continue;
+all three runtimes coexist meanwhile (longer on the T31).
+
+| Measure (existing repo yardsticks) | Bar for OGX vs the legacy runtime |
+|---|---|
+| Accuracy | full-val mean AP50 (the 6,223-image set; yoloxn v1 = .501 on T31 exact) within a tolerance the user sets |
+| Speed in rvd | network + preprocessing + decode no slower than legacy (onnaq yoloxn ~75 ms in rvd on the v4) |
+| Memory | no more than the legacy runtime's nmem (docs/benchmark.md) |
+| Integration | one raptor-hal backend with the same API, builds for both chips |
+| Stability | tasks.md's bar ("no reset in 15 min") extended to a soak of N hours (N: the user's) |
+| Conformance | `tools/conform.py` / `backendcmp.py` pass |
+
+## How a shipped model gets into OGX (open, decides the difficulty of parity)
+yoloxn v1 was quantization-aware-trained for Ingenic's arithmetic; the OGX converter does PTQ from a float ONNX. `train/qat/export_t41.py`
+writes a float ONNX (with the QAT activation ceilings built from `act.scale`/`bits_out` as a Relu/Conv chain) for magik; it writes no
+scale file. Two routes: (1) an option for `convert.py` to take activation scales from the QAT checkpoint (the QAT grid, <= 2^bits-1
+codes at scale s, is exactly representable as OGX u8 codes with zp 0; requant rounding would differ slightly from jzdl's Q31),
+needs the GPU team's checkpoint; (2) a `.bin` importer, which brings jzdl's low-bit arithmetic into OGX as op kinds (much bigger).
+Not investigated further yet; PTQ of a QAT model is known to collapse (tasks.md, released YOLOX).
+
 ## Decisions (user)
-- OGX is the only path for **new** models; onnaq and ojzdl frozen. (pending confirmation)
-- New models give up bit-exactness to Ingenic's runtimes; the OGX golden defines correctness. (pending confirmation)
-- Which T31 board, and its rules (address, writable paths, whether daemons may be stopped). (pending)
+- (a) New models the legacy runtimes cannot carry (yolov9: magik crashes on Resize/Gather) go through OGX; the legacy runtimes stay the shipping path per chip and per model until parity. All three coexist. (agreed in principle: parity gates retirement)
+- (b) For new models the OGX golden plus agreement with onnxruntime defines correctness; bit-exactness to the legacy `.bin` only if the importer route is chosen. (pending: parity by measurement vs by bit-exactness)
+- (c) T31 board: 192.168.0.39 (Wyze Cam v3), write only under `/mnt/mmcblk0p1/`; do not stop its daemons without asking. (given)
