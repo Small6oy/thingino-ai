@@ -301,6 +301,10 @@ def float_run(m, names, imgs):
     return {n: np.concatenate([r[j] for r in runs]) for j, n in enumerate(names)}
 
 
+QSUM = False        # --qsum: ReLU / linear convs get the NNA's integer requant (act 6), not the table
+QREPORT = []
+
+
 def convert(path, until, size, scales, act='pwl'):
     """ONNX -> OGX. Scales/zero points come from quant.scale_table over the WHOLE network body (the
     same table evalsim.py uses), whatever the cut."""
@@ -339,12 +343,18 @@ def convert(path, until, size, scales, act='pwl'):
             s_in, zp_in = table[n.ins[0]]
             s_out, zp_out = table[n.out]
             sw = wscale(W)
+            qs = QSUM and n.act in ('relu', 'lin')
+            if qs:      # QSUM: integer T per channel with 4 s_acc / T = s_out / ... : pick T = floor(4 s_out / (s_in sw)), widen sw to match
+                T = np.maximum(np.floor(4 * s_out / (s_in * sw)), 1).astype(np.int64)
+                sw = 4 * s_out / (s_in * T)
+                n.sw_used = sw          # check() compares against the weights the blob really has
             wq = np.clip(np.rint(W / sw[:, None, None, None]), -127, 127).astype(np.int8)
-            s_acc = s_in * sw
             s_acc = s_in * sw
             wsum = wq.astype(np.int64).reshape(oc, -1).sum(1)
             zmin = ZMIN
-            if n.act == 'relu':     # ReLU with an optional ceiling t: kinks on the domain edges, exact (act_table)
+            if qs:
+                pass
+            elif n.act == 'relu':     # ReLU with an optional ceiling t: kinks on the domain edges, exact (act_table)
                 zmin, zmax = 0.0, (255 - zp_out) * s_out
                 if n.t is not None:
                     zmax = min(zmax, n.t)
@@ -373,6 +383,25 @@ def convert(path, until, size, scales, act='pwl'):
             else:                   # venus's 32-segment table (act 3, the fast vector requant), least-squares fitted
                 dy, y, zmax = st.silu_table(ZMIN, 0.0, s_out, zp_out, fit=True)
                 tab, a_ = st.pack_table(dy, y), ogx.A_SILU
+            if qs:
+                # code c = floor((4 (S - zp_in wsum) + T (bias / s_out + zp_out + 1/2)) / T); the NNA gives floor((4 S + B) / T) + 128
+                B = np.rint(T * (bias / s_out + zp_out + 0.5 - 128)).astype(np.int64) - 4 * zp_in * wsum
+                assert (4 * 255 * np.abs(wq.astype(np.int64)).reshape(oc, -1).sum(1) + np.abs(B)).max() < 2 ** 31, f'{n.name}: 4 S + B can overflow int32'
+                post = np.arange(256)
+                if n.act == 'relu':
+                    post = np.maximum(post, zp_out)
+                    if n.t is not None:
+                        post = np.minimum(post, int(np.rint(zp_out + n.t / s_out)))
+                post = None if (post == np.arange(256)).all() else post.astype(np.uint8)
+                QREPORT.append((n.name, int(T.min()), int(T.max()), zp_out, post is not None))
+                if n.dw:
+                    wo, ic_, grp_ = wq[np.arange(oc), np.arange(oc)].transpose(1, 2, 0).reshape(-1), 1, oc
+                else:
+                    wo, ic_, grp_ = wq.transpose(2, 3, 0, 1).reshape(-1), ic, 1
+                model.ops.append(ogx.Op(act=ogx.A_QSUM, inp=ii, out=[o], kh=kh, kw=kw, stride=n.s, pad=n.p, attr=[n.px, 0, 0, 0],
+                                        padval=zp_in, oc=oc, ic=ic_, groups=grp_, w=wo,
+                                        B=B.astype('<i4'), Fl=T.astype('<i4'), table=post))
+                continue
             # S sums int8 w * RAW u8 codes: real = s_acc (S - zp_in * sum w) + bias
             B = np.rint((bias - zmin) / s_acc).astype(np.int64) - zp_in * wsum
             _, Fl = st.requant_params(s_acc, zmin, zmax)
@@ -474,7 +503,8 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
             if nd.kind in ('conv', 'add'):
                 if nd.kind == 'conv':
                     W = nd.w
-                    sw = wscale(W)
+                    sw = getattr(nd, 'sw_used', None)
+                    sw = wscale(W) if sw is None else sw
                     Wd = np.clip(np.rint(W / sw[:, None, None, None]), -127, 127) * sw[:, None, None, None]
                     x = deq(nd.ins[0])
                     yw = fconv_silu(x, Wd, nd.b, nd.s, nd.p, nd.act, nd.t, nd.px)       # float, weights as quantized
@@ -553,11 +583,13 @@ if __name__ == '__main__':
     ap.add_argument('--check', type=int, default=3, help='images for the per-layer check (0: skip)')
     ap.add_argument('--strict', action='store_true')
     ap.add_argument('--wclip', action='store_true', help='MSE-optimal per-channel weight clipping')
+    ap.add_argument('--qsum', action='store_true', help='ReLU / linear convs use the NNA QSUM integer requant (act 6; T per channel, weight scale widened to fit)')
     ap.add_argument('--no-dw', action='store_true', help='densify depthwise convs to block-diagonal (the old behaviour)')
     a = ap.parse_args()
     if a.check and not a.eval:
         ap.error('--eval is needed for the per-layer check (or pass --check 0)')
     WCLIP = a.wclip
+    QSUM = a.qsum
     DW = not a.no_dw
     m0 = load_model(a.onnx)
     check_ops(m0, a.until)
@@ -565,6 +597,9 @@ if __name__ == '__main__':
     scales = quant.get_scales(m0, a.cal, a.kmax, a.zp, a.scales)
     mdl, nodes, idx, m = convert(a.onnx, a.until, quant.SIZE, scales, a.act)
     ogx.write(mdl, a.out)
+    if QREPORT:
+        print(f'qsum: {len(QREPORT)} convs, T min {min(r[1] for r in QREPORT)} max {max(r[2] for r in QREPORT)}, '
+              f'zp_out != 0: {sum(r[3] != 0 for r in QREPORT)}, post tables: {sum(r[4] for r in QREPORT)}')
     print(f'{a.out}: {len(mdl.ops)} ops, {len(mdl.tensors)} tensors; kmax {a.kmax}, zp {a.zp}, act {a.act}')
     if a.check:
         ev = quant.load_dir(a.eval)[:a.check]

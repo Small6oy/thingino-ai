@@ -27,6 +27,7 @@
 #define A_SILU 3
 #define A_HEAD 4
 #define A_SILU_LUT 5
+#define A_QSUM 6		/* the NNA's integer requant: floor((4 S + B) / T) + 128, then an optional 256-byte table */
 
 struct otensor {
 	char name[32];
@@ -54,6 +55,9 @@ struct oop {
 	const float *Fl;
 	struct nna_silu tb;
 	const uint8_t *lut;	/* A_SILU_LUT: NNA_SILU_LUT bytes, shared between ops by the file */
+	const int32_t *T;	/* A_QSUM: per-channel divisor (the Fl blob); post: its 256-byte table or NULL; bt: the engine's BT rows (B[32], T[32] per block) */
+	const uint8_t *post;
+	int32_t *bt;
 	struct nna_node nd;
 	int lutc_ok;
 	uint8_t *lutc;		/* mxu2 engine: this conv's SiLU table as a 32 KB LUT (same values as nna_requant_silu), made on first use */
@@ -199,7 +203,7 @@ void ogx_free(struct ogx *m)
 	free(m->S), free(m->lut), free(m->cols);
 	free(m->mx_scratch);
 	for (int i = 0; m->op && i < m->no; i++)
-		free(m->op[i].w2), free(m->op[i].lutc), free(m->op[i].addlut), mx2_free(&m->op[i].mx);
+		free(m->op[i].w2), free(m->op[i].bt), free(m->op[i].lutc), free(m->op[i].addlut), mx2_free(&m->op[i].mx);
 #ifdef ONNA_MXU3
 	for (int i = 0; m->op && i < m->no; i++)
 		free(m->op[i].vrq);
@@ -356,8 +360,8 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 			if (o->in[k] < 0 || o->in[k] >= m->nt)
 				ERR("op %d: tensor index", i);
 		if (o->type == T_CONV) {
-			if (o->nin != 1 || (o->act != A_SILU && o->act != A_HEAD && o->act != A_SILU_LUT))
-				ERR("op %d: conv act %u (M1: SiLU, SiLU LUT, head)", i, o->act);
+			if (o->nin != 1 || (o->act != A_SILU && o->act != A_HEAD && o->act != A_SILU_LUT && o->act != A_QSUM))
+				ERR("op %d: conv act %u (SiLU, SiLU LUT, head, QSUM)", i, o->act);
 			if ((o->groups != 1 && !(o->groups == o->oc && o->ic == 1)) || !bp[0] || !bp[1] || !bp[2] || ((o->act == A_SILU || o->act == A_SILU_LUT) && !bp[3]))
 				ERR("op %d: groups %u or missing blobs (dense or depthwise only)", i, o->groups);
 			if (o->act == A_SILU_LUT && bsz[3] != NNA_SILU_LUT)
@@ -370,6 +374,15 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 				ERR("op %d: conv %ux%u s%u oc %u ic %u with blobs of %llu/%llu/%llu bytes", i, o->kh, o->kw, o->stride, o->oc, o->ic,
 				    (unsigned long long)bsz[0], (unsigned long long)bsz[1], (unsigned long long)bsz[2]);
 			o->w = bp[0], o->B = bp[1], o->Fl = bp[2];
+			if (o->act == A_QSUM) {		/* T > 0 and < 2^26 (the engine keeps 26 bits), post 0 or 256 bytes */
+				if (bsz[2] != 4ull * o->oc || bsz[1] != 4ull * o->oc || (bp[3] && bsz[3] != 256))
+					ERR("op %d: QSUM blobs of %llu/%llu/%llu bytes", i, (unsigned long long)bsz[1], (unsigned long long)bsz[2],
+					    (unsigned long long)bsz[3]);
+				o->T = (const int32_t *)(const void *)bp[2], o->post = bp[3];
+				for (uint32_t c = 0; c < o->oc; c++)
+					if (o->T[c] < 1 || o->T[c] >= (1 << 26))
+						ERR("op %d: QSUM divisor %d out of range", i, (int)o->T[c]);
+			}
 			if (o->act == A_SILU)
 				nna_silu_load(&o->tb, bp[3]);
 			else if (o->act == A_SILU_LUT)
@@ -539,6 +552,23 @@ static int fused_rq(struct ogx *m, struct oop *o, const struct nna_be *be, struc
 	(void)be;
 	memset(rq, 0, sizeof(*rq));
 	rq->B = o->B, rq->Fl = o->Fl;
+	if (o->act == A_QSUM) {		/* the NNA requantizes: BT rows B[32] | T[32] per 32-channel block, padding T = 1 */
+		int nob = ((int)o->oc + 31) / 32;
+
+		if (!o->bt) {
+			if (!(o->bt = calloc((size_t)nob, 64 * sizeof(int32_t))))
+				return -1;
+			for (int b = 0; b < nob; b++)
+				for (int c = 0; c < 32; c++) {
+					int k = 32 * b + c;
+
+					o->bt[64 * b + c] = k < (int)o->oc ? o->B[k] : 0;
+					o->bt[64 * b + 32 + c] = k < (int)o->oc ? o->T[k] : 1;
+				}
+		}
+		rq->q = y->data, rq->ps = (int)y->ps, rq->bt = o->bt, rq->post = o->post;
+		return 0;
+	}
 	if (o->act == A_HEAD)
 		rq->f = (float *)(void *)y->data;
 	else
@@ -600,7 +630,9 @@ static int requant_check(struct ogx *m, int i, const struct oop *o, long npx, co
 	} else {
 		if (!(q = malloc((size_t)n)))
 			return -1;
-		if (o->act == A_SILU_LUT)
+		if (o->act == A_QSUM)
+			nna_requant_qsum(m->S, (int)npx, (int)o->oc, o->B, o->T, o->post, q);
+		else if (o->act == A_SILU_LUT)
 			nna_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, q);
 		else
 			nna_requant_silu(m->S, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, q);
@@ -724,7 +756,9 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	}
 	double tq = m->ms ? now_ms() : 0;
 
-	if (o->act == A_SILU_LUT)
+	if (o->act == A_QSUM)
+		nna_requant_qsum(m->S, (int)npx, (int)o->oc, o->B, o->T, o->post, y->data);
+	else if (o->act == A_SILU_LUT)
 		nna_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, y->data);
 	else if (o->act == A_SILU && g_mxu2 && !mx_silu_tables(o)) {
 		mx2_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lutc, y->data);

@@ -35,6 +35,14 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
   `q = lut[clip(rint(f32(S + B) * Fl), -1, 32767) + 1]` (`nna_requant_lut`); `silu_table.silu_lut`
   builds it from exact SiLU on a grid that ends where q reaches 255. LUTs are shared between ops
   (stored once). A lookup requant is slower on the camera than the vector one act 3 uses.
+- act 6 **QSUM** (`convert.py --qsum`, opt-in; ReLU / linear convs only): the NNA's integer requant, the same as onnaq's
+  `qsum()` with shift 2. `u = clamp(floor((4 S + B) / T) + 128, 0, 255)`, then `q = post[u]`. B is the `int32` blob as
+  usual, **T is `int32[oc]` stored in the Fl blob** (1 <= T < 2^26, refused at load otherwise), and the table blob is an
+  optional `uint8[256]` post map (ReLU above a nonzero zero point, a ReLU6 ceiling; absent = identity). The converter
+  picks T = floor(4 s_out / (s_in sw)) per channel and widens that channel's weight scale to 4 s_out / (s_in T), so the
+  multiplier is exact (only B is rounded). On the NNA the requant happens in the engine (4 NNDRD of bytes per tile
+  instead of 16 sums plus the vector requant); every other engine uses `nna_requant_qsum`. The default converter
+  output does not change.
 - type: 1 Conv, 2 Slice (channels attr[0] .. attr[0]+attr[1]), 3 Concat (channel axis, <= 4 inputs),
   4 AvgPool (kh x kw, stride, no pad: q = (sum + n/2) / n, integer, round half up), 5 Add
   (attr = wA, wB, B, T: the NNA's QSUM add, `out = clip(floor((64 (wA a + wB b) + B) / T) + 128)`,

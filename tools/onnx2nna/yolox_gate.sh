@@ -24,6 +24,13 @@ PY
 for E in cpu mxu2-ref oracle; do
 	python3 -I "$HERE/ogx_cmp.py" -e $E "$W/y.ogx" "$ONNA/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
 done
+# the opt-in QSUM mode (act 6: the NNA'"'"'s integer requant for ReLU / linear convs): same scales, C cpu / mxu2-ref / oracle == golden
+echo "== yoloxn --qsum"
+python3 "$HERE/convert.py" "$ONNX" "$W/yq.ogx" --cal "$CAL" --eval "$EVAL" --scales "$W/s.json" --check 2 --strict --qsum | grep -E "qsum:|worst conv|head convs"
+for E in cpu mxu2-ref oracle; do
+	python3 -I "$HERE/ogx_cmp.py" -e $E "$W/yq.ogx" "$ONNA/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
+done
+"$ONNA/nntest" -e cpu "$W/img.rgb" "$W/yq.ogx" 2>&1 | tail -n 1 | grep -q "nntest ok" || { echo "nntest qsum FAILED"; exit 1; }
 for E in cpu mxu2-ref; do
 	"$ONNA/nntest" -e $E "$W/img.rgb" "$W/y.ogx" 2>&1 | tail -n 1 | grep -q "nntest ok" || { echo "nntest $E FAILED"; exit 1; }
 done

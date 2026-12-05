@@ -63,6 +63,43 @@ static int rq_test(int cases)
 	return bad;
 }
 
+/* nna_requant_qsum (float reciprocal + exact remainder) against the 64-bit definition: random sums, B and T, sums
+ * aimed at the multiples of T (the floor edges) and at the clamp, 32-bit overflow included */
+static int qsum_test(int cases)
+{
+	int bad = 0;
+
+	for (int n = 0; n < cases * 40; n++) {
+		enum { NC = 16, NP = 64 };
+		int32_t S[NP * NC], B[NC], T[NC];
+		uint8_t a[NP * NC], b[NP * NC], post[256];
+		int wide = n % 7 == 0;
+
+		for (int c = 0; c < NC; c++) {
+			int sh = rnd() % 26;
+
+			T[c] = 1 + (int32_t)(rnd() % (1u << sh));
+			B[c] = (int32_t)((((unsigned)rnd() << 8) ^ rnd()) >> (wide ? 0 : 6 + rnd() % 8)) * (rnd() & 1 ? 1 : -1);
+		}
+		for (int p = 0; p < NP; p++)
+			for (int c = 0; c < NC; c++) {
+				int64_t k = (int64_t)(rnd() % 700) - 350, r = k * T[c] + (rnd() % 3) - 1;	/* r = 4 S + B near a multiple of T */
+
+				S[p * NC + c] = p % 4 == 0 ? (int32_t)(((unsigned)rnd() << 8) ^ rnd()) >> (rnd() % 28) : (int32_t)((r - B[c]) / 4);
+			}
+		for (int i = 0; i < 256; i++)
+			post[i] = (uint8_t)rnd();
+		nna_requant_qsum_ref(S, NP, NC, B, T, n & 1 ? post : NULL, a);
+		nna_requant_qsum(S, NP, NC, B, T, n & 1 ? post : NULL, b);
+		if (memcmp(a, b, sizeof(a))) {
+			printf("DIFF qsum case %d\n", n);
+			bad++;
+		}
+	}
+	printf("qsum requant: %d cases, %d differ\n", cases * 40, bad);
+	return bad;
+}
+
 int main(int argc, char **argv)
 {
 	int cases = argc > 1 ? atoi(argv[1]) : 300, bad = 0, done = 0;
@@ -128,6 +165,7 @@ int main(int argc, char **argv)
 		mx2_free(&c), free(sc), free(w), free(x), free(S), free(R);
 	}
 	bad += rq_test(cases);
+	bad += qsum_test(cases);
 	printf("mx2test: %d cases, %d differ%s\n", done, bad, CONV_HAVE_MXU2 ? " (MXU2 kernel)" : " (portable)");
 	return bad != 0;
 }

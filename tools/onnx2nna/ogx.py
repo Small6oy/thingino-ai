@@ -13,7 +13,7 @@ import silu_table as st
 
 U8, I8, I32, F32, F16 = range(5)
 T_CONV, T_SLICE, T_CONCAT, T_AVGPOOL, T_ADD, T_MAXPOOL, T_RESIZE = 1, 2, 3, 4, 5, 6, 7
-A_NONE, A_RELU, A_SILU, A_HEAD, A_SILU_LUT = 0, 1, 3, 4, 5
+A_NONE, A_RELU, A_SILU, A_HEAD, A_SILU_LUT, A_QSUM = 0, 1, 3, 4, 5, 6
 TENSOR_SZ, OP_SZ = 96, 128
 
 
@@ -103,7 +103,8 @@ def read(path):
         attr = list(struct.unpack_from('<4i', b, base + 88))
         m.ops.append(Op(attr=attr, type=ty, act=act, inp=[i0, i1, i2, i3][:nin], out=[o0, o1][:nout], kh=kh, kw=kw,
                         stride=s, pad=p, padval=pv, groups=g, oc=oc, ic=ic, w=blob(wb, np.int8),
-                        B=blob(bb, '<i4'), Fl=blob(fb, '<f4'), table=blob(tb, np.uint8 if act == A_SILU_LUT else '<i2')))
+                        B=blob(bb, '<i4'), Fl=blob(fb, '<i4' if act == A_QSUM else '<f4'),
+                        table=blob(tb, np.uint8 if act in (A_SILU_LUT, A_QSUM) else '<i2')))
     return m
 
 
@@ -130,9 +131,12 @@ def run(m, inputs):
     v = dict(inputs)
     for o in m.ops:
         if o.type == T_CONV:
-            assert o.act in (A_SILU, A_HEAD, A_SILU_LUT)
+            assert o.act in (A_SILU, A_HEAD, A_SILU_LUT, A_QSUM)
             S = conv_int(v[o.inp[0]], o.w, o)
-            if o.act == A_SILU_LUT:
+            if o.act == A_QSUM:     # the NNA's QSUM requant (nna_qsum in nnacpu.c): u = clamp(floor((4 S + B) / T) + 128, 0, 255), then the post table
+                u = np.clip((4 * S + o.B.astype(np.int64)) // o.Fl.astype(np.int64) + 128, 0, 255)
+                v[o.out[0]] = (u if o.table is None else o.table.astype(np.int64)[u]).astype(np.uint8)
+            elif o.act == A_SILU_LUT:
                 v[o.out[0]] = st.kernel_lut(S, o.B.astype(np.int64), o.Fl, o.table.view(np.uint8)).astype(np.uint8)
             elif o.act == A_SILU:
                 tb = o.table.astype(np.int16)

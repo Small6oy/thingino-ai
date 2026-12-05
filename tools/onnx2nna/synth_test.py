@@ -71,10 +71,10 @@ T_DIR = tempfile.mkdtemp()
 fails = []
 
 
-def positive(name, m):
+def positive(name, m, extra=()):
     p = f'{T_DIR}/{name}.onnx'
     onnx.save(m, p)
-    r = run([p, f'{T_DIR}/{name}.ogx', '--cal', CAL, '--eval', EVAL, '--scales', f'{T_DIR}/{name}.json', '--check', '2', '--strict'])
+    r = run([p, f'{T_DIR}/{name}.ogx', '--cal', CAL, '--eval', EVAL, '--scales', f'{T_DIR}/{name}.json', '--check', '2', '--strict'] + list(extra))
     ok = r.returncode == 0
     sq = re.search(r'head output SQNR vs float, worst ([\d.]+) dB', r.stdout)
     ok = ok and sq is not None and float(sq.group(1)) >= 15
@@ -116,6 +116,12 @@ positive('batchnorm_relu6', model(lambda i: ([bn(i), h.make_node('Clip', ['bn1',
                                   [nh.from_array(np.float32(0), 'lo'), nh.from_array(np.float32(6), 'hi')]))
 positive('conv_without_bias', model(one('Relu'), 13, nobias=('c1', 'c2')))
 positive('batchnorm_on_biasless_conv', model(lambda i: ([bn(i), h.make_node('Relu', ['bn1'], ['a1'], name='relu1')], 'a1'), 13, nobias=('c1',)))
+# QSUM (act 6, --qsum): the NNA's integer requant for ReLU / linear convs; ReLU6 has a ceiling, so it carries a post table
+positive('qsum_relu', model(one('Relu'), 13), ['--qsum'])
+positive('qsum_relu6_attr', model(lambda i: clip_attr(0.0, 6.0)(i), 10), ['--qsum'])
+positive('qsum_relu6_input', model(clip_in(0.0, 6.0), 13), ['--qsum'])
+positive('qsum_batchnorm_relu6', model(lambda i: ([bn(i), h.make_node('Clip', ['bn1', 'lo', 'hi'], ['a1'], name='clip1')], 'a1'), 13,
+                                       [nh.from_array(np.float32(0), 'lo'), nh.from_array(np.float32(6), 'hi')]), ['--qsum'])
 print('negative')
 negative('gather', model(lambda i: (i.append(nh.from_array(np.array([0, 1, 2, 3], np.int64), 'ix')) or
                                     [h.make_node('Gather', ['c1', 'ix'], ['a1'], axis=1, name='gather1')], 'a1'), 13), 'Gather')
@@ -138,5 +144,21 @@ def sig_out():       # Conv -> Sigmoid as the model output (YOLOX/YOLOv5 score h
 
 negative('sigmoid_model_output', sig_out(), 'Sigmoid')
 negative('tanh', model(lambda i: ([h.make_node('Tanh', ['c1'], ['a1'], name='tanh1')], 'a1'), 13), 'Tanh')
+# a QSUM blob with a bad divisor or post table is refused at load (a file from flash or an OTA package is not trusted)
+sys.path.insert(0, HERE)
+import ogx as ogxf
+qm = ogxf.read(f'{T_DIR}/qsum_relu6_attr.ogx')
+for label, edit, want in [('qsum_T_zero', lambda o: o.Fl.__setitem__(0, 0), 'divisor'), ('qsum_T_2pow26', lambda o: o.Fl.__setitem__(0, 1 << 26), 'divisor'),
+                          ('qsum_post_size', lambda o: setattr(o, 'table', np.zeros(255, np.uint8)), 'QSUM blobs')]:
+    qm = ogxf.read(f'{T_DIR}/qsum_relu6_attr.ogx')
+    o = next(o for o in qm.ops if o.act == ogxf.A_QSUM)
+    o.Fl = np.array(o.Fl, np.int32)
+    edit(o)
+    ogxf.write(qm, f'{T_DIR}/{label}.ogx')
+    r = subprocess.run([OGX, f'{T_DIR}/{label}.ogx', f'{T_DIR}/img.rgb', f'{T_DIR}/{label}.out'], capture_output=True, text=True)
+    ok = r.returncode != 0 and want in r.stderr
+    print(f"  {label}: exit {r.returncode}, {(r.stderr.strip().splitlines() or ['(no message)'])[0][:100]}")
+    if not ok:
+        fails.append(label)
 print('SYNTH FAILED: ' + ', '.join(fails) if fails else 'synth_test ok')
 sys.exit(1 if fails else 0)
