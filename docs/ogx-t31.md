@@ -102,12 +102,16 @@ C `-e cpu` and the NNA oracle are bit-identical to the golden; per-layer convert
 0.9987-0.9995. Recall vs float / new FP per image at t = 0.2, 0.3, 0.4, 0.5, 0.6: **95.8 / 96.3 / 94.9 / 95.9 / 93.2 %**, 0.14 / 0.08 / 0.06 / 0.04 / 0.03;
 mean score delta +0.01. The shipped venus `.bin` (onnaq `-e cpu`, same decode): 79.1 / 75.2 / 72.0 / 46.4 / 27.3 % at the same thresholds, **but most of that
 is a score shift, not lost detections**: its objectness logits sit about 0.3 low (head cosine vs float 0.993-0.999, scores about 0.06 lower), so a fixed
-threshold drops detections. Scored at t - 0.06 onnaq reaches 91.9 / 88.5 / 80.4 % at t = 0.3 / 0.4 / 0.5 (new FP/img 0.16 / 0.09 / 0.06, above OGX's 0.08 / 0.06 / 0.04 at the
-unshifted t), i.e. the gap mostly closes. Threshold-free (AP of each runtime's ranked detections against the float detections >= t as ground truth): t=0.3 OGX .988 vs onnaq .955,
+threshold drops detections. Scored at t - 0.06 onnaq reaches 91.9 / 88.5 / 80.4 % at t = 0.3 / 0.4 / 0.5 (new FP/img 0.16 / 0.09 / 0.06 against OGX's 0.08 / 0.06 / 0.04 at the
+unshifted t, with OGX recall 96 / 95 / 96 %), i.e. the recall gap mostly closes and at matched operating points OGX is better on recall AND false positives. Threshold-free (AP of each runtime's ranked detections against the float detections >= t as ground truth): t=0.3 OGX .988 vs onnaq .955,
 t=0.5 .982 vs .895, so OGX still ranks the strong detections closer to the float model, by a smaller margin than the recall table suggests.
 **Consequence for deployment:** OGX scores track the float model (about +0.01); the legacy `.bin` scores run about 0.06 lower. The shipped `class_thresholds` (40,30,30,40) were
-set against the legacy scores, so swapping runtimes without retuning them would raise detection counts and false positives (OGX shows 2-3x onnaq's new-FP rate at the same t).
-mAP needs a labelled set (the 6,223-image / 1,500-frame data-v2 val sets are not on this host); agreement with the float model is not the parity yardstick.
+set against the legacy scores, so swapping runtimes without retuning them would raise detection counts (OGX scores run about 0.06 above onnaq's; the extra detections at the same t are mostly the score shift, not worse false positives: see the matched comparison above).
+**Labelled AP50 (COCO val2017 ground truth on the 1,200 ev images, `tools/onnx2nna/yolox_ap.py`; person / cat+dog=pet / car+motorcycle+bus+truck=vehicle, package has no COCO class; boxes scaled to the 416x320 squash; every 4th image grayscale):**
+float ONNX person 30.2, pet 19.3, vehicle 18.0 (mean 22.5); **OGX 30.5 / 20.8 / 17.6 (mean 23.0); onnaq on the venus .bin 29.8 / 20.1 / 19.3 (mean 23.1)**
+(GT boxes 2513 / 138 / 831). So on a labelled metric the three are indistinguishable (differences of 1-2 points, pet has only 138 boxes), i.e. onnaq's lower recall above is the
+score calibration, not worse detection. Absolute numbers are low because COCO is not the model's domain; the release's AP50s (.50 mean) come from its own data-v2 val set, which is not on this host.
+Parity on AP50 for the T41 is therefore met on this evidence (tolerance is the user's; the real-domain set would be the proper check).
 
 **T110 (T41NQ, NNA, `tools/onna/yoloxrun.sh`, rvd stopped and restored, 2026-12-04):** OGX heads are bit-identical to the host CPU run (frame 400, and after 20 runs in one
 process); all 114 fused requants 0 bytes differ; device detections on 60 frames identical to the host's. Steady state **OGX 59 ms/frame** (conv 54 ms,
