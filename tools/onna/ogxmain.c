@@ -7,59 +7,20 @@
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
  */
-#define _GNU_SOURCE	/* sched_setaffinity for -e nna */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "ogx.h"
-#ifdef ONNA_MXU3
-#include <sched.h>
-#include "be_mxu3.h"
-#endif
-#ifdef ONNA_ORACLE
-#include "be_oracle.h"
-#endif
+#include "nn.h"
 
 static int timing_per_op;
 
+/* engine selection lives in nn.c (one copy: the nn_* API and this tool share it) */
 static int engine_init(const char *eng, struct nna_be *be, struct nna_be **bp)
 {
-	(void)be, (void)bp;	/* unused in a build without the oracle or the MXU3 */
-	if (!strcmp(eng, "oracle")) {
-#ifdef ONNA_ORACLE
-		memset(be, 0, sizeof(*be));
-		nna_be_oracle(be);
-		*bp = be;
-#else
-		fprintf(stderr, "built without the oracle (make ORACLE=1 ogx)\n");
-		return 1;
-#endif
-	} else if (!strcmp(eng, "nna")) {
-#ifdef ONNA_MXU3
-		/* as onnaq: NN instructions are SIGILL off CPU0; the ISP firmware thread must stay on CPU0
-		 * too (a dual-core deadlock otherwise). rvd must NOT be running: two NNA users wedge the chip */
-		cpu_set_t cs;
-
-		CPU_ZERO(&cs);
-		CPU_SET(0, &cs);
-		if (sched_setaffinity(0, sizeof(cs), &cs)) {
-			fprintf(stderr, "cannot pin to CPU0\n");
-			return 1;
-		}
-		memset(be, 0, sizeof(*be));
-		nna_be_mxu3(be);
-		nna_pin_isp_cpu0();
-		*bp = be;
-#else
-		fprintf(stderr, "not a T41 build (make ogx-nna.mips)\n");
-		return 1;
-#endif
-	} else if (strcmp(eng, "cpu")) {
-		fprintf(stderr, "engine %s\n", eng);
-		return 2;
-	}
-	return 0;
+	(void)be;
+	return nn_engine_open(eng, bp);
 }
 
 static double now_ms(void)

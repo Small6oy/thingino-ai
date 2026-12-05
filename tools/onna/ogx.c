@@ -705,3 +705,14 @@ int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check
 }
 
 int ogx_is_output(const struct ogx *m, int t) { return m->t[t].flags & 2; }
+int ogx_is_input(const struct ogx *m, int t) { return m->t[t].flags & 1; }
+
+void ogx_tensor_info(const struct ogx *m, int t, char name[32], int *rank, int dims[6], int *dtype, float *scale, int *zp)
+{
+	const struct otensor *x = &m->t[t];
+
+	memcpy(name, x->name, 32);
+	*rank = (int)x->rank, *dtype = x->dtype, *scale = x->scale, *zp = x->zp;
+	for (int i = 0; i < 6; i++)
+		dims[i] = (int)x->dims[i];
+}

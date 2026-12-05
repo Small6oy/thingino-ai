@@ -41,3 +41,5 @@ tools/ojzdl/headtest.mips
 tools/ojzdl/mxu2test.mips
 tools/onna/onnaq
 tools/onna/onnaq.mips
+tools/onna/nntest
+tools/onna/nntest.mips

@@ -77,7 +77,7 @@ check-vadd: vaddtest.mips
 	$(QEMU) -cpu XBurst2-MXU3.1 ./vaddtest.mips $(MODEL) | tail -1
 
 clean:
-	rm -f ogx ogxdec ogxdec.mips ogxdec5 ogxdec5.mips ogxmulti ogxmulti.mips test_cpu test_cpu.mips onnaq onnaq.mips mxu3test.mips vrqtest.mips vaddtest.mips vrqbench.mips rqbench.mips oracle/nnaoracle.c oracle/nnaoracle.o
+	rm -f nntest nntest.mips ogx ogxdec ogxdec.mips ogxdec5 ogxdec5.mips ogxmulti ogxmulti.mips test_cpu test_cpu.mips onnaq onnaq.mips mxu3test.mips vrqtest.mips vaddtest.mips vrqbench.mips rqbench.mips oracle/nnaoracle.c oracle/nnaoracle.o
 
 .PHONY: all mips check check-mips check-vrq check-vadd clean
 
@@ -86,7 +86,7 @@ ogxdec: ogxdec_main.c ogxdec.c ogxdec.h
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ ogxdec_main.c ogxdec.c -lm
 
 # ogx: the general OGX-format executor (docs/ogx-format.md); ORACLE=1 adds `-e oracle`
-OGXSRC = ogxmain.c ogx.c nnaeng.c nnacpu.c
+OGXSRC = ogxmain.c ogx.c nn.c nnaeng.c nnacpu.c
 ifeq ($(ORACLE),1)
 OGXSRC += be_oracle.c oracle/nnaoracle.o
 endif
@@ -95,6 +95,20 @@ ifeq ($(ORACLE),1)
 ogx: oracle/nnaoracle.o
 endif
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(OGXSRC) -lm
+
+# nntest: conformance test of the nn_* API (nn.h); ORACLE=1 for -e oracle
+NNSRC = nntest.c ogx.c nn.c nnaeng.c nnacpu.c
+ifeq ($(ORACLE),1)
+NNSRC += be_oracle.c oracle/nnaoracle.o
+endif
+nntest: $(NNSRC) nn.h ogx.h nnacpu.h nnaeng.h
+ifeq ($(ORACLE),1)
+nntest: oracle/nnaoracle.o
+endif
+	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(NNSRC) -lm
+
+nntest.mips: nntest.c ogx.c nn.c nn.h nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ nntest.c ogx.c nn.c nnaeng.c nnacpu.c be_mxu3.c -lm
 
 # ogxdec5: the anchor-based (YOLOv5-style, yoloxn) head decode + per-class NMS
 ogxdec5: ogxdec5_main.c ogxdec5.c ogxdec5.h ogxdec.h
@@ -114,13 +128,13 @@ ogxmulti: oracle/nnaoracle.o
 endif
 	$(CC) $(CFLAGS) $(WARN) $(FP) -Wno-unused-function -o $@ ogxmulti.c $(filter-out ogxmain.c,$(OGXSRC)) -lm
 
-ogxmulti.mips: ogxmulti.c ogxmain.c ogx.c nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -Wno-unused-function -o $@ ogxmulti.c ogx.c nnaeng.c nnacpu.c be_mxu3.c -lm
+ogxmulti.mips: ogxmulti.c ogxmain.c ogx.c nn.c nn.h nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -Wno-unused-function -o $@ ogxmulti.c ogx.c nn.c nnaeng.c nnacpu.c be_mxu3.c -lm
 
 # ogx.mips: static T41 build of the CPU executor (-e cpu); MIPSCC=mipsel-linux-gnu-gcc works (glibc static runs on the uClibc board)
-ogx.mips: ogxmain.c ogx.c nnaeng.c nnacpu.c ogx.h nnacpu.h nnaeng.h
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -static -o $@ ogxmain.c ogx.c nnaeng.c nnacpu.c -lm
+ogx.mips: ogxmain.c ogx.c nn.c nn.h nnaeng.c nnacpu.c ogx.h nnacpu.h nnaeng.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -static -o $@ ogxmain.c ogx.c nn.c nnaeng.c nnacpu.c -lm
 
 # ogx-nna.mips: the same with `-e nna` (the real NNA through the MXU3 backend). Run it only with rvd stopped.
-ogx-nna.mips: ogxmain.c ogx.c nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ ogxmain.c ogx.c nnaeng.c nnacpu.c be_mxu3.c -lm
+ogx-nna.mips: ogxmain.c ogx.c nn.c nn.h nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ ogxmain.c ogx.c nn.c nnaeng.c nnacpu.c be_mxu3.c -lm

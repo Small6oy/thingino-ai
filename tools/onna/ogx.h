@@ -29,6 +29,9 @@ int ogx_ntensors(const struct ogx *m);
 /* tensor info: dims (rank 3/4 NHWC -> h, w, c) and size in bytes */
 long ogx_tensor_bytes(const struct ogx *m, int t);
 const uint8_t *ogx_tensor(const struct ogx *m, int t);
+int ogx_is_input(const struct ogx *m, int t);	/* tensor flag bit 0 */
+/* name, rank (3/4), dims (NHWC), dtype (0 u8 codes, 3 f32), scale, zero point of tensor t */
+void ogx_tensor_info(const struct ogx *m, int t, char name[32], int *rank, int dims[6], int *dtype, float *scale, int *zp);
 int ogx_is_output(const struct ogx *m, int t);	/* tensor flag bit 1: a model output */
 
 /* run the model. in: the input tensor's bytes (HWC). be NULL: the CPU reference conv. check != 0:

@@ -24,6 +24,8 @@ PY
 for E in cpu oracle; do
 	python3 -I "$HERE/ogx_cmp.py" -e $E "$W/y.ogx" "$ONNA/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
 done
+"$ONNA/nntest" "$W/img.rgb" "$W/y.ogx" 2>&1 | tail -n 1 | grep -q "nntest ok" || { echo "nntest FAILED"; exit 1; }
+echo "nntest ok (yoloxn)"
 make -s -C "$ONNA" ogxdec5
 python3 "$HERE/dec5_test.py" "$ONNX" "$CONF" "$EVAL" "$ONNA/ogxdec5" 20 | tail -n 2
 rm -rf "$W"

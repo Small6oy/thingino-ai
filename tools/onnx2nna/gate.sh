@@ -75,6 +75,12 @@ PY
 		"$ONNA/ogxmulti" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | tail -n 2
 		"$ONNA/ogxmulti" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | grep -q "interleaved x3: 0 outputs differ" || { echo "ogxmulti $E FAILED"; exit 1; }
 	done
+	# the nn_* API (nn.h): descriptions, outputs == ogx.h, bad input fails cleanly, interleaved, reloads
+	make -s -B -C "$ONNA" ORACLE=1 QEMU_NNA_C="$QNNA" nntest
+	for E in cpu oracle; do
+		"$ONNA/nntest" -e $E "$W/img.rgb" "$W/full.ogx" "$W/cut.ogx" 2>&1 | tail -n 1 | grep -q "nntest ok" || { echo "nntest $E FAILED"; exit 1; }
+	done
+	echo "nntest ok (cpu, oracle)"
 fi
 if [ -n "${YOLOX:-}" ]; then   # YOLOX="model.onnx model.conf": also the yoloxn path (yolox_gate.sh)
 	set -- $YOLOX
