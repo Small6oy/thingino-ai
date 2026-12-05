@@ -110,15 +110,18 @@ def read(path):
 def conv_int(x, w, o):
     """sums of int8 w * uint8 RAW codes, padded with padval; x [H][W][C], w [ky][kx][oc][ic]"""
     H, W, C = x.shape
-    pd, s, kh, kw = o.pad, o.stride, o.kh, o.kw
-    xp = np.full((H + 2 * pd, W + 2 * pd, C), o.padval, np.int64)
+    pd, s, kh, kw, px = o.pad, o.stride, o.kh, o.kw, o.attr[0]      # attr[0]: extra padding at the bottom/right only
+    xp = np.full((H + 2 * pd + px, W + 2 * pd + px, C), o.padval, np.int64)
     xp[pd:pd + H, pd:pd + W] = x
-    OH, OW = (H + 2 * pd - kh) // s + 1, (W + 2 * pd - kw) // s + 1
+    OH, OW = (H + 2 * pd + px - kh) // s + 1, (W + 2 * pd + px - kw) // s + 1
     S = np.zeros((OH, OW, o.oc), np.int64)
     w = w.reshape(kh, kw, o.oc, o.ic).astype(np.int64)
     for ky in range(kh):
         for kx in range(kw):
-            S += np.einsum('hwc,oc->hwo', xp[ky:ky + s * OH:s, kx:kx + s * OW:s, :], w[ky, kx])
+            if o.groups > 1:        # depthwise (groups == oc, ic == 1)
+                S += xp[ky:ky + s * OH:s, kx:kx + s * OW:s, :] * w[ky, kx, :, 0]
+            else:
+                S += np.einsum('hwc,oc->hwo', xp[ky:ky + s * OH:s, kx:kx + s * OW:s, :], w[ky, kx])
     return S
 
 

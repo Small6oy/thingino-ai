@@ -35,6 +35,7 @@ class N:
 
 
 WCLIP = False
+DW = True            # depthwise convs stay depthwise (groups == oc, ic 1); False: densify to block-diagonal (old files)
 PCT = 99.999          # activation scale from this percentile of the calibration activations (100 = max)
 
 
@@ -90,35 +91,34 @@ def build(m, until):
     for n in m.graph.node:
         for i in n.input:
             cons.setdefault(i, []).append(n)
-    nodes, fused = [], set()
+    nodes = []
+    byconv = {id(f.conv): f for f in quant.body_and_classes.fus.values()}
+    skip = set().union(*[f.ids - {id(f.conv)} for f in byconv.values()], set())     # nodes inside a fusion
+    heads = quant.body_and_classes.heads
     for n in m.graph.node:
         a = attrs(n)
+        if id(n) in skip:
+            continue
         try:
             if n.op_type == 'Conv':
-                sg = [c for c in cons[n.output[0]] if c.op_type == 'Sigmoid']
-                mu = [c for c in cons[n.output[0]] if c.op_type == 'Mul']
-                if not (len(sg) == 1 and len(mu) == 1 and len(cons[n.output[0]]) == 2 and
-                        set(mu[0].input) == {n.output[0], sg[0].output[0]}):
-                    grp = a.get('group', 1)
-                    if n.output[0] in decode_outs or not (a['dilations'] == [1, 1] and len(set(a['pads'])) == 1 and
-                                                          init[n.input[1]].shape[0] % grp == 0):
+                f = byconv[id(n)]
+                grp = a.get('group', 1)
+                pd = a['pads']        # [top, left, bottom, right]: symmetric, or only bottom/right extra (TF SAME at stride 2)
+                dense_ok = a['dilations'] == [1, 1] and pd[0] == pd[1] and pd[2] == pd[3] and pd[2] >= pd[0] and \
+                    init[n.input[1]].shape[0] % grp == 0
+                if f.kind == 'lin' and (n.output[0] in decode_outs or n.output[0] in heads):
+                    if n.output[0] in decode_outs or not dense_ok:
                         nodes.append(N('unsupported', [n.input[0]], n.output[0], name=f'{n.name} (conv without SiLU: decode)'))
                     else:           # a raw head conv: float output (A_HEAD), grouped ones densified
                         nodes.append(N('head', [n.input[0]], n.output[0], w=densify(init[n.input[1]], grp),
-                                       b=init[n.input[2]], s=a['strides'][0], p=a['pads'][0], name=n.name))
+                                       b=init[n.input[2]], s=a['strides'][0], p=a['pads'][0], px=a['pads'][2] - a['pads'][0], name=n.name))
                     continue
-                grp = a.get('group', 1)
-                if not (a['dilations'] == [1, 1] and len(set(a['pads'])) == 1 and
-                        a['strides'][0] == a['strides'][1] and a['kernel_shape'][0] == a['kernel_shape'][1] and
-                        init[n.input[1]].shape[0] % grp == 0):
-                    nodes.append(N('unsupported', [n.input[0]], mu[0].output[0], name=f'{n.name} (dilation/asym pad)'))
-                    fused |= {sg[0].output[0], mu[0].output[0], n.output[0]}
+                if not (dense_ok and a['strides'][0] == a['strides'][1] and a['kernel_shape'][0] == a['kernel_shape'][1]):
+                    nodes.append(N('unsupported', [n.input[0]], f.out, name=f'{n.name} (dilation/asym pad)'))
                     continue
-                nodes.append(N('conv', [n.input[0]], mu[0].output[0], pre=n.output[0], w=densify(init[n.input[1]], grp),
-                               b=init[n.input[2]], s=a['strides'][0], p=a['pads'][0], name=n.name))
-                fused |= {sg[0].output[0], mu[0].output[0], n.output[0]}
-            elif n.op_type in ('Sigmoid', 'Mul') and n.output[0] in fused:
-                continue
+                nodes.append(N('conv', [n.input[0]], f.out, pre=n.output[0], w=densify(init[n.input[1]], grp),
+                               b=init[n.input[2]], s=a['strides'][0], p=a['pads'][0], px=a['pads'][2] - a['pads'][0], name=n.name, act=f.kind, t=f.t,
+                               dw=DW and grp > 1 and init[n.input[1]].shape[1] == 1 and init[n.input[1]].shape[0] == grp))
             elif n.op_type == 'Slice':
                 ax = init[n.input[3]].tolist()
                 assert ax == [1], f'{n.name}: slice axis {ax}'
@@ -142,6 +142,12 @@ def build(m, until):
                 assert a.get('mode') == b'nearest' and a.get('coordinate_transformation_mode') == b'asymmetric' and \
                     a.get('nearest_mode') == b'floor' and n.input[1] == '' and sc is not None and \
                     sc.tolist() == [1.0, 1.0, 2.0, 2.0] and len(n.input) == 3, f'{n.name}: only nearest x2'
+                nodes.append(N('resize', [n.input[0]], n.output[0], name=n.name))
+            elif n.op_type == 'ConvTranspose':      # all-ones 2x2 stride-2 depthwise, no bias = nearest x2
+                w = init[n.input[1]]
+                assert len(n.input) == 2 and (w == 1).all() and w.shape[1:] == (1, 2, 2) and a['strides'] == [2, 2] and \
+                    a['group'] == w.shape[0] == shp_c[n.input[0]] and a['pads'] == [0, 0, 0, 0] and \
+                    a['dilations'] == [1, 1] and a['output_padding'] == [0, 0], f'{n.name}: not a nearest x2'
                 nodes.append(N('resize', [n.input[0]], n.output[0], name=n.name))
             elif n.op_type == 'AveragePool':
                 assert a['pads'] == [0, 0, 0, 0] and a['kernel_shape'][0] == a['kernel_shape'][1] \
@@ -231,6 +237,9 @@ def convert(path, until, size, scales, act='pwl'):
     model = ogx.Model()
     idx, lutcache = {}, {}
     head_outs = {n.out for n in nodes if n.kind == 'head'}
+    made = {n.out for n in nodes}
+    model_outs = (until if isinstance(until, list) else [until]) if until else \
+        ([x.name for x in m.graph.output if x.name in made] or [nodes[-1].out])
 
     def tens(name, flags=0):
         if name in idx:
@@ -246,7 +255,7 @@ def convert(path, until, size, scales, act='pwl'):
     tens(img, 1)
     for n in nodes:
         ii = [tens(i) for i in n.ins]
-        o = tens(n.out, 2 if n.out in ((until if isinstance(until, list) else [until]) if until else [nodes[-1].out]) else 0)
+        o = tens(n.out, 2 if n.out in model_outs else 0)
         if n.kind == 'conv':
             W, bias = n.w, n.b
             oc, ic, kh, kw = W.shape
@@ -257,7 +266,19 @@ def convert(path, until, size, scales, act='pwl'):
             s_acc = s_in * sw
             s_acc = s_in * sw
             wsum = wq.astype(np.int64).reshape(oc, -1).sum(1)
-            if act == 'lut':        # exact SiLU through nna_requant_lut (act 5): 32 KB per scale class
+            zmin = ZMIN
+            if n.act == 'relu':     # ReLU with an optional ceiling t: kinks on the domain edges, exact (act_table)
+                zmin, zmax = 0.0, (255 - zp_out) * s_out
+                if n.t is not None:
+                    zmax = min(zmax, n.t)
+                assert zmax > 0, f'{n.name}: empty ReLU range'
+                dy, y = st.act_table(lambda z: np.maximum(z, 0.0), zmin, zmax, s_out, zp_out)
+                tab, a_ = st.pack_table(dy, y), ogx.A_SILU
+            elif n.act == 'lin':    # no activation: the identity over the whole code range
+                zmin, zmax = -zp_out * s_out, (255 - zp_out) * s_out
+                dy, y = st.act_table(lambda z: z, zmin, zmax, s_out, zp_out)
+                tab, a_ = st.pack_table(dy, y), ogx.A_SILU
+            elif act == 'lut':      # exact SiLU through nna_requant_lut (act 5): 32 KB per scale class
                 if (s_out, zp_out) not in lutcache:
                     lutcache[(s_out, zp_out)] = st.silu_lut(ZMIN, s_out, zp_out)
                 tab, zmax = lutcache[(s_out, zp_out)]
@@ -266,10 +287,14 @@ def convert(path, until, size, scales, act='pwl'):
                 dy, y, zmax = st.silu_table(ZMIN, 0.0, s_out, zp_out, fit=True)
                 tab, a_ = st.pack_table(dy, y), ogx.A_SILU
             # S sums int8 w * RAW u8 codes: real = s_acc (S - zp_in * sum w) + bias
-            B = np.rint((bias - ZMIN) / s_acc).astype(np.int64) - zp_in * wsum
-            _, Fl = st.requant_params(s_acc, ZMIN, zmax)
-            model.ops.append(ogx.Op(act=a_, inp=ii, out=[o], kh=kh, kw=kw, stride=n.s, pad=n.p,
-                                    padval=zp_in, oc=oc, ic=ic, w=wq.transpose(2, 3, 0, 1).reshape(-1),
+            B = np.rint((bias - zmin) / s_acc).astype(np.int64) - zp_in * wsum
+            _, Fl = st.requant_params(s_acc, zmin, zmax)
+            if n.dw:                # depthwise: only the diagonal of the dense block, [ky][kx][oc]
+                wo, ic_, grp_ = wq[np.arange(oc), np.arange(oc)].transpose(1, 2, 0).reshape(-1), 1, oc
+            else:
+                wo, ic_, grp_ = wq.transpose(2, 3, 0, 1).reshape(-1), ic, 1
+            model.ops.append(ogx.Op(act=a_, inp=ii, out=[o], kh=kh, kw=kw, stride=n.s, pad=n.p, attr=[n.px, 0, 0, 0],
+                                    padval=zp_in, oc=oc, ic=ic_, groups=grp_, w=wo,
                                     B=B.astype('<i4'), Fl=Fl.astype('<f4'), table=tab))
         elif n.kind == 'head':
             W, bias = n.w, n.b
@@ -283,7 +308,7 @@ def convert(path, until, size, scales, act='pwl'):
             B = np.rint(bias / s_acc).astype(np.int64) - zp_in * wsum
             smax = 255 * np.abs(wq.astype(np.int64)).reshape(oc, -1).sum(1)
             assert (smax + np.abs(B)).max() < 2 ** 31, f'{n.name}: S + B can overflow int32'
-            model.ops.append(ogx.Op(act=ogx.A_HEAD, inp=ii, out=[o], kh=kh, kw=kw, stride=n.s, pad=n.p,
+            model.ops.append(ogx.Op(act=ogx.A_HEAD, inp=ii, out=[o], kh=kh, kw=kw, stride=n.s, pad=n.p, attr=[n.px, 0, 0, 0],
                                     padval=zp_in, oc=oc, ic=ic, w=wq.transpose(2, 3, 0, 1).reshape(-1),
                                     B=B.astype('<i4'), Fl=s_acc.astype('<f4')))
         elif n.kind == 'add':
@@ -310,18 +335,23 @@ def convert(path, until, size, scales, act='pwl'):
     return model, nodes, idx, m
 
 
-def fconv_silu(x, W, b, s, p, act=True):
-    """float conv (x [H][W][C], W [oc][ic][kh][kw]) + SiLU (act=False: the raw conv)"""
+def fconv_silu(x, W, b, s, p, act='silu', t=None, px=0):
+    """float conv (x [H][W][C], W [oc][ic][kh][kw]) + its activation: 'silu', 'relu' (ceiling t) or 'lin' (the raw conv);
+    True / False are the old spellings of 'silu' / 'lin'"""
+    act = {True: 'silu', False: 'lin'}.get(act, act)
     H, Wd, C = x.shape
     oc, ic, kh, kw = W.shape
-    xp = np.zeros((H + 2 * p, Wd + 2 * p, C))
+    xp = np.zeros((H + 2 * p + px, Wd + 2 * p + px, C))
     xp[p:p + H, p:p + Wd] = x
-    OH, OW = (H + 2 * p - kh) // s + 1, (Wd + 2 * p - kw) // s + 1
+    OH, OW = (H + 2 * p + px - kh) // s + 1, (Wd + 2 * p + px - kw) // s + 1
     z = np.tile(b.astype(np.float64), (OH, OW, 1))
     for ky in range(kh):
         for kx in range(kw):
             z += np.einsum('hwc,oc->hwo', xp[ky:ky + s * OH:s, kx:kx + s * OW:s], W[:, :, ky, kx].astype(np.float64))
-    return z / (1 + np.exp(-z)) if act else z
+    if act == 'relu':
+        z = np.maximum(z, 0.0)
+        return z if t is None else np.minimum(z, t)
+    return z / (1 + np.exp(-z)) if act == 'silu' else z
 
 
 def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
@@ -344,7 +374,7 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
                 sw = wscale(W)
                 Wd = np.clip(np.rint(W / sw[:, None, None, None]), -127, 127) * sw[:, None, None, None]
                 x = deq(nd.ins[0])
-                yw = fconv_silu(x, Wd, nd.b, nd.s, nd.p, act=False)
+                yw = fconv_silu(x, Wd, nd.b, nd.s, nd.p, act='lin', px=nd.px)
                 s_acc = T(nd.ins[0]).scale * sw
                 e = np.abs(v[idx[nd.out]].astype(np.float64) - yw) / s_acc
                 head_worst = max(head_worst, float(e.max()))
@@ -358,8 +388,8 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
                     sw = wscale(W)
                     Wd = np.clip(np.rint(W / sw[:, None, None, None]), -127, 127) * sw[:, None, None, None]
                     x = deq(nd.ins[0])
-                    yw = fconv_silu(x, Wd, nd.b, nd.s, nd.p)                      # float, weights as quantized
-                    wq_err.append((np.abs(yw - fconv_silu(x, W, nd.b, nd.s, nd.p)).max() / t.scale, nd.name))
+                    yw = fconv_silu(x, Wd, nd.b, nd.s, nd.p, nd.act, nd.t, nd.px)       # float, weights as quantized
+                    wq_err.append((np.abs(yw - fconv_silu(x, W, nd.b, nd.s, nd.p, nd.act, nd.t, nd.px)).max() / t.scale, nd.name))
                 else:
                     yw = deq(nd.ins[0]) + deq(nd.ins[1])
                 clipped = (yw < lo - t.scale / 2) | (yw > hi + t.scale / 2)
@@ -402,7 +432,7 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
         print(f'head convs (float output): worst |golden - float conv with the same quantized weights| = {head_worst:.3f} s_acc '
               f'(bias rounding gives <= 0.5); head output SQNR vs float, worst {min(head_sq):.1f} dB')
     print('int8 weight quantization alone (accuracy track), worst 3: ' +
-          ', '.join(f'{e:.1f} {nme.split("/")[-3] + "/" + nme.split("/")[-2]}' for e, nme in wq_err[:3]) + ' LSB')
+          ', '.join(f'{e:.1f} {"/".join(nme.split("/")[-3:-1]) or nme}' for e, nme in wq_err[:3]) + ' LSB')
     if sq:
         print(f'model output vs float: SQNR {min(sq):.1f} dB, cosine {min(cs):.5f} (worst over images)')
     print(f'end to end, worst over tensors: {e2e:.2f} LSB (accuracy; drifts with depth)')
@@ -434,9 +464,12 @@ if __name__ == '__main__':
     ap.add_argument('--check', type=int, default=3, help='images for the per-layer check (0: skip)')
     ap.add_argument('--strict', action='store_true')
     ap.add_argument('--wclip', action='store_true', help='MSE-optimal per-channel weight clipping')
+    ap.add_argument('--no-dw', action='store_true', help='densify depthwise convs to block-diagonal (the old behaviour)')
     a = ap.parse_args()
     WCLIP = a.wclip
+    DW = not a.no_dw
     m0 = onnx.load(a.onnx)
+    quant.set_input(m0)
     scales = quant.get_scales(m0, a.cal, a.kmax, a.zp, a.scales)
     mdl, nodes, idx, m = convert(a.onnx, a.until, quant.SIZE, scales, a.act)
     ogx.write(mdl, a.out)

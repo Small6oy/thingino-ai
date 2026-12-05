@@ -77,7 +77,7 @@ check-vadd: vaddtest.mips
 	$(QEMU) -cpu XBurst2-MXU3.1 ./vaddtest.mips $(MODEL) | tail -1
 
 clean:
-	rm -f ogx ogxdec ogxdec.mips ogxmulti ogxmulti.mips test_cpu test_cpu.mips onnaq onnaq.mips mxu3test.mips vrqtest.mips vaddtest.mips vrqbench.mips rqbench.mips oracle/nnaoracle.c oracle/nnaoracle.o
+	rm -f ogx ogxdec ogxdec.mips ogxdec5 ogxdec5.mips ogxmulti ogxmulti.mips test_cpu test_cpu.mips onnaq onnaq.mips mxu3test.mips vrqtest.mips vaddtest.mips vrqbench.mips rqbench.mips oracle/nnaoracle.c oracle/nnaoracle.o
 
 .PHONY: all mips check check-mips check-vrq check-vadd clean
 
@@ -95,6 +95,13 @@ ifeq ($(ORACLE),1)
 ogx: oracle/nnaoracle.o
 endif
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(OGXSRC) -lm
+
+# ogxdec5: the anchor-based (YOLOv5-style, yoloxn) head decode + per-class NMS
+ogxdec5: ogxdec5_main.c ogxdec5.c ogxdec5.h ogxdec.h
+	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ ogxdec5_main.c ogxdec5.c -lm
+
+ogxdec5.mips: ogxdec5_main.c ogxdec5.c ogxdec5.h ogxdec.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -static -o $@ ogxdec5_main.c ogxdec5.c -lm
 
 # ogxdec.mips: the decode on the T41 (a CPU job: no NNA, no rvd stop needed)
 ogxdec.mips: ogxdec_main.c ogxdec.c ogxdec.h

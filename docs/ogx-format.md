@@ -44,7 +44,16 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
   asymmetric, floor; `nna_upsample2`). Slice/Concat/AvgPool/MaxPool/Resize are byte/integer ops: their input and output tensors
   **share one scale and zero point** (the converter unifies them with a union-find over tensors,
   and producers quantize straight to the class scale), so there is no rescale op. act: 0 none, 1 relu, 3 silu, 4 head (float32 output = f32(S + B) * Fl).
-- Conv weights blob: int8 `[ky][kx][oc][ic]`; depthwise (`groups == oc == ic`) `[ky][kx][oc]`.
+- **Conv attr[0] = extra padding at the bottom and right only** (0 = symmetric). The output size is
+  `(H + 2 pad + attr[0] - kh) / stride + 1`; a TF-style SAME conv at stride 2 (ONNX pads `0 0 1 1`) is
+  `pad 0, attr[0] 1`. The converter takes symmetric pads, or top/left <= bottom/right with equal pairs.
+- **Table activations are generic.** act 3 is "the 32-segment table through the fused requant", whatever
+  the function: SiLU (`silu_table.silu_table`), **ReLU with an optional ceiling** (`act_table`, domain
+  `[0, min(t, (255 - zp) s_out)]`, so both kinks sit on the domain edges and the fit is exact) or the
+  **identity** for a conv with no activation (domain = the whole code range of the output). The
+  executor cannot tell them apart and does not need to. `--act lut` only changes SiLU convs.
+- Conv weights blob: int8 `[ky][kx][oc][ic]`; depthwise (`groups == oc`, `ic == 1`) `[ky][kx][oc]`
+  (the executor runs them as the NNA's depthwise mode, the CPU path per channel).
   Symmetric per-output-channel, w in [-127, 127].
 - Requant, in the form the kernels consume (`tools/onna/nnacpu.c`): `B` int32[oc], `Fl` f32[oc],
   and for act 3 the raw `int16[64]` SiLU table (`nna_silu_load` order). S is the NNA's sum of

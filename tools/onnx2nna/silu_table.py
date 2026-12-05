@@ -65,6 +65,24 @@ def silu_table(zmin, zmax_cal, s_out, zp=128, fit=False):
     return dy.astype(np.int16), y.astype(np.int16), zmax
 
 
+def act_table(fn, zmin, zmax, s_out, zp):
+    """A 32-segment table of ANY activation fn over [zmin, zmax] (same format, same kernel as the SiLU one):
+    every segment is the least-squares line over its 1024 t-points. ReLU with a ceiling, a plain
+    linear conv, ... are piecewise linear: put their kinks on the domain edges (zmin = 0 for ReLU, zmax =
+    the ceiling) and the fit is exact up to int16 rounding. Below zmin the table holds fn(zmin), above
+    zmax it saturates at fn(zmax). Returns (dy, y)."""
+    dz = (zmax - zmin) / (NSEG * SEG)
+    tt = np.arange(SEG, dtype=np.float64)
+    yf, dyf = np.empty(NSEG), np.empty(NSEG)
+    for k in range(NSEG):
+        zz = zmin + (k * SEG + tt) * dz
+        vv = np.clip(zp * 128.0 + fn(zz) * 128.0 / s_out, 0.0, 32640.0)
+        slope, icpt = np.polyfit(tt, vv, 1)
+        yf[k], dyf[k] = icpt, slope * SEG
+    y, dy = np.clip(np.rint(yf), -32768, 32767), np.clip(np.rint(dyf), -32768, 32767)
+    return dy.astype(np.int16), y.astype(np.int16)
+
+
 def silu_lut(zmin, s_out, zp=128):
     """The exact-SiLU table for nna_requant_lut: uint8[32769], index t + 1 (t = -1 .. 32767),
     t = rint(f32(S + B) * Fl). z = zmin + t * dz with dz = (zmax - zmin) / 32768, zmax = where q

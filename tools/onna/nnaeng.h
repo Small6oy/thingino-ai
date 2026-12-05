@@ -19,6 +19,7 @@
 struct nna_node {
 	int rec, oc, ic, kh, kw, stride, pad, padval;
 	int stem;
+	int pad_x;		/* extra padding at the bottom and right only (TF-style SAME at stride 2: pad 0, pad_x 1) */
 	int dw;			/* depthwise (one input channel per output channel): wq is [ky][kx][oc] */
 	int8_t *wq;
 };

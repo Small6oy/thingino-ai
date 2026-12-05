@@ -263,8 +263,8 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 		if (o->type == T_CONV) {
 			if (o->nin != 1 || (o->act != A_SILU && o->act != A_HEAD && o->act != A_SILU_LUT))
 				ERR("op %d: conv act %u (M1: SiLU, SiLU LUT, head)", i, o->act);
-			if (o->groups != 1 || !bp[0] || !bp[1] || !bp[2] || ((o->act == A_SILU || o->act == A_SILU_LUT) && !bp[3]))
-				ERR("op %d: groups %u or missing blobs (M1: dense)", i, o->groups);
+			if ((o->groups != 1 && !(o->groups == o->oc && o->ic == 1)) || !bp[0] || !bp[1] || !bp[2] || ((o->act == A_SILU || o->act == A_SILU_LUT) && !bp[3]))
+				ERR("op %d: groups %u or missing blobs (dense or depthwise only)", i, o->groups);
 			if (o->act == A_SILU_LUT && bsz[3] != NNA_SILU_LUT)
 				ERR("op %d: SiLU LUT of %llu bytes, want %d", i, (unsigned long long)bsz[3], NNA_SILU_LUT);
 			if (o->act == A_SILU && bsz[3] != 128)
@@ -280,7 +280,7 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 				ERR("more than %d convs alive in the process (nnaeng's W cache)", NNA_MAXREC);
 			o->nd = (struct nna_node){ .rec = rec, .oc = (int)o->oc, .ic = (int)o->ic, .kh = (int)o->kh,
 						   .kw = (int)o->kw, .stride = (int)o->stride, .pad = (int)o->pad,
-						   .padval = o->padval, .dw = 0, .wq = (int8_t *)(uintptr_t)o->w };
+						   .padval = o->padval, .pad_x = o->attr[0], .dw = o->groups > 1, .wq = (int8_t *)(uintptr_t)o->w };
 			long ns = tpx(&m->t[o->out[0]]) * (long)o->oc;
 
 			if (ns > m->smax)
@@ -309,8 +309,8 @@ const uint8_t *ogx_tensor(const struct ogx *m, int t) { return m->t[t].data; }
 /* the CPU reference: sums of int8 w * uint8 raw code, padding = padval, S[oy][ox][oc] */
 static void conv_cpu(const struct oop *o, const uint8_t *in, int H, int W, int ps, int32_t *S)
 {
-	int OH = (H + 2 * (int)o->pad - (int)o->kh) / (int)o->stride + 1;
-	int OW = (W + 2 * (int)o->pad - (int)o->kw) / (int)o->stride + 1;
+	int OH = (H + 2 * (int)o->pad + o->attr[0] - (int)o->kh) / (int)o->stride + 1;
+	int OW = (W + 2 * (int)o->pad + o->attr[0] - (int)o->kw) / (int)o->stride + 1;
 
 	for (int oy = 0; oy < OH; oy++)
 		for (int ox = 0; ox < OW; ox++) {
@@ -323,6 +323,15 @@ static void conv_cpu(const struct oop *o, const uint8_t *in, int H, int W, int p
 					int ix = ox * (int)o->stride + (int)kx - (int)o->pad;
 					const int8_t *wr = (const int8_t *)o->w + ((long)ky * o->kw + kx) * o->oc * o->ic;
 
+					if (o->groups > 1) {	/* depthwise: w [ky][kx][oc] */
+						for (uint32_t c = 0; c < o->oc; c++) {
+							int px = iy < 0 || iy >= H || ix < 0 || ix >= W ?
+								 o->padval : in[((long)iy * W + ix) * ps + (int)c];
+
+							acc[c] += wr[c] * px;
+						}
+						continue;
+					}
 					for (uint32_t c = 0; c < o->oc; c++) {
 						int32_t s = 0;
 
@@ -427,8 +436,8 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	struct oop *o = &m->op[i];
 	struct otensor *x = &m->t[o->in[0]], *y = &m->t[o->out[0]];
 	int H = dimh(x), W = dimw(x), C = dimc(x);
-	int OH = (H + 2 * (int)o->pad - (int)o->kh) / (int)o->stride + 1;
-	int OW = (W + 2 * (int)o->pad - (int)o->kw) / (int)o->stride + 1;
+	int OH = (H + 2 * (int)o->pad + o->attr[0] - (int)o->kh) / (int)o->stride + 1;
+	int OW = (W + 2 * (int)o->pad + o->attr[0] - (int)o->kw) / (int)o->stride + 1;
 	long npx = (long)OH * OW, want = npx * (long)o->oc * (o->act == A_HEAD ? 4 : 1);
 	int oh, ow;
 	struct nna_rq rq;
@@ -436,7 +445,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	if (y->dtype != (o->act == A_HEAD ? 3 : 0))
 		BAD("conv output dtype %d for act %u", y->dtype, o->act);
 
-	if (C != (int)o->ic || want != y->bytes || OH != dimh(y) || OW != dimw(y))
+	if (C != (o->groups > 1 ? (int)o->oc : (int)o->ic) || want != y->bytes || OH != dimh(y) || OW != dimw(y))
 		BAD("conv shape: C %d vs ic %u, out %dx%d vs %dx%d, %ld vs %ld bytes", C, o->ic, OH, OW, dimh(y), dimw(y),
 		    want, y->bytes);
 	if (be && !fused_rq(m, o, be, y, &rq)) {

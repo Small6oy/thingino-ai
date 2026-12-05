@@ -550,7 +550,7 @@ int nna_conv(const struct nna_be *be, const uint8_t *in, int H, int W, int C, in
 	     const struct nna_node *nd, int32_t *S, const struct nna_rq *rq, int *oh, int *ow)
 {
 	int st = nd->stride, pd = nd->pad, kh = nd->kh, kw = nd->kw;
-	int OH = (H + 2 * pd - kh) / st + 1, OW = (W + 2 * pd - kw) / st + 1;
+	int OH = (H + 2 * pd + nd->pad_x - kh) / st + 1, OW = (W + 2 * pd + nd->pad_x - kw) / st + 1;
 	int P = (C + 31) / 32, ntaps = kh * kw, pitch, plsz;
 	unsigned taps = 0;
 	uint8_t pair[64] __attribute__((aligned(64)));
