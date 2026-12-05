@@ -125,7 +125,7 @@ def fusions(m, prod, cons, init_arr):
         mu = [x for x in c if x.op_type == 'Mul']
         if len(c) == 2 and len(sg) == 1 and len(mu) == 1 and set(mu[0].input) == {n.output[0], sg[0].output[0]}:
             res[mu[0].output[0]] = Fusion('silu', n, mu[0].output[0], {id(n), id(sg[0]), id(mu[0])})
-        elif len(c) == 1 and c[0].op_type == 'Sigmoid':
+        elif len(c) == 1 and c[0].op_type == 'Sigmoid' and c[0].output[0] not in {o.name for o in m.graph.output}:
             res[c[0].output[0]] = Fusion('sigmoid', n, c[0].output[0], {id(n), id(c[0])})
         elif len(c) == 1 and c[0].op_type == 'Clip' and clip_bounds(c[0], init_arr) is not None and clip_bounds(c[0], init_arr)[0] == 0.0:
             res[c[0].output[0]] = Fusion('relu', n, c[0].output[0], {id(n), id(c[0])}, t=clip_bounds(c[0], init_arr)[1])   # ReLU6
@@ -180,7 +180,7 @@ def body_and_classes(m, until=None):
     init_arr = {i.name: numpy_helper.to_array(i) for i in g.initializer}
     fus = fusions(m, prod, cons, init_arr)
     outs = {o.name for o in g.output}
-    silu_out = {t: f.conv for t, f in fus.items() if f.kind in ('silu', 'sigmoid')}   # (pre-activation range wanted)
+    silu_out = {t: f.conv for t, f in fus.items() if f.kind == 'silu'}
     silu_nodes = set().union(*[f.ids for f in fus.values() if f.kind == 'silu'], set())
     act_out = {t: f for t, f in fus.items() if f.kind in ('silu', 'relu')}
     def after_softmax(t, depth=0):

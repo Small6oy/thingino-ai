@@ -75,6 +75,11 @@ def densify(W, groups):
     return D
 
 
+def bias_of(n, init):
+    """a Conv's bias, zeros when it has none"""
+    return init[n.input[2]] if len(n.input) > 2 else np.zeros(init[n.input[1]].shape[0], np.float32)
+
+
 def attrs(n):
     return {a.name: onnx.helper.get_attribute_value(a) for a in n.attribute}
 
@@ -85,23 +90,16 @@ SUPPORTED = ('Conv', 'Slice', 'Concat', 'Add', 'MaxPool', 'Resize', 'ConvTranspo
 
 
 def normalize(m):
-    """Graph rewrites before anything else: fold an inference BatchNormalization into the Conv that feeds it (that
-    Conv's only consumer, constant parameters) and give bias-less Convs a zero bias. Returns `m` itself when
+    """Graph rewrite before anything else: fold an inference BatchNormalization into the Conv that feeds it (that
+    Conv's only consumer, constant parameters). Returns `m` itself when
     nothing changes (so existing scale files keep their key); a BatchNormalization that cannot be folded stays
     and is refused by name."""
-    if not any(n.op_type == 'BatchNormalization' for n in m.graph.node) and \
-            not any(n.op_type == 'Conv' and len(n.input) < 3 for n in m.graph.node):
+    if not any(n.op_type == 'BatchNormalization' for n in m.graph.node):
         return m
     m2 = onnx.ModelProto()
     m2.CopyFrom(m)
     ini = {i.name: i for i in m2.graph.initializer}
     arr = lambda t: numpy_helper.to_array(ini[t]).astype(np.float64)
-    for c in m2.graph.node:
-        if c.op_type == 'Conv' and len(c.input) < 3 and c.input[1] in ini:
-            nm = (c.name or c.output[0]) + '_zero_bias'
-            ini[nm] = numpy_helper.from_array(np.zeros(arr(c.input[1]).shape[0], np.float32), nm)
-            m2.graph.initializer.append(ini[nm])
-            c.input.append(nm)
     prod = {o: n for n in m2.graph.node for o in n.output}
     ncons = {}
     for n in m2.graph.node:
@@ -111,11 +109,16 @@ def normalize(m):
     for bn in [n for n in m2.graph.node if n.op_type == 'BatchNormalization']:
         c = prod.get(bn.input[0])
         if len(bn.output) != 1 or any(i not in ini for i in bn.input[1:5]) or c is None or c.op_type != 'Conv' or \
-                len(c.input) < 3 or c.input[1] not in ini or ncons[c.output[0]] != 1 or c.output[0] in outs:
+                c.input[1] not in ini or ncons[c.output[0]] != 1 or c.output[0] in outs:
             continue                                    # stays, and is refused by name
         g, be, mu, var = (arr(t) for t in bn.input[1:5])
         eps = next((onnx.helper.get_attribute_value(a) for a in bn.attribute if a.name == 'epsilon'), 1e-5)
         k = g / np.sqrt(var + eps)
+        if len(c.input) < 3:                            # bias-less Conv: it gets one from the BN shift
+            nm = (c.name or c.output[0]) + '_bn_bias'
+            ini[nm] = numpy_helper.from_array(np.zeros(arr(c.input[1]).shape[0], np.float32), nm)
+            m2.graph.initializer.append(ini[nm])
+            c.input.append(nm)
         for nm, v in ((c.input[1], arr(c.input[1]) * k.reshape(-1, 1, 1, 1)), (c.input[2], (arr(c.input[2]) - mu) * k + be)):
             ini[nm].CopyFrom(numpy_helper.from_array(v.astype(np.float32), nm))
         c.output[0] = bn.output[0]
@@ -146,7 +149,8 @@ def check_ops(m, until=None):
             stack += list(prod[t].input)
     for n in m.graph.node:
         if id(n) in need and n.op_type not in SUPPORTED and id(n) not in fused:
-            why = {'BatchNormalization': 'it does not follow a Conv it can fold into',
+            why = {'Relu': 'only fused right after a Conv', 'Sigmoid': 'only fused right after a Conv (and not as a model output)',
+                   'Mul': 'only as SiLU (x * Sigmoid(x)) right after a Conv', 'BatchNormalization': 'it does not follow a Conv it can fold into',
                    'Clip': 'only Clip(0, t) right after a Conv (ReLU6) is supported'}.get(n.op_type, 'no such op in the OGX op set')
             raise SystemExit(f"unsupported op {n.op_type} (node '{n.name or n.output[0]}'): {why}\n"
                              f"supported: {', '.join(SUPPORTED)}; fused into a Conv: Relu, Clip(0,t), Sigmoid, SiLU (Sigmoid+Mul); folded: BatchNormalization")
@@ -184,13 +188,13 @@ def build(m, until):
                         nodes.append(N('unsupported', [n.input[0]], n.output[0], name=f'{n.name} (conv without SiLU: decode)'))
                     else:           # a raw head conv: float output (A_HEAD), grouped ones densified
                         nodes.append(N('head', [n.input[0]], n.output[0], w=densify(init[n.input[1]], grp),
-                                       b=init[n.input[2]], s=a['strides'][0], p=a['pads'][0], px=a['pads'][2] - a['pads'][0], name=n.name))
+                                       b=bias_of(n, init), s=a['strides'][0], p=a['pads'][0], px=a['pads'][2] - a['pads'][0], name=n.name))
                     continue
                 if not (dense_ok and a['strides'][0] == a['strides'][1] and a['kernel_shape'][0] == a['kernel_shape'][1]):
                     nodes.append(N('unsupported', [n.input[0]], f.out, name=f'{n.name} (dilation/asym pad)'))
                     continue
                 nodes.append(N('conv', [n.input[0]], f.out, pre=n.output[0], w=densify(init[n.input[1]], grp),
-                               b=init[n.input[2]], s=a['strides'][0], p=a['pads'][0], px=a['pads'][2] - a['pads'][0], name=n.name, act=f.kind, t=f.t,
+                               b=bias_of(n, init), s=a['strides'][0], p=a['pads'][0], px=a['pads'][2] - a['pads'][0], name=n.name, act=f.kind, t=f.t,
                                dw=DW and grp > 1 and init[n.input[1]].shape[1] == 1 and init[n.input[1]].shape[0] == grp))
             elif n.op_type == 'Slice':
                 ax = init[n.input[3]].tolist()
@@ -348,11 +352,13 @@ def convert(path, until, size, scales, act='pwl'):
                 dy, y = st.act_table(lambda z: np.maximum(z, 0.0), zmin, zmax, s_out, zp_out)
                 tab, a_ = st.pack_table(dy, y), ogx.A_SILU
             elif n.act == 'sigmoid':    # plain Sigmoid: 32-segment fit over [ZMIN, -ZMIN] (saturates outside, error < 4e-4)
-                zmin, zmax = ZMIN, -ZMIN
-                if n.out in info['pre']:    # tighter domain = finer segments: the calibrated pre-activation range + a margin
-                    lo, hi = info['pre'][n.out]
-                    mg = 0.5 * (hi - lo) + 0.5
-                    zmin, zmax = max(ZMIN, lo - mg), min(-ZMIN, hi + mg)
+                # the domain where the output code is not saturated (data-free, like ReLU's): below zmin the table holds
+                # code zp (sigmoid(zmin) < half a code), above zmax code 255, so out-of-calibration inputs stay exact
+                lg = lambda q: np.log(q / (1.0 - q))
+                zmin = max(ZMIN, lg(0.5 * s_out)) if zp_out == 0 else ZMIN
+                qhi = (255 - zp_out - 0.5) * s_out
+                zmax = min(-ZMIN, lg(qhi)) if qhi < 1.0 else -ZMIN
+                assert zmax > zmin, f'{n.name}: empty sigmoid range'
                 dy, y = st.act_table(lambda z: 1.0 / (1.0 + np.exp(-z)), zmin, zmax, s_out, zp_out)
                 tab, a_ = st.pack_table(dy, y), ogx.A_SILU
             elif n.act == 'lin':    # no activation: the identity over the whole code range

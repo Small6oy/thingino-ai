@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Op-coverage test on synthetic one-feature graphs (no model download): synth_test.py caldir evaldir ogx_binary
   positive: ReLU6 (Clip as attributes, opset 10, and as inputs, opset 13), Sigmoid, BatchNormalization folded into its Conv,
-            a bias-less Conv: convert --strict (golden vs float per layer), C -e cpu == golden, head SQNR vs float >= 15 dB
+            a bias-less Conv (alone and under BatchNorm): convert --strict (golden vs float per layer), C -e cpu == golden, head SQNR vs float >= 15 dB
   negative: an op outside the set (Gather, LSTM, Reshape, Transpose, Pad), a BatchNormalization with nothing to fold into,
             Clip(-1, 1): convert must exit non-zero and NAME the op (#2367: "reports the first unsupported op and exits non-zero")"""
 import os, re, subprocess, sys, tempfile
@@ -28,12 +28,12 @@ def conv(i, o, ic, oc, k=3, s=1, bias=True, inits=None):
                        pads=[p] * 4, dilations=[1, 1], group=1)
 
 
-def model(mid, opset, extra_inits=()):
+def model(mid, opset, extra_inits=(), nobias=()):
     """input -> conv1 -> mid(conv1 out) -> conv2 -> conv3 head; `mid` = (nodes, out name, inits) placed after conv1"""
     inits = list(extra_inits)
-    nodes = [conv('x', 'c1', 3, 16, inits=inits)]
+    nodes = [conv('x', 'c1', 3, 16, bias='c1' not in nobias, inits=inits)]
     mnodes, last = mid(inits)
-    nodes += mnodes + [conv(last, 'c2', 16, 16, s=2, inits=inits), conv('c2', 'c3', 16, 8, k=1, inits=inits)]
+    nodes += mnodes + [conv(last, 'c2', 16, 16, s=2, bias='c2' not in nobias, inits=inits), conv('c2', 'c3', 16, 8, k=1, inits=inits)]
     g = h.make_graph(nodes, 'g', [h.make_tensor_value_info('x', T.FLOAT, [1, 3, SZ, SZ])],
                      [h.make_tensor_value_info('c3', T.FLOAT, [1, 8, SZ // 2, SZ // 2])], inits)
     m = h.make_model(g, opset_imports=[h.make_opsetid('', opset)])
@@ -114,6 +114,8 @@ positive('sigmoid', model(one('Sigmoid'), 13))
 positive('relu', model(one('Relu'), 13))
 positive('batchnorm_relu6', model(lambda i: ([bn(i), h.make_node('Clip', ['bn1', 'lo', 'hi'], ['a1'], name='clip1')], 'a1'), 13,
                                   [nh.from_array(np.float32(0), 'lo'), nh.from_array(np.float32(6), 'hi')]))
+positive('conv_without_bias', model(one('Relu'), 13, nobias=('c1', 'c2')))
+positive('batchnorm_on_biasless_conv', model(lambda i: ([bn(i), h.make_node('Relu', ['bn1'], ['a1'], name='relu1')], 'a1'), 13, nobias=('c1',)))
 print('negative')
 negative('gather', model(lambda i: (i.append(nh.from_array(np.array([0, 1, 2, 3], np.int64), 'ix')) or
                                     [h.make_node('Gather', ['c1', 'ix'], ['a1'], axis=1, name='gather1')], 'a1'), 13), 'Gather')
@@ -124,6 +126,17 @@ negative('pad', model(lambda i: (i.append(nh.from_array(np.array([0, 0, 1, 1, 0,
                                  [h.make_node('Pad', ['c1', 'pads'], ['a1'], name='pad1')], 'a1'), 13), 'Pad')
 negative('clip_symmetric', model(clip_in(-1.0, 1.0), 13), 'Clip')
 negative('batchnorm_alone', model(lambda i: ([bn(i), h.make_node('Add', ['bn1', 'c1'], ['a1'], name='add1')], 'a1'), 13), 'BatchNormalization')
+def sig_out():       # Conv -> Sigmoid as the model output (YOLOX/YOLOv5 score heads): refused by name, not a crash or an empty model
+    inits = []
+    nodes = [conv('x', 'c1', 3, 8, inits=inits), h.make_node('Sigmoid', ['c1'], ['s1'], name='sigmoid_out')]
+    g = h.make_graph(nodes, 'g', [h.make_tensor_value_info('x', T.FLOAT, [1, 3, SZ, SZ])],
+                     [h.make_tensor_value_info('s1', T.FLOAT, [1, 8, SZ, SZ])], inits)
+    m = h.make_model(g, opset_imports=[h.make_opsetid('', 13)])
+    m.ir_version = 8
+    return m
+
+
+negative('sigmoid_model_output', sig_out(), 'Sigmoid')
 negative('tanh', model(lambda i: ([h.make_node('Tanh', ['c1'], ['a1'], name='tanh1')], 'a1'), 13), 'Tanh')
 print('SYNTH FAILED: ' + ', '.join(fails) if fails else 'synth_test ok')
 sys.exit(1 if fails else 0)

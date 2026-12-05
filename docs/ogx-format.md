@@ -84,7 +84,7 @@ requested outputs need. Every row below is exercised by `tools/onnx2nna/synth_te
 | Upsample/Resize | nearest x2 only (also ConvTranspose 2x2/2 all-ones) |
 | SiLU, ReLU | yes, fused into the producing Conv (table activation) |
 | ReLU6 | yes: `Clip(0, t)` right after a Conv, attributes (opset < 11) or constant inputs, = ReLU with ceiling t |
-| Sigmoid | yes, fused after a Conv (32-segment fit over the calibrated pre-activation range + margin, within [-8, 8]) |
-| BatchNorm | folded into the Conv that feeds it (its only consumer); otherwise refused by name |
+| Sigmoid | yes, fused after a Conv, not as a model output (32-segment fit over the domain where the output code is not saturated, within [-8, 8]) |
+| BatchNorm | folded into the Conv that feeds it (its only consumer, bias-less Convs too); otherwise refused by name |
 | Pad, Reshape, Transpose | **not yet** (need executor ops; refused by name). Pad before a Conv could fold into its padding |
 | Gather, LSTM/GRU, attention, dynamic shapes, any other op | refused by name (non-goals in #2367) |
