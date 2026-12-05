@@ -22,6 +22,14 @@ SCALES=${SCALES:-$W/scales.json}
 echo "== 1. silu_table, silu_cmp"
 python3 -I "$HERE/silu_table.py" | tail -n 1
 python3 -I "$HERE/silu_cmp.py" "$W" | tail -n 1
+echo "== converter determinism (#2367: same inputs -> byte-identical blob; second run recalibrates from scratch)"
+U1=$(echo "$CUTS" | cut -d' ' -f1)
+python3 "$HERE/convert.py" "$ONNX" "$W/d1.ogx" --until $(echo "$U1" | tr "+" " ") --cal "$CAL" --eval "$EVAL" --scales "$W/d1.json" --act $ACT >/dev/null
+PYTHONHASHSEED=12345 python3 "$HERE/convert.py" "$ONNX" "$W/d2.ogx" --until $(echo "$U1" | tr "+" " ") --cal "$CAL" --eval "$EVAL" --scales "$W/d2.json" --act $ACT >/dev/null
+cmp "$W/d1.ogx" "$W/d2.ogx" || { echo "converter is NOT deterministic (blob)"; exit 1; }
+cmp "$W/d1.json" "$W/d2.json" || { echo "calibration is NOT deterministic (scales)"; exit 1; }
+echo "deterministic: $(sha256sum < "$W/d1.ogx" | cut -c1-16) (blob and scales)"
+rm -f "$W"/d1.* "$W"/d2.*
 echo "== build ogx (plain CPU build, as ogx.mips; then with the oracle)"
 make -s -B -C "$ONNA" ogx ogxmulti
 make -s -B -C "$ONNA" ORACLE=1 QEMU_NNA_C="$QNNA" ogx

@@ -78,7 +78,8 @@ def get_scales(m, cal_dirs, kmax, zpmode, path=None):
                        table={t: list(v) for t, v in table.items()},
                        pre={t: list(v) for t, v in info['pre'].items()},
                        cls={c: list(v) for c, v in info['cls'].items()},
-                       members={c: [list(x) for x in v] for c, v in info['members'].items()}), open(path, 'w'))
+                       members={c: [list(x) for x in v] for c, v in info['members'].items()}),
+                  open(path, 'w'), sort_keys=True)   # canonical: the file is byte-stable (#2367 determinism)
     return table, info
 
 
