@@ -545,7 +545,7 @@ if __name__ == '__main__':
     ap.add_argument('onnx'), ap.add_argument('out')
     ap.add_argument('--until', nargs='+', help='convert only what these tensors need, each a model output (scales are still from the whole body)')
     ap.add_argument('--cal', nargs='+', required=True, help='dirs of *.jpg: calibration images')
-    ap.add_argument('--eval', nargs='+', required=True, help='dirs of *.jpg: images for the per-layer checks')
+    ap.add_argument('--eval', nargs='+', help='dirs of *.jpg: images for the per-layer checks (needed unless --check 0)')
     ap.add_argument('--scales', help='scale table file: read if present, else calibrated and written (shared with evalsim.py)')
     ap.add_argument('--kmax', type=int, default=5, help='class hi = k-th largest per-image max (quant.py)')
     ap.add_argument('--zp', default='fit', choices=['fit', '128'])
@@ -555,6 +555,8 @@ if __name__ == '__main__':
     ap.add_argument('--wclip', action='store_true', help='MSE-optimal per-channel weight clipping')
     ap.add_argument('--no-dw', action='store_true', help='densify depthwise convs to block-diagonal (the old behaviour)')
     a = ap.parse_args()
+    if a.check and not a.eval:
+        ap.error('--eval is needed for the per-layer check (or pass --check 0)')
     WCLIP = a.wclip
     DW = not a.no_dw
     m0 = load_model(a.onnx)

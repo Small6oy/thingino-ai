@@ -26,6 +26,17 @@ for E in cpu oracle; do
 done
 "$ONNA/nntest" "$W/img.rgb" "$W/y.ogx" 2>&1 | tail -n 1 | grep -q "nntest ok" || { echo "nntest FAILED"; exit 1; }
 echo "nntest ok (yoloxn)"
+# the model package (#2367 layout): build, then verify = SHA256SUMS, byte-identical rebuild from source/ + convert.json, golden through nn_load
+LICENSE_FILE=${LICENSE_FILE:-/usr/share/common-licenses/Apache-2.0}
+make -s -C "$ONNA" nntest
+python3 "$HERE/mkpackage.py" build --onnx "$ONNX" --conf "$CONF" --cal "$CAL" --eval "$EVAL" --license "$LICENSE_FILE" --out "$W/pkg" | tail -n 1
+python3 "$HERE/mkpackage.py" verify "$W/pkg" --cal "$CAL" --nntest "$ONNA/nntest" | tail -n 1
+# a tampered blob must be caught, even with SHA256SUMS regenerated to match (the rebuild comparison)
+cp -r "$W/pkg" "$W/pkg2"
+printf '\001' | dd of="$W/pkg2/targets/ogx/model.ogx" bs=1 seek=100000 conv=notrunc 2>/dev/null
+(cd "$W/pkg2" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS)
+if python3 "$HERE/mkpackage.py" verify "$W/pkg2" --cal "$CAL" --nntest "$ONNA/nntest" >/dev/null 2>&1; then echo "tampered package passed verify"; exit 1; fi
+echo "tampered package refused"
 make -s -C "$ONNA" ogxdec5
 python3 "$HERE/dec5_test.py" "$ONNX" "$CONF" "$EVAL" "$ONNA/ogxdec5" 20 | tail -n 2
 rm -rf "$W"

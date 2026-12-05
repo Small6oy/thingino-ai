@@ -1,6 +1,6 @@
 /*
  * nntest: conformance test of the nn_* API (nn.h) over the OGX executor.
- *   nntest [-e cpu|oracle|nna] input.raw model.ogx [model2.ogx]
+ *   nntest [-e cpu|oracle|nna] [-F] [-G golden_prefix] input.raw model.ogx [model2.ogx]
  * Checks: tensor descriptions, outputs == driving ogx.h directly (order and bytes), bad arguments and a truncated blob fail
  * cleanly, two models interleaved, 12 load/run/free cycles. Exit 0 = all passed.
  *
@@ -176,11 +176,17 @@ int main(int argc, char **argv)
 	if (argc > 2 && !strcmp(argv[1], "-e"))
 		eng = argv[2], ai = 3;
 	int fuzz = 0;
+	const char *gold = NULL;
 
-	if (ai < argc && !strcmp(argv[ai], "-F"))
-		fuzz = 1, ai++;
+	for (; ai < argc && argv[ai][0] == '-'; ai++)
+		if (!strcmp(argv[ai], "-F"))
+			fuzz = 1;
+		else if (!strcmp(argv[ai], "-G") && ai + 1 < argc)
+			gold = argv[++ai];
+		else
+			break;
 	if (argc - ai < 2 || argc - ai > 3 || nn_engine_open(eng)) {
-		fprintf(stderr, "usage: nntest [-e engine] [-F] input.raw model.ogx [model2.ogx]   (-F: corrupted-blob fuzz, use a sanitizer build)\n");
+		fprintf(stderr, "usage: nntest [-e engine] [-F] [-G golden_prefix] input.raw model.ogx [model2.ogx]   (-F: corrupted-blob fuzz, use a sanitizer build; -G p: model 0\'s output k must equal the file p.k)\n");
 		return 2;
 	}
 	bp = (struct nna_be *)nn_engine_backend();
@@ -212,6 +218,21 @@ int main(int argc, char **argv)
 		CHECK(!run_nn(h[i], img, ref[i], &nref[i], sz), "nn_run");
 		CHECK(same_as_ogx(blob[i], bn[i], img, bp, ref[i], nref[i]) == 0, "model %d: nn_run outputs differ from ogx_run", i);
 		printf("model %d: %d output(s), input %zu bytes\n", i, nref[i], in.bytes);
+	}
+	if (gold) {
+		struct nn_tensor gt[16];
+
+		nn_outputs(h[0], gt, 16);
+		for (int k = 0; k < nref[0]; k++) {
+			char f[1024];
+			long gn;
+			uint8_t *g;
+
+			snprintf(f, sizeof(f), "%s.%d", gold, k);
+			g = slurp(f, &gn);
+			CHECK(gn == (long)gt[k].bytes && !memcmp(g, ref[0][k], (size_t)gn), "golden %s differs (%ld vs %zu bytes)", f, gn, gt[k].bytes);
+			free(g);
+		}
 	}
 	/* bad arguments and bad blobs fail cleanly (a message on stderr, no crash) */
 	{
