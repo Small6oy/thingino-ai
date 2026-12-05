@@ -27,10 +27,15 @@ done
 # the opt-in QSUM mode (act 6: the NNA'"'"'s integer requant for ReLU / linear convs): same scales, C cpu / mxu2-ref / oracle == golden
 echo "== yoloxn --qsum"
 python3 "$HERE/convert.py" "$ONNX" "$W/yq.ogx" --cal "$CAL" --eval "$EVAL" --scales "$W/s.json" --check 2 --strict --qsum | grep -E "qsum:|worst conv|head convs"
+PYTHONHASHSEED=12345 python3 "$HERE/convert.py" "$ONNX" "$W/yq2.ogx" --cal "$CAL" --eval "$EVAL" --scales "$W/sq2.json" --qsum >/dev/null
+cmp "$W/yq.ogx" "$W/yq2.ogx" || { echo "yoloxn --qsum is NOT deterministic (blob, recalibrated)"; exit 1; }
+cmp "$W/s.json" "$W/sq2.json" || { echo "yoloxn --qsum scales are NOT deterministic"; exit 1; }
+echo "qsum deterministic: $(sha256sum < "$W/yq.ogx" | cut -c1-16)"
 for E in cpu mxu2-ref oracle; do
 	python3 -I "$HERE/ogx_cmp.py" -e $E "$W/yq.ogx" "$ONNA/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
 done
 "$ONNA/nntest" -e cpu "$W/img.rgb" "$W/yq.ogx" 2>&1 | tail -n 1 | grep -q "nntest ok" || { echo "nntest qsum FAILED"; exit 1; }
+if [ -n "${FULL:-}" ]; then "$ONNA/nntest" -e cpu -F "$W/img.rgb" "$W/yq.ogx" 2>&1 | grep -E "fuzz:|no crash" | head -n 1; fi
 for E in cpu mxu2-ref; do
 	"$ONNA/nntest" -e $E "$W/img.rgb" "$W/y.ogx" 2>&1 | tail -n 1 | grep -q "nntest ok" || { echo "nntest $E FAILED"; exit 1; }
 done
