@@ -43,7 +43,7 @@ typedef struct IngenicNnaState {
 	uint32_t reg[INGENIC_NNA_REGS];
 	uint16_t wfcw[16];
 	uint32_t wfcw_ptr, wr_w, bt_w, wr_r, wr_base;
-	uint32_t port_line[2], port_half[2], port_slot[2], fline;
+	uint32_t port_line[2], port_half[2], port_phase[2], port_slot[2], fline;
 	int64_t sums[8 * 32], ocb[8 * 32];
 	int32_t bt[64];
 	bool bt_valid;
