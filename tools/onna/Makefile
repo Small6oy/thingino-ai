@@ -77,7 +77,7 @@ check-vadd: vaddtest.mips
 	$(QEMU) -cpu XBurst2-MXU3.1 ./vaddtest.mips $(MODEL) | tail -1
 
 clean:
-	rm -f nntest nntest-asan nntest.mips ogx ogxdec ogxdec.mips ogxdec5 ogxdec5.mips ogxmulti ogxmulti.mips test_cpu test_cpu.mips onnaq onnaq.mips mxu3test.mips vrqtest.mips vaddtest.mips vrqbench.mips rqbench.mips oracle/nnaoracle.c oracle/nnaoracle.o
+	rm -f pipeline pipeline.mips nntest nntest-asan nntest.mips ogx ogxdec ogxdec.mips ogxdec5 ogxdec5.mips ogxmulti ogxmulti.mips test_cpu test_cpu.mips onnaq onnaq.mips mxu3test.mips vrqtest.mips vaddtest.mips vrqbench.mips rqbench.mips oracle/nnaoracle.c oracle/nnaoracle.o
 
 .PHONY: all mips check check-mips check-vrq check-vadd clean
 
@@ -113,6 +113,14 @@ nntest-asan: nntest.c ogx.c nn.c nnaeng.c nnacpu.c nn.h ogx.h nnacpu.h nnaeng.h
 
 nntest.mips: nntest.c ogx.c nn.c nn.h nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
 	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ nntest.c ogx.c nn.c nnaeng.c nnacpu.c be_mxu3.c -pthread -lm
+
+# pipeline: preprocess (ojzdl_resize_nv12) + nn_run + decode in one process, timed per stage (host or MIPS)
+PLSRC = pipeline.c ogx.c nn.c nnaeng.c nnacpu.c ogxdec5.c ../ojzdl/ojzdl_resize.c
+pipeline: $(PLSRC) nn.h ogx.h ogxdec5.h
+	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(PLSRC) -pthread -lm
+
+pipeline.mips: $(PLSRC) be_mxu3.c nn.h ogx.h ogxdec5.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -DOJZDL_MXU3 -static -o $@ $(PLSRC) be_mxu3.c -pthread -lm
 
 # ogxdec5: the anchor-based (YOLOv5-style, yoloxn) head decode + per-class NMS
 ogxdec5: ogxdec5_main.c ogxdec5.c ogxdec5.h ogxdec.h

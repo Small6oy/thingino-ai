@@ -3,21 +3,33 @@
 # SPDX-License-Identifier: MIT
 """What does the camera's preprocessing (NV12 640x360 -> RGB 416x320 stretch through ojzdl_resize_nv12: BT.601 full range, jzdl bilinear)
 cost the FLOAT yoloxn, compared with the PIL path every accuracy number in docs/ogx-t31.md used?
-  prep_cmp.py model.onnx model.conf imgdir nv12cvt_binary [N]
+  prep_cmp.py model.onnx model.conf imgdir nv12cvt_binary [N] [--ogx model.ogx ogx_binary] [--dump out.pkl]
 Each image is squash-resized to 640x360, converted to NV12 (BT.601 full range, 2x2 chroma average, the inverse of the camera's decode), then
   A  PIL BILINEAR from the original straight to 416x320 (the reference used so far)
   B  NV12 -> ojzdl_resize_nv12 (what rvd would feed)
   C  PIL BILINEAR from the 640x360 RGB (B without the NV12 round trip and the jzdl filter)
-Float model on each; agreement of B and C with A, as in evalsim (same matching)."""
+Float model on each; agreement of B and C with A, as in evalsim (same matching). With --ogx the integer model also runs on A and on B,
+and --dump writes a pickle for yolox_ap.py (labelled AP50 on COCO ground truth): float(A), float(B), OGX(A), OGX(B)."""
 import os, subprocess, sys, tempfile
 import numpy as np
 import onnx, onnxruntime as ort
 from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import evalsim, quant, yolox_dec as yd
+import evalsim, ogx, quant, yolox_dec as yd
 
-model, conf, imgdir, cvt = sys.argv[1:5]
-N = int(sys.argv[5]) if len(sys.argv) > 5 else 200
+args = sys.argv[1:]
+ogx_pair = dump_to = None
+for flag in ('--ogx', '--dump'):
+    if flag in args:
+        i = args.index(flag)
+        if flag == '--ogx':
+            ogx_pair = args[i + 1:i + 3]
+            del args[i:i + 3]
+        else:
+            dump_to = args[i + 1]
+            del args[i:i + 2]
+model, conf, imgdir, cvt = args[:4]
+N = int(args[4]) if len(args) > 4 else 200
 cf = yd.read_conf(conf)
 W, H = (int(v) for v in cf['input'].split('x'))
 nc = int(cf['num_classes'])
@@ -44,7 +56,23 @@ def to_nv12(rgb):
 
 
 files = sorted(f for f in os.listdir(imgdir) if f.endswith('.jpg'))[:N]
-A, B, C = [], [], []
+A, B, C, RA, RB = [], [], [], [], []
+if ogx_pair:
+    mdl = ogx.read(ogx_pair[0])
+    order = sorted([i for i, t in enumerate(mdl.tensors) if t.flags & 2], key=lambda i: -mdl.tensors[i].dims[1])
+
+
+def detect_ogx(im, w):
+    im.tofile(f'{w}/i.rgb')
+    r = subprocess.run([ogx_pair[1], '-e', 'cpu', ogx_pair[0], f'{w}/i.rgb', f'{w}/o'], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-300:]
+    hs = []
+    for i in order:
+        hs.append(np.fromfile(f'{w}/o.{i}', '<f4').reshape(mdl.tensors[i].dims[1:]))
+        os.unlink(f'{w}/o.{i}')
+    return yd.decode(hs, (8, 16, 32), anchors, W, H, nc)
+
+
 with tempfile.TemporaryDirectory() as w:
     for i, f in enumerate(files):
         im = Image.open(os.path.join(imgdir, f)).convert('RGB')
@@ -55,7 +83,11 @@ with tempfile.TemporaryDirectory() as w:
         C.append(detect(np.asarray(big.resize((W, H), Image.BILINEAR))))
         to_nv12(np.asarray(big)).tofile(f'{w}/f.nv12')
         subprocess.run([cvt, '640', '360', str(W), str(H), f'{w}/f.nv12', f'{w}/f.rgb'], check=True)
-        B.append(detect(np.fromfile(f'{w}/f.rgb', np.uint8).reshape(H, W, 3)))
+        imB = np.fromfile(f'{w}/f.rgb', np.uint8).reshape(H, W, 3)
+        B.append(detect(imB))
+        if ogx_pair:
+            RA.append(detect_ogx(np.asarray(im.resize((W, H), Image.BILINEAR)), w))
+            RB.append(detect_ogx(imB, w))
 print(f'{len(files)} images; float yoloxn, detections of B (NV12 + ojzdl_resize_nv12) and C (PIL from 640x360) against A (PIL from the original):')
 for t in (0.2, 0.3, 0.4, 0.5, 0.6):
     row = f'  t={t}:'
@@ -63,3 +95,14 @@ for t in (0.2, 0.3, 0.4, 0.5, 0.6):
         r = evalsim.agreement([evalsim.at(f, t) for f in A], [evalsim.at(x, t) for x in X])
         row += f' {name} recall {100 * r["recall"]:5.1f}% newFP/img {r["new_fp_per_img"]:.3f} dscore {r["drift_signed"]:+.4f} |'
     print(row + f' (A dets {r["n_float_dets"]})')
+if ogx_pair:
+    print('integer OGX (host cpu engine) on the NV12 path (S) vs the float model on the PIL path (A), and OGX on PIL (R):')
+    for t in (0.2, 0.3, 0.4, 0.5, 0.6):
+        row = f'  t={t}:'
+        for name, X in (('R', RA), ('S', RB)):
+            r = evalsim.agreement([evalsim.at(f, t) for f in A], [evalsim.at(x, t) for x in X])
+            row += f' {name} recall {100 * r["recall"]:5.1f}% newFP/img {r["new_fp_per_img"]:.3f} |'
+        print(row)
+if dump_to:
+    import pickle
+    pickle.dump(dict(F=A, R=RA, Q=[], extra=dict(FB=B, RB=RB), files=files), open(dump_to, 'wb'))

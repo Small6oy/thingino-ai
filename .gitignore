@@ -48,3 +48,5 @@ tools/ojzdl/nv12test
 tools/ojzdl/nv12test.mips
 tools/ojzdl/nv12test.t41
 tools/ojzdl/nv12cvt
+tools/onna/pipeline
+tools/onna/pipeline.mips

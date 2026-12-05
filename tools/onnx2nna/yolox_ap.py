@@ -63,7 +63,8 @@ def ap(dets, c):
 names = {0: 'person', 1: 'pet', 3: 'vehicle'}
 print(f'AP50 on COCO val2017 ground truth, {n} images:')
 res = {}
-for key, lab in (('F', 'float ONNX'), ('R', 'OGX'), ('Q', 'onnaq (venus .bin)')):
+P.update(P.get('extra', {}))      # prep_cmp.py --dump: FB = float on the NV12 path, RB = OGX on the NV12 path
+for key, lab in (('F', 'float ONNX'), ('R', 'OGX'), ('Q', 'onnaq (venus .bin)'), ('FB', 'float, NV12 path'), ('RB', 'OGX, NV12 path')):
     if not P.get(key):
         continue
     r = {names[c]: ap(P[key], c) for c in names}
