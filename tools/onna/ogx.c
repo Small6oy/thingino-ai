@@ -67,6 +67,7 @@ struct oop {
 };
 
 struct ogx {
+	double rq_ms;		/* -T: time in the requant stage (all runs) */
 	uint8_t *buf;
 	void *mx_scratch;	/* conv_mxu2 strip buffers */
 	size_t mx_bytes;
@@ -83,6 +84,9 @@ struct ogx {
 	uint8_t *cols;		/* im2col scratch (pixel stride 32) for the stem-like convs */
 	long cols_max;
 };
+
+static double now_ms(void);
+static void mx_eager(struct ogx *m);
 
 static long tpx(const struct otensor *t) { return (long)t->dims[t->rank - 3] * (long)t->dims[t->rank - 2]; }
 
@@ -337,6 +341,7 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 			ERR("op %d: type %u", i, o->type);
 		}
 	}
+	mx_eager(m);
 	if (plan_arena(m))
 		ERR("out of memory");
 	if (!(m->lut = malloc(NNA_SILU_LUT)))
@@ -356,7 +361,34 @@ long ogx_tensor_bytes(const struct ogx *m, int t) { return m->t[t].bytes; }
 const uint8_t *ogx_tensor(const struct ogx *m, int t) { return m->t[t].data; }
 
 /* the CPU reference: sums of int8 w * uint8 raw code, padding = padval, S[oy][ox][oc] */
-static int g_mxu2;	/* dense convs through conv_mxu2 (nn.c: the mxu2 engines) */
+static int g_mxu2;
+
+/* the mxu2 engine's tables, built at load so the first frame does not pay for them (no effect on any byte) */
+static int mx_silu_tables(struct oop *o)
+{
+	if (o->lutc_ok)
+		return 0;
+	if (!o->lutc && !(o->lutc = malloc(NNA_SILU_LUT)))
+		return -1;
+	nna_silu_lut(&o->tb, o->lutc), o->lutc_ok = 1;
+	return 0;
+}
+
+static void mx_eager(struct ogx *m)
+{
+	if (!g_mxu2)
+		return;
+	for (int i = 0; i < m->no; i++) {
+		struct oop *o = &m->op[i];
+
+		if (o->type == T_CONV && o->act == A_SILU)
+			mx_silu_tables(o);
+		if (o->type == T_CONV && o->groups == 1 && !o->mx_state)
+			o->mx_state = mx2_prepare(&o->mx, (const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->oc, (int)o->ic) ? -1 : 1;
+		else if (o->type == T_ADD && o->attr[3] > 0 && !o->addlut && (o->addlut = malloc(65536)))
+			nna_add_lut(o->attr[0], o->attr[1], o->attr[2], o->attr[3], o->addlut), o->addlut_ok = 1;
+	}
+}	/* dense convs through conv_mxu2 (nn.c: the mxu2 engines) */
 
 void ogx_use_mxu2(int on) { g_mxu2 = on; }
 
@@ -618,16 +650,18 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	} else {
 		conv_cpu(o, x->data, H, W, C, m->S);
 	}
+	double tq = m->ms ? now_ms() : 0;
+
 	if (o->act == A_SILU_LUT)
 		nna_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, y->data);
-	else if (o->act == A_SILU && g_mxu2 && (o->lutc || (o->lutc = malloc(NNA_SILU_LUT)))) {
-		if (!o->lutc_ok)
-			nna_silu_lut(&o->tb, o->lutc), o->lutc_ok = 1;
+	else if (o->act == A_SILU && g_mxu2 && !mx_silu_tables(o)) {
 		mx2_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lutc, y->data);
 	} else if (o->act == A_SILU)
 		nna_requant_silu(m->S, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, y->data);
 	else
 		nna_head(m->S, (int)npx, (int)o->oc, o->B, o->Fl, (float *)(void *)y->data);
+	if (m->ms)
+		m->rq_ms += now_ms() - tq;
 	return 0;
 }
 
@@ -750,6 +784,7 @@ static double now_ms(void)
 int ogx_timing(struct ogx *m, int on)
 {
 	free(m->ms);
+	m->rq_ms = 0;
 	m->ms = on ? calloc((size_t)m->no, sizeof(double)) : NULL;
 	m->runs = 0;
 	return on && !m->ms ? -1 : 0;
@@ -796,3 +831,6 @@ void ogx_tensor_info(const struct ogx *m, int t, char name[32], int *rank, int d
 	for (int i = 0; i < 6; i++)
 		dims[i] = (int)x->dims[i];
 }
+
+/* mean ms per timed run spent in the requant stage of the convs (the rest of a conv is its sums) */
+double ogx_requant_ms(const struct ogx *m) { return m->runs ? m->rq_ms / m->runs : 0; }

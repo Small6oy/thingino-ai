@@ -48,6 +48,7 @@ int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check
  * buffer per tensor would have taken. */
 int ogx_timing(struct ogx *m, int on);
 int ogx_nops(const struct ogx *m);
+double ogx_requant_ms(const struct ogx *m);	/* of the conv time, mean per timed run */
 double ogx_op_info(const struct ogx *m, int i, int *type, int *act, int *oc);
 void ogx_arena_info(const struct ogx *m, long *arena, long *sum);
 #endif

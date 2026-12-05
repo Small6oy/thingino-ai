@@ -43,6 +43,7 @@ void mx2_dw(const int8_t *w, int kh, int kw, int stride, int pad, int pad_x, int
  * <=> v >= 32767.5) and the rint is one cvt.w.s on MIPS, 4 channels interleaved: the T31's FPU is slow */
 void mx2_requant_lut(const int32_t *S, int npx, int noc, const int32_t *B, const float *Fl, const uint8_t *lut, uint8_t *q);
 
+
 /* x: HWC u8 codes (ps bytes per pixel, ps >= ic), H x W; S: OH x OW x oc int32. scratch is
  * mx2_scratch_bytes(...) bytes, any alignment. */
 size_t mx2_scratch_bytes(const struct mx2conv *c, int oc);

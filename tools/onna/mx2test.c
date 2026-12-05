@@ -43,6 +43,14 @@ static int rq_test(int cases)
 		}
 		for (long i = 0; i < (long)npx * noc; i++)
 			S[i] = (int32_t)(rnd() % 4 ? (int)(rnd() % 400000) - 200000 : (int)(rnd() << 8) >> (rnd() % 8));
+		if (n & 1)	/* aim sums at x = k + 0.5 (rounding ties), +-2 codes, incl. huge V when Fl is tiny */
+			for (long i = 0; i < (long)npx * noc; i++) {
+				int c = (int)(i % noc);
+				double h = (double)(rnd() % 33000) - 100.5 + (rnd() % 8 == 0 ? 0.0 : (double)(rnd() % 2) * 0.0), V = h / Fl[c] - B[c];
+
+				if (V > -2.0e9 && V < 2.0e9)
+					S[i] = (int32_t)V + (int32_t)(rnd() % 5) - 2;
+			}
 		nna_requant_silu(S, npx, noc, B, Fl, &tb, a);
 		mx2_requant_lut(S, npx, noc, B, Fl, lut, b);
 		if (memcmp(a, b, (size_t)npx * noc)) {

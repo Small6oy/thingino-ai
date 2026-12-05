@@ -59,6 +59,7 @@ static void report_timing(struct ogx *m)
 				100 * kt[ty][0] / tot);
 	if (kn[1][2])
 		fprintf(stderr, "ogx:   conv oc%%16 == 0: %d, %.2f ms; other oc: %d, %.2f ms\n", kn[1][1], kt[1][1], kn[1][2], kt[1][2]);
+	fprintf(stderr, "ogx:   of the conv time, requant %.2f ms (the rest: sums)\n", ogx_requant_ms(m));
 	ogx_arena_info(m, &arena, &sum);
 	fprintf(stderr, "ogx: total %.2f ms per run (mean); tensor arena %ld KB (one buffer per tensor: %ld KB)\n", tot,
 		arena >> 10, sum >> 10);
