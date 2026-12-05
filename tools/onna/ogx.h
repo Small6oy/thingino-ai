@@ -41,6 +41,8 @@ int ogx_is_output(const struct ogx *m, int t);	/* tensor flag bit 1: a model out
  * with a backend, also run the CPU conv and compare the sums. 0 on success. */
 /* dense convs on the CPU engine through conv_mxu2 (exact int32 sums; the SIMD kernel when built -DOGX_MXU2) */
 void ogx_use_mxu2(int on);
+/* 16-channel intermediates in 32-byte pixels so the NNA reads them in place (nn.c sets it for the oracle/nna engines; OGX_PIX32=0 turns it off) */
+void ogx_use_pix32(int on);
 int ogx_run(struct ogx *m, const uint8_t *in, const struct nna_be *be, int check);
 
 /* per-op timing (ogx -T): ogx_timing(m, 1) starts it (and clears the sums); ogx_op_info gives op i's

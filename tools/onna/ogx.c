@@ -36,6 +36,7 @@ struct otensor {
 	int32_t zp;
 	int32_t view_parent;
 	uint32_t view_ch_off, view_ps;
+	uint32_t ps;		/* bytes per pixel when not dense (32 for a 16-channel tensor: see pix32_select) */
 	uint8_t *data;		/* inside the arena */
 	long bytes, off;
 	int def, last;		/* liveness: the op that writes it (-1: the input) and the last op that reads it */
@@ -86,9 +87,12 @@ struct ogx {
 };
 
 static double now_ms(void);
+static int g_pix32;
 static void mx_eager(struct ogx *m);
 
 static long tpx(const struct otensor *t) { return (long)t->dims[t->rank - 3] * (long)t->dims[t->rank - 2]; }
+/* bytes per pixel of a u8 tensor: its channels, or 32 in the padded 16-channel layout */
+static int tps(const struct otensor *t) { return t->ps ? (int)t->ps : (int)t->dims[t->rank - 1]; }
 
 /* nnaeng's W cache is keyed by rec: unique over the models alive in the process; ogx_free gives them back */
 static uint8_t rec_used[NNA_MAXREC];
@@ -203,6 +207,69 @@ void ogx_free(struct ogx *m)
 	free(m->t), free(m->op), free(m->buf);
 	free(m);
 }
+
+/* 16-channel u8 tensors in 32-byte pixels (channels 16..31 are padding), so the NNA's F writes read them in place
+ * (nnaeng's direct path wants a pixel stride that is a multiple of 32; with 16 it copies every pixel pair).
+ * Only on an engine (the layout is nnaeng's; the CPU engine stays dense). A tensor qualifies when it is not a model
+ * input/output, comes from a fused 16-channel conv or an Add, and every reader is a conv (not im2col), an Add or a
+ * Concat/Slice (those read through the stride). The inputs and the output of one Add must agree, so the choice
+ * is settled to a fixed point. The padding bytes are never read as data: the weights for channels 16..31 are 0 */
+static void pix32_select(struct ogx *m)
+{
+	int ch, *ok = calloc((size_t)m->nt, sizeof(int));
+
+	if (!ok || !g_pix32) {
+		free(ok);
+		return;
+	}
+	for (int t = 0; t < m->nt; t++) {
+		const struct otensor *x = &m->t[t];
+
+		ok[t] = x->dtype == 0 && !(x->flags & 3) && x->dims[x->rank - 1] == 16;
+	}
+	do {
+		ch = 0;
+		for (int i = 0; i < m->no; i++) {
+			const struct oop *o = &m->op[i];
+
+			if (o->type == T_CONV) {
+				int y = o->out[0], x = o->in[0];
+
+				if (ok[y] && (o->oc != 16 || o->act == A_HEAD))
+					ok[y] = 0, ch = 1;
+				if (ok[x] && o->w2)
+					ok[x] = 0, ch = 1;
+			} else if (o->type == T_ADD) {
+				int all = ok[o->out[0]];
+
+				for (uint32_t k = 0; k < o->nin; k++)
+					all = all && ok[o->in[k]];
+				if (!all) {
+					for (uint32_t k = 0; k < o->nin; k++)
+						ch |= ok[o->in[k]], ok[o->in[k]] = 0;
+					ch |= ok[o->out[0]], ok[o->out[0]] = 0;
+				}
+			} else if (o->type == T_CONCAT || o->type == T_SLICE) {
+				if (ok[o->out[0]])
+					ok[o->out[0]] = 0, ch = 1;	/* its output stays dense */
+			} else {
+				for (uint32_t k = 0; k < o->nin; k++)
+					if (ok[o->in[k]])
+						ok[o->in[k]] = 0, ch = 1;
+				if (ok[o->out[0]])
+					ok[o->out[0]] = 0, ch = 1;
+			}
+		}
+	} while (ch);
+	for (int t = 0; t < m->nt; t++)
+		if (ok[t]) {
+			m->t[t].ps = 32;
+			m->t[t].bytes *= 2;
+		}
+	free(ok);
+}
+
+void ogx_use_pix32(int on) { g_pix32 = on; }
 
 struct ogx *ogx_load(const uint8_t *f, long size)
 {
@@ -342,6 +409,7 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 		}
 	}
 	mx_eager(m);
+	pix32_select(m);
 	if (plan_arena(m))
 		ERR("out of memory");
 	if (!(m->lut = malloc(NNA_SILU_LUT)))
@@ -474,7 +542,7 @@ static int fused_rq(struct ogx *m, struct oop *o, const struct nna_be *be, struc
 	if (o->act == A_HEAD)
 		rq->f = (float *)(void *)y->data;
 	else
-		rq->q = y->data;
+		rq->q = y->data, rq->ps = (int)y->ps;
 #ifdef ONNA_MXU3
 	if (o->act == A_SILU_LUT)
 		goto lut;		/* an exact-LUT conv has no MXU3 requant */
@@ -498,6 +566,7 @@ static int fused_rq(struct ogx *m, struct oop *o, const struct nna_be *be, struc
 					v->B[1][c] = v->B[0][c], v->Fl[1][c] = v->Fl[0][c];
 			if (o->act == A_SILU)
 				v->tb = o->tb;
+			v->wide = o->oc == 16 && y->ps == 32;	/* the padded 16-channel layout: half 1 packs at byte 32 */
 		}
 	}
 	rq->vrq = o->vrq;
@@ -536,7 +605,7 @@ static int requant_check(struct ogx *m, int i, const struct oop *o, long npx, co
 		else
 			nna_requant_silu(m->S, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, q);
 		for (long k = 0; k < n; k++)
-			bad += q[k] != y->data[k];
+			bad += q[k] != y->data[(k / o->oc) * tps(y) + k % o->oc];
 	}
 	free(q), free(f);
 	fprintf(stderr, "ogx: op %d: fused requant vs CPU: %ld %s\n", i, bad, o->act == A_HEAD ? "(1 = differs)" : "bytes differ");
@@ -550,7 +619,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	int H = dimh(x), W = dimw(x), C = dimc(x);
 	int OH = (H + 2 * (int)o->pad + o->attr[0] - (int)o->kh) / (int)o->stride + 1;
 	int OW = (W + 2 * (int)o->pad + o->attr[0] - (int)o->kw) / (int)o->stride + 1;
-	long npx = (long)OH * OW, want = npx * (long)o->oc * (o->act == A_HEAD ? 4 : 1);
+	long npx = (long)OH * OW, want = npx * (long)(y->ps ? (int)y->ps : (int)o->oc) * (o->act == A_HEAD ? 4 : 1);
 	int oh, ow;
 	struct nna_rq rq;
 
@@ -561,7 +630,8 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 		BAD("conv shape: C %d vs ic %u, out %dx%d vs %dx%d, %ld vs %ld bytes", C, o->ic, OH, OW, dimh(y), dimw(y),
 		    want, y->bytes);
 	const uint8_t *src = x->data;
-	int sH = H, sW = W, sC = C, sps = C;
+	int xps = tps(x);
+	int sH = H, sW = W, sC = C, sps = xps;
 
 	if (be && o->w2) {		/* im2col: pixel (oy, ox) = its window, taps (ky, kx) major, channel minor, padval outside */
 		int n = (int)(o->kh * o->kw * o->ic);
@@ -610,9 +680,11 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 			BAD("nna_conv (fused) failed (%dx%d in)", H, W);
 		if (!check)
 			return 0;
-		conv_cpu(o, x->data, H, W, C, m->S);
+		conv_cpu(o, x->data, H, W, xps, m->S);
 		return requant_check(m, i, o, npx, y);
 	}
+	if (y->ps)
+		BAD("%s", "padded 16-channel output but the conv is not fused");
 	if (be) {
 		if (nna_conv(be, src, sH, sW, sC, sps, &o->nd, m->S, NULL, &oh, &ow) || oh != OH || ow != OW)
 			BAD("nna_conv failed (%dx%d in)", H, W);
@@ -622,7 +694,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 
 			if (!ref)
 				return -1;
-			conv_cpu(o, x->data, H, W, C, ref);
+			conv_cpu(o, x->data, H, W, xps, ref);
 			for (long k = 0; k < npx * (long)o->oc; k++)
 				bad += ref[k] != m->S[k];
 			free(ref);
@@ -631,14 +703,14 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 			if (bad)
 				return -1;
 		}
-	} else if (!conv_mx(m, o, x->data, H, W, C)) {
+	} else if (!conv_mx(m, o, x->data, H, W, xps)) {
 		if (check) {
 			int32_t *ref = malloc(sizeof(int32_t) * (size_t)(npx * o->oc));
 			long bad = 0;
 
 			if (!ref)
 				return -1;
-			conv_cpu(o, x->data, H, W, C, ref);
+			conv_cpu(o, x->data, H, W, xps, ref);
 			for (long k = 0; k < npx * (long)o->oc; k++)
 				bad += ref[k] != m->S[k];
 			free(ref);
@@ -648,7 +720,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 				return -1;
 		}
 	} else {
-		conv_cpu(o, x->data, H, W, C, m->S);
+		conv_cpu(o, x->data, H, W, xps, m->S);
 	}
 	double tq = m->ms ? now_ms() : 0;
 
@@ -681,7 +753,7 @@ static int run_copy(struct ogx *m, int i, const struct nna_be *be, int check)
 		if (tpx(x) != npx || o->attr[0] < 0 || o->attr[1] != YC || o->attr[0] + o->attr[1] > XC)
 			BAD("slice %d+%d of %d channels into %d", o->attr[0], o->attr[1], XC, YC);
 		for (long p = 0; p < npx; p++)
-			memcpy(y->data + p * YC, x->data + p * XC + o->attr[0], (size_t)YC);
+			memcpy(y->data + p * YC, x->data + p * tps(x) + o->attr[0], (size_t)YC);
 	} else if (o->type == T_CONCAT) {
 		int off = 0;
 
@@ -692,7 +764,7 @@ static int run_copy(struct ogx *m, int i, const struct nna_be *be, int check)
 			if (tpx(x) != npx || off + XC > YC)
 				BAD("concat input %u (%d channels at %d of %d)", k, XC, off, YC);
 			for (long p = 0; p < npx; p++)
-				memcpy(y->data + p * YC + off, x->data + p * XC, (size_t)XC);
+				memcpy(y->data + p * YC + off, x->data + p * tps(x), (size_t)XC);
 			off += XC;
 		}
 		if (off != YC)

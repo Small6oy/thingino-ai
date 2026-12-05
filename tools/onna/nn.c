@@ -96,6 +96,11 @@ int nn_engine_open(const char *eng)
 		return 2;
 	}
 	g_bp = bp;
+	if (bp) {
+		const char *e = getenv("OGX_PIX32");
+
+		ogx_use_pix32(!e || atoi(e));
+	}
 	g_name = !strcmp(eng, "oracle") ? "oracle" : !strcmp(eng, "nna") ? "nna" : !strcmp(eng, "mxu2") ? "mxu2" :
 		 !strcmp(eng, "mxu2-ref") ? "mxu2-ref" : "cpu";
 	return 0;
