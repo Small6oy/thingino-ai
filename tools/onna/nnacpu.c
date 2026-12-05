@@ -82,7 +82,7 @@ void nna_add_ref(const uint8_t *a, const uint8_t *b, int n, int wa, int wb, int3
 		 uint8_t *out)
 {
 	for (int i = 0; i < n; i++) {
-		long long num = 64LL * (wa * a[i] + wb * b[i]) + B;
+		long long num = 64LL * ((long long)wa * a[i] + (long long)wb * b[i]) + B;	/* 64-bit: wa/wb come from the file */
 		long long qq = num / T;
 
 		if ((num % T) && ((num < 0) != (T < 0)))

@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "nn.h"
 #include "ogx.h"
 
@@ -69,25 +70,23 @@ struct targ {
 	const uint8_t *img;
 	uint8_t **ref;
 	int nref, reps, pin_other, moved;
-	int bad;
+	int bad, on1;
 };
 
 static void *worker(void *p)
 {
 	struct targ *a = p;
-	cpu_set_t was, now;
-	int ncpu = sched_getaffinity(0, sizeof(was), &was) ? 0 : CPU_COUNT(&was);
+	cpu_set_t one, now;
 
-	if (a->pin_other && ncpu > 1) {		/* run on the last CPU we may use, not CPU0 */
-		cpu_set_t one;
-		int c;
-
-		for (c = CPU_SETSIZE - 1; c > 0 && !CPU_ISSET(c, &was); c--)
-			;
+	if (a->pin_other) {		/* run on CPU1 (the nna engine pinned the process to CPU0, so a new thread starts there) */
 		CPU_ZERO(&one);
-		CPU_SET(c, &one);
-		pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
-		was = one;
+		CPU_SET(1, &one);
+		if (sysconf(_SC_NPROCESSORS_CONF) < 2 || pthread_setaffinity_np(pthread_self(), sizeof(one), &one)) {
+			a->pin_other = -1;	/* skipped */
+			return NULL;
+		}
+		sched_yield();
+		a->on1 = sched_getcpu() == 1;
 	}
 	for (int r = 0; r < a->reps; r++) {
 		uint8_t *o[16];
@@ -101,9 +100,9 @@ static void *worker(void *p)
 			free(o[k]);
 		}
 	}
-	if (a->pin_other && ncpu > 1) {
+	if (a->pin_other) {
 		pthread_getaffinity_np(pthread_self(), sizeof(now), &now);
-		a->moved = !CPU_EQUAL(&now, &was);
+		a->moved = !CPU_EQUAL(&now, &one);	/* the mask after the calls must be {1} again */
 	}
 	return NULL;
 }
@@ -115,6 +114,16 @@ static void fuzz_blob(const uint8_t *blob, long n, const uint8_t *img)
 	uint8_t *b = malloc((size_t)n);
 	unsigned long long x = 88172645463325252ULL;
 	int loaded = 0, ran = 0, tried = 0;
+	/* the header, tensor, op and blob tables are at the front of the file; the weights follow */
+	unsigned long long tab = (unsigned long long)n;
+	{
+		unsigned long long ob = 0, nb = (unsigned long long)blob[16] | (unsigned long long)blob[17] << 8;
+
+		for (int k = 7; k >= 0; k--)
+			ob = ob << 8 | blob[40 + k];
+		if (ob + 16 * nb < tab)
+			tab = ob + 16 * nb;
+	}
 
 	for (long len = 0; len < n; len += len < 4096 ? 97 : n / 150 + 1) {	/* byte-exact copies so ASan sees the end */
 		uint8_t *t = malloc((size_t)len + 1);
@@ -138,7 +147,7 @@ static void fuzz_blob(const uint8_t *blob, long n, const uint8_t *img)
 		memcpy(b, blob, (size_t)n);
 		for (int k = 0; k < 1 + i % 3; k++) {
 			x ^= x << 13, x ^= x >> 7, x ^= x << 17;
-			long off = i % 4 ? (long)(x % (unsigned long long)(n < 24000 ? n : 24000)) : (long)(x % (unsigned long long)n);	/* mostly the tables at the front */
+			long off = i % 4 ? (long)(x % tab) : (long)(x % (unsigned long long)n);	/* 3 of 4 flips land in the tables */
 
 			b[off] ^= (uint8_t)(1u << (x >> 40 & 7));
 		}
@@ -147,7 +156,7 @@ static void fuzz_blob(const uint8_t *blob, long n, const uint8_t *img)
 		tried++;
 		if (h) {
 			loaded++;
-			if (ran < 40) {
+			if (ran < 80) {
 				uint8_t *o[16];
 				size_t sz[16];
 				int no;
@@ -164,7 +173,7 @@ static void fuzz_blob(const uint8_t *blob, long n, const uint8_t *img)
 		nn_free(h);
 	}
 	free(b);
-	printf("fuzz: %d corrupted blobs, %d loaded, %d of those also run: no crash\n", tried, loaded, ran);
+	printf("fuzz: %d corrupted blobs (flips in the first %llu bytes: the tables), %d loaded, %d of those also run: no crash\n", tried, tab, loaded, ran);
 }
 
 int main(int argc, char **argv)
@@ -276,9 +285,9 @@ int main(int argc, char **argv)
 	/* threads: (a) two threads on two models at once (or one model twice), each output equal to the solo run; (b) a thread that
 	 * pinned itself away from CPU0 (the nna engine must pin it for the call and restore its mask afterwards) */
 	{
-		struct targ ta[2] = { { h[0], img, ref[0], nref[0], 4, 0, 0, 0 }, { h[nm - 1], img, ref[nm - 1], nref[nm - 1], 4, 0, 0, 0 } };
+		struct targ ta[2] = { { h[0], img, ref[0], nref[0], 4, 0, 0, 0, 0 }, { h[nm - 1], img, ref[nm - 1], nref[nm - 1], 4, 0, 0, 0, 0 } };
 		pthread_t th[3];
-		struct targ tp = { h[0], img, ref[0], nref[0], 2, 1, 0, 0 };
+		struct targ tp = { h[0], img, ref[0], nref[0], 2, 1, 0, 0, 0 };
 
 		for (int i = 0; i < 2; i++)
 			pthread_create(&th[i], NULL, worker, &ta[i]);
@@ -286,7 +295,13 @@ int main(int argc, char **argv)
 		for (int i = 0; i < 3; i++)
 			pthread_join(th[i], NULL);
 		CHECK(!ta[0].bad && !ta[1].bad && !tp.bad, "threads: %d %d %d bad runs", ta[0].bad, ta[1].bad, tp.bad);
-		CHECK(!tp.moved, "the pinned thread's CPU mask was not restored");
+		if (tp.pin_other < 0)
+			printf("pin test SKIPPED (fewer than 2 CPUs or CPU1 not allowed)\n");
+		else {
+			CHECK(tp.on1, "the test thread was not on CPU1 before the run");
+			CHECK(!tp.moved, "the pinned thread's CPU mask was not restored to {1}");
+			printf("pin test ran on CPU1 (engine %s): mask restored %s\n", eng, tp.moved ? "NO" : "yes");
+		}
 	}
 	if (fuzz)
 		fuzz_blob(blob[0], bn[0], img);

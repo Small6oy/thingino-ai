@@ -68,6 +68,8 @@ def read_conf(path):
 
 def build(a):
     out = a.out
+    if os.path.exists(out) and os.listdir(out):
+        sys.exit(f'{out} is not empty: remove it first (stale files would end up in SHA256SUMS)')
     for d in ('source', 'targets/ogx', 'golden'):
         os.makedirs(os.path.join(out, d), exist_ok=True)
     src = os.path.join(out, 'source/model.onnx')

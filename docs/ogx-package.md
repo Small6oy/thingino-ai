@@ -20,6 +20,7 @@ blob** and scales (#2367 P5: "nnc reproduces the target blob byte-for-byte"); (4
 `yolox_gate.sh` runs build + verify and a tampered-blob negative test (a changed blob with regenerated SHA256SUMS is caught by the rebuild).
 
 Limits to state when this is shown to others:
+- The one blob is for both chips, but the T31 has only the scalar reference backend today (yolov9-t: 11.9 s/frame; yoloxn there is unmeasured) and no MXU2 backend yet: "runs" means conformance, not speed (docs/ogx-t31.md).
 - Determinism is **same host, run to run**; across machines it is unchecked (calibration runs float onnxruntime). `convert.json` records the versions so a mismatch is visible.
 - `thresholds.class_thresholds_percent` (40,30,30,40) are the legacy `.bin` values; OGX scores run about 0.06 higher, so they are flagged unverified in the manifest.
 - Preprocess is `stretch` (the squash resize), not the letterbox of #2367's example; the manifest says so.
