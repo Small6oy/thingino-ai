@@ -2,6 +2,14 @@
 
 State as of branch `onnx2nna-m0`, commit `21a3a73` plus the commit that adds this file. Not pushed, no PR, `main` untouched.
 
+## 0. Start here (state at 2026-12-04 ~18:30; read this, then §1, §4, §6)
+- Branch `onnx2nna-m0`, all committed, `gate.sh` (FULL=1) passes. yolov9-t on the T110 (T41): bit-exact, 57 ms/frame warm, multi-model contexts tested (`ogxmulti`), decode on device identical.
+- Decided today: **T31 is in scope via OGX**; legacy runtimes (onnaq, ojzdl) stay the shipping path until parity, model by model; parity table and the T31 numbers are in `docs/ogx-t31.md` (scalar `ogx.mips` yolov9-t = 11.9 s on the Wyze v3; MXU2 dot kernel measured ~3.5 GMAC/s, so an MXU2 dense conv is worth writing). Production-readiness gaps (integration, end-to-end frame cost, NNA sharing with rvd, soak, camera accuracy, weights licence) are listed in the 2026-12-04 conversation summary; the open ones are §6 plus `docs/ogx-t31.md`.
+- **Next task: yoloxn v1 through OGX on the T41** (gap list in `docs/ogx-t31.md`: clamp-chain -> ReLU-with-ceiling table activation, zero-insertion ConvTranspose, anchor decode). Files: `~/ogxwork/yoloxn/` (from release `model-yoloxn-v1` of Small6oy/thingino-ai: `gh release download model-yoloxn-v1 -R Small6oy/thingino-ai`). Then compare against onnaq on `yoloxn-v1_t41.bin` on the T110.
+- **Camera capture in flight** (host process, started 17:47, ends ~19:47, 8 s interval, `~/ogxwork/data/cam124_raw`, stop early with a `STOP` file there; credentials are NOT in the repo, ask the user; camera 192.168.0.124 ch1, the user allowed pictures from it). When done: `python3 tools/onnx2nna/camset.py $M ~/ogxwork/data/cam124_raw ~/ogxwork/data/cam124` then `OGX_NOGRAY=1 e2e_real.py ... ~/ogxwork/data/cam124/day` (and night); report the **deduped** n separately from the COCO numbers. Class list is 18 (no chair/monitor); the empty-room night set `~/ogxwork/data/cam1_now` is a false-positive negative set.
+- Boards: T110 T41 at 192.168.0.161 (user allows stopping/starting rvd there), Wyze v3 T31 at 192.168.0.39 (only `/mnt/mmcblk0p1/`, my files in `ogx/`; do NOT stop its daemons without asking). Both: write only under `/mnt/mmcblk0p1/`, `scp -O`.
+- Open user decisions: parity by measurement vs bit-exactness (recommended: measurement), accuracy tolerance, soak length, NNA-sharing rule (ogx owns the chip vs take turns with rvd).
+
 ## 1. Goal and the user's decisions
 
 **Goal:** run pre-trained ONNX models (test case: dbro's YOLOv9 v2.2, `yolov9-t-v22-best_320.onnx`, published weights, run unmodified where possible) on the T41 NNA, reusing the `tools/onna/` kernels, instead of going ONNX -> Ingenic's closed `magik-transform-tools` -> venus `.bin`. Why that route never existed: `ojzdl`/`onna` were built as bit-exact replacements for Ingenic's closed runtimes, not general ones, and the repo records no decision either way.
