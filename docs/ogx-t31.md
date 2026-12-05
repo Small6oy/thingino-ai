@@ -42,9 +42,18 @@ SiLU table/LUT, heads, Add, pools, arena, multi-model) is shared.
 `ogx.mips -e cpu -T full.ogx` (static mips32r2, scalar C, `nice -n 19`, one run): **11.9 s wall, 9.6 s CPU**, all six heads
 byte-identical to the host (so the whole OGX path runs correctly on a T31 with no NNA). Conv is 98.9% (11.8 s; the 104
 oc%16 convs 11.0 s); add 0.10 s, avgpool 0.016 s, the rest negligible. About 0.8 GMAC in ~10 s of CPU is ~80 MMAC/s: the
-conv kernel is the whole problem. For reference persondet takes ~104 ms on this chip. Real-time yolov9-t is not
-plausible even with a good MXU2 kernel (a 10x gain would still be ~1 s/frame); this is an estimate, not a measurement.
-Smaller models (yoloxn-class, which ship here) and audio are the realistic T31 targets.
+conv kernel is the whole problem. **That 80 MMAC/s is a floor, not the chip's rate:** `conv_cpu` is the correctness reference
+(it tests the padding bounds inside its innermost loop), and it ran niced beside `rvd` at load ~1.9.
+
+**A grounded MXU2 rate (same day, same board, `rvd` running):** `tools/ojzdl/headtest.mips` (static, built with
+`mipsel-linux-gnu-gcc`) prints PASS (504 cases against the C model: the MXU2 dot kernels are correct on this chip), and
+`ojzdl_head4x4_mxu2`, which computes exactly the exact-int32 sums OGX needs (DOTPS.h pair sums + DADDS.w widening), does
+2080 px x 128 ci x 24 co = 6.4 MMAC in 1.84 ms (best of 50) = **~3.5 GMAC/s, ~43x the scalar loop**. That is a best case (a 1x1-like
+dot with the pixel's input held in registers; a dense 3x3 needs more loads, plus the SiLU requant and tiling). So 0.79 GMAC of yolov9-t is
+>= 0.23 s at that rate; a realistic 2 to 4x derating gives roughly 0.5 to 1 s per frame. This is an estimate from one kernel, not a
+measurement of a conv; it means an MXU2 dense-conv kernel is **worth writing**, and an earlier note here saying real-time yolov9-t is
+not plausible was extrapolated from the scalar reference and is withdrawn. Real-time (~10 fps) is still out of reach; ~1 fps may not be.
+Smaller models (yoloxn-class, which ship here) and audio remain the sure T31 targets.
 
 ## Parity: what "OGX replaces the legacy runtime" means (proposed; tolerances are the user's)
 Until a row passes, onnaq/ojzdl stay the shipping path on that chip, per shipped model. "Frozen" = no new features, bug fixes continue;
@@ -59,13 +68,18 @@ all three runtimes coexist meanwhile (longer on the T31).
 | Stability | tasks.md's bar ("no reset in 15 min") extended to a soak of N hours (N: the user's) |
 | Conformance | `tools/conform.py` / `backendcmp.py` pass |
 
-## How a shipped model gets into OGX (open, decides the difficulty of parity)
-yoloxn v1 was quantization-aware-trained for Ingenic's arithmetic; the OGX converter does PTQ from a float ONNX. `train/qat/export_t41.py`
-writes a float ONNX (with the QAT activation ceilings built from `act.scale`/`bits_out` as a Relu/Conv chain) for magik; it writes no
-scale file. Two routes: (1) an option for `convert.py` to take activation scales from the QAT checkpoint (the QAT grid, <= 2^bits-1
-codes at scale s, is exactly representable as OGX u8 codes with zp 0; requant rounding would differ slightly from jzdl's Q31),
-needs the GPU team's checkpoint; (2) a `.bin` importer, which brings jzdl's low-bit arithmetic into OGX as op kinds (much bigger).
-Not investigated further yet; PTQ of a QAT model is known to collapse (tasks.md, released YOLOX).
+## How a shipped model gets into OGX
+- **T41:** the shipped yoloxn is itself post-training int8 (`export_t41.py`: float ONNX -> magik-transform-tools PTQ -> venus `.bin`;
+  tasks.md: "T41 int8 sim .507 holds"). OGX's PTQ from the same float ONNX is therefore an apples-to-apples comparison; no QAT
+  checkpoint or GPU team needed. The float ONNX writes the activation ceilings as a Relu/depthwise-Conv(w=-1)/Relu/Conv chain
+  (`min(relu(y), t)`): the converter must pattern-match that into one clip (a code ceiling at zp 0), and OGX convs need a ReLU
+  activation (today only SiLU and head). Next step: find the float ONNX (release `model-yoloxn-v1` assets or regenerate with
+  `export_t41.py` from the checkpoint), `inventory.py` it for the gap list, then compare on the T110 against onnaq on the library
+  venus `.bin` (speed with `-T`, detection agreement on ev1200; full-val AP50 needs the 6,223-image set, check it is on this host).
+- **T31:** the export is integer-exact (the QAT forward is the camera's arithmetic), so PTQ from a float ONNX can collapse
+  (tasks.md, released YOLOX). Two routes: (1) a `convert.py` option taking activation scales from the QAT checkpoint (the QAT grid,
+  <= 2^bits-1 codes at scale s, is exactly representable as OGX u8 codes with zp 0; requant rounding differs slightly from jzdl's Q31;
+  needs the GPU team's checkpoint); (2) a `.bin` importer, which brings jzdl's low-bit arithmetic into OGX (much bigger).
 
 ## Decisions (user)
 - (a) New models the legacy runtimes cannot carry (yolov9: magik crashes on Resize/Gather) go through OGX; the legacy runtimes stay the shipping path per chip and per model until parity. All three coexist. (agreed in principle: parity gates retirement)

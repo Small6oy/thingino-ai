@@ -35,3 +35,5 @@ tools/onna/ogxdec
 tools/onna/ogxdec.mips
 tools/onna/ogxmulti
 tools/onna/ogxmulti.mips
+tools/ojzdl/headtest.mips
+tools/ojzdl/mxu2test.mips
