@@ -22,8 +22,9 @@ SCALES=${SCALES:-$W/scales.json}
 echo "== 1. silu_table, silu_cmp"
 python3 -I "$HERE/silu_table.py" | tail -n 1
 python3 -I "$HERE/silu_cmp.py" "$W" | tail -n 1
-echo "== build ogx (oracle)"
-make -s -C "$ONNA" ORACLE=1 QEMU_NNA_C="$QNNA" ogx
+echo "== build ogx (plain CPU build, as ogx.mips; then with the oracle)"
+make -s -B -C "$ONNA" ogx ogxmulti
+make -s -B -C "$ONNA" ORACLE=1 QEMU_NNA_C="$QNNA" ogx
 for U in $CUTS; do
 	echo "== cut $U"
 	python3 "$HERE/convert.py" "$ONNX" "$W/m.ogx" --until $(echo "$U" | tr "+" " ") --cal "$CAL" --eval "$EVAL" --scales "$SCALES" --act $ACT --check 2 --strict | grep -E "worst conv|SQNR|ops,"

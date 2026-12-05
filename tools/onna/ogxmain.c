@@ -25,6 +25,7 @@ static int timing_per_op;
 
 static int engine_init(const char *eng, struct nna_be *be, struct nna_be **bp)
 {
+	(void)be, (void)bp;	/* unused in a build without the oracle or the MXU3 */
 	if (!strcmp(eng, "oracle")) {
 #ifdef ONNA_ORACLE
 		memset(be, 0, sizeof(*be));

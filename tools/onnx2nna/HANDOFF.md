@@ -8,7 +8,7 @@ State as of branch `onnx2nna-m0`, commit `21a3a73` plus the commit that adds thi
 
 Decisions the user made (do not re-litigate):
 - one process runs **N models** (YOLO + audio later share one NNA owner); the API holds N model contexts;
-- **T31 is out of scope** (the executor and its CPU kernels stay portable C, run with no NNA present);
+- **T31 is IN scope, ONNX via OGX** (user, 2026-12-04; it was out of scope until then). One format, one converter, one executor, later one raptor-hal backend; backends underneath: NNA (T41), MXU3 (T41), MXU2 (T31), scalar C. onnaq (venus .bin) and ojzdl (jzdl .bin) are frozen as loaders for models already shipped (no new features) and retired per model once an OGX version matches. Plan and open checks: `docs/ogx-t31.md`;
 - **QEMU/host first, device last**; the accuracy track runs in parallel with the C work;
 - **audio is a later problem**, but its ONNX requirements must not be precluded (GTCRN is the reference, Silero VAD second; the list is in the plan file); EchoFree has no public weights yet;
 - **stay on the track**: finish a stage, have the advisor review it, then go on;
