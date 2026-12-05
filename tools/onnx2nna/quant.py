@@ -84,10 +84,21 @@ def get_scales(m, cal_dirs, kmax, zpmode, path=None):
 
 
 class Fusion:
-    """one conv with its activation: kind 'silu' (Sigmoid+Mul), 'relu' (Relu, ceiling t or None) or
+    """one conv with its activation: kind 'silu' (Sigmoid+Mul), 'sigmoid', 'relu' (Relu or Clip(0, t) = ReLU6, ceiling t or None) or
     'lin' (none); `out` is the tensor after the activation, `ids` the ids of every fused node"""
     def __init__(self, kind, conv, out, ids, t=None):
         self.kind, self.conv, self.out, self.ids, self.t = kind, conv, out, ids, t
+
+
+def clip_bounds(n, init_arr):
+    """(min, max) of a Clip node (attributes below opset 11, constant inputs from 11), or None when a bound is
+    missing or not a constant"""
+    a = {x.name: onnx.helper.get_attribute_value(x) for x in n.attribute}
+    lo = a.get('min', None if len(n.input) < 2 else (init_arr.get(n.input[1]) if n.input[1] else None))
+    hi = a.get('max', None if len(n.input) < 3 else (init_arr.get(n.input[2]) if n.input[2] else None))
+    if lo is None or hi is None:
+        return None
+    return float(np.asarray(lo).reshape(-1)[0]), float(np.asarray(hi).reshape(-1)[0])
 
 
 def fusions(m, prod, cons, init_arr):
@@ -114,6 +125,10 @@ def fusions(m, prod, cons, init_arr):
         mu = [x for x in c if x.op_type == 'Mul']
         if len(c) == 2 and len(sg) == 1 and len(mu) == 1 and set(mu[0].input) == {n.output[0], sg[0].output[0]}:
             res[mu[0].output[0]] = Fusion('silu', n, mu[0].output[0], {id(n), id(sg[0]), id(mu[0])})
+        elif len(c) == 1 and c[0].op_type == 'Sigmoid':
+            res[c[0].output[0]] = Fusion('sigmoid', n, c[0].output[0], {id(n), id(c[0])})
+        elif len(c) == 1 and c[0].op_type == 'Clip' and clip_bounds(c[0], init_arr) is not None and clip_bounds(c[0], init_arr)[0] == 0.0:
+            res[c[0].output[0]] = Fusion('relu', n, c[0].output[0], {id(n), id(c[0])}, t=clip_bounds(c[0], init_arr)[1])   # ReLU6
         elif len(c) == 1 and c[0].op_type == 'Relu':
             r1 = c[0]
             x = r1.output[0]
@@ -165,7 +180,7 @@ def body_and_classes(m, until=None):
     init_arr = {i.name: numpy_helper.to_array(i) for i in g.initializer}
     fus = fusions(m, prod, cons, init_arr)
     outs = {o.name for o in g.output}
-    silu_out = {t: f.conv for t, f in fus.items() if f.kind == 'silu'}
+    silu_out = {t: f.conv for t, f in fus.items() if f.kind in ('silu', 'sigmoid')}   # (pre-activation range wanted)
     silu_nodes = set().union(*[f.ids for f in fus.values() if f.kind == 'silu'], set())
     act_out = {t: f for t, f in fus.items() if f.kind in ('silu', 'relu')}
     def after_softmax(t, depth=0):

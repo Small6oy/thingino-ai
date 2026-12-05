@@ -79,6 +79,79 @@ def attrs(n):
     return {a.name: onnx.helper.get_attribute_value(a) for a in n.attribute}
 
 
+SUPPORTED = ('Conv', 'Slice', 'Concat', 'Add', 'MaxPool', 'Resize', 'ConvTranspose', 'AveragePool')
+# activations are supported when they fuse into the Conv that feeds them (quant.fusions):
+#   Relu, Clip(0, t) = ReLU6, Sigmoid, SiLU = Sigmoid + Mul; BatchNormalization is folded by normalize()
+
+
+def normalize(m):
+    """Graph rewrites before anything else: fold an inference BatchNormalization into the Conv that feeds it (that
+    Conv's only consumer, constant parameters) and give bias-less Convs a zero bias. Returns `m` itself when
+    nothing changes (so existing scale files keep their key); a BatchNormalization that cannot be folded stays
+    and is refused by name."""
+    if not any(n.op_type == 'BatchNormalization' for n in m.graph.node) and \
+            not any(n.op_type == 'Conv' and len(n.input) < 3 for n in m.graph.node):
+        return m
+    m2 = onnx.ModelProto()
+    m2.CopyFrom(m)
+    ini = {i.name: i for i in m2.graph.initializer}
+    arr = lambda t: numpy_helper.to_array(ini[t]).astype(np.float64)
+    for c in m2.graph.node:
+        if c.op_type == 'Conv' and len(c.input) < 3 and c.input[1] in ini:
+            nm = (c.name or c.output[0]) + '_zero_bias'
+            ini[nm] = numpy_helper.from_array(np.zeros(arr(c.input[1]).shape[0], np.float32), nm)
+            m2.graph.initializer.append(ini[nm])
+            c.input.append(nm)
+    prod = {o: n for n in m2.graph.node for o in n.output}
+    ncons = {}
+    for n in m2.graph.node:
+        for i in n.input:
+            ncons[i] = ncons.get(i, 0) + 1
+    outs = {o.name for o in m2.graph.output}
+    for bn in [n for n in m2.graph.node if n.op_type == 'BatchNormalization']:
+        c = prod.get(bn.input[0])
+        if len(bn.output) != 1 or any(i not in ini for i in bn.input[1:5]) or c is None or c.op_type != 'Conv' or \
+                len(c.input) < 3 or c.input[1] not in ini or ncons[c.output[0]] != 1 or c.output[0] in outs:
+            continue                                    # stays, and is refused by name
+        g, be, mu, var = (arr(t) for t in bn.input[1:5])
+        eps = next((onnx.helper.get_attribute_value(a) for a in bn.attribute if a.name == 'epsilon'), 1e-5)
+        k = g / np.sqrt(var + eps)
+        for nm, v in ((c.input[1], arr(c.input[1]) * k.reshape(-1, 1, 1, 1)), (c.input[2], (arr(c.input[2]) - mu) * k + be)):
+            ini[nm].CopyFrom(numpy_helper.from_array(v.astype(np.float32), nm))
+        c.output[0] = bn.output[0]
+        m2.graph.node.remove(bn)
+    return m2
+
+
+def load_model(path):
+    return normalize(onnx.load(path))
+
+
+def check_ops(m, until=None):
+    """Refuse a model the converter cannot take, BEFORE calibration: exit non-zero naming the first unsupported
+    op in graph order (restricted to what `until` needs). Activations count as supported only where they fuse
+    into their Conv."""
+    prod = {o: n for n in m.graph.node for o in n.output}
+    cons = {}
+    for n in m.graph.node:
+        for i in n.input:
+            cons.setdefault(i, []).append(n)
+    init_arr = {i.name: numpy_helper.to_array(i) for i in m.graph.initializer}
+    fused = set().union(*[f.ids for f in quant.fusions(m, prod, cons, init_arr).values()], set())
+    need, stack = set(), list(until or [o.name for o in m.graph.output])
+    while stack:
+        t = stack.pop()
+        if t in prod and id(prod[t]) not in need:
+            need.add(id(prod[t]))
+            stack += list(prod[t].input)
+    for n in m.graph.node:
+        if id(n) in need and n.op_type not in SUPPORTED and id(n) not in fused:
+            why = {'BatchNormalization': 'it does not follow a Conv it can fold into',
+                   'Clip': 'only Clip(0, t) right after a Conv (ReLU6) is supported'}.get(n.op_type, 'no such op in the OGX op set')
+            raise SystemExit(f"unsupported op {n.op_type} (node '{n.name or n.output[0]}'): {why}\n"
+                             f"supported: {', '.join(SUPPORTED)}; fused into a Conv: Relu, Clip(0,t), Sigmoid, SiLU (Sigmoid+Mul); folded: BatchNormalization")
+
+
 def build(m, until):
     quant.body_and_classes(m)
     decode_outs = quant.body_and_classes.decode_conv      # the float DFL decode conv: not ours
@@ -227,7 +300,7 @@ def float_run(m, names, imgs):
 def convert(path, until, size, scales, act='pwl'):
     """ONNX -> OGX. Scales/zero points come from quant.scale_table over the WHOLE network body (the
     same table evalsim.py uses), whatever the cut."""
-    m = shape_inference.infer_shapes(onnx.load(path))
+    m = shape_inference.infer_shapes(load_model(path))
     nodes = build(m, until)
     img = m.graph.input[0].name
     shp = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim]
@@ -273,6 +346,14 @@ def convert(path, until, size, scales, act='pwl'):
                     zmax = min(zmax, n.t)
                 assert zmax > 0, f'{n.name}: empty ReLU range'
                 dy, y = st.act_table(lambda z: np.maximum(z, 0.0), zmin, zmax, s_out, zp_out)
+                tab, a_ = st.pack_table(dy, y), ogx.A_SILU
+            elif n.act == 'sigmoid':    # plain Sigmoid: 32-segment fit over [ZMIN, -ZMIN] (saturates outside, error < 4e-4)
+                zmin, zmax = ZMIN, -ZMIN
+                if n.out in info['pre']:    # tighter domain = finer segments: the calibrated pre-activation range + a margin
+                    lo, hi = info['pre'][n.out]
+                    mg = 0.5 * (hi - lo) + 0.5
+                    zmin, zmax = max(ZMIN, lo - mg), min(-ZMIN, hi + mg)
+                dy, y = st.act_table(lambda z: 1.0 / (1.0 + np.exp(-z)), zmin, zmax, s_out, zp_out)
                 tab, a_ = st.pack_table(dy, y), ogx.A_SILU
             elif n.act == 'lin':    # no activation: the identity over the whole code range
                 zmin, zmax = -zp_out * s_out, (255 - zp_out) * s_out
@@ -351,6 +432,8 @@ def fconv_silu(x, W, b, s, p, act='silu', t=None, px=0):
     if act == 'relu':
         z = np.maximum(z, 0.0)
         return z if t is None else np.minimum(z, t)
+    if act == 'sigmoid':
+        return 1 / (1 + np.exp(-z))
     return z / (1 + np.exp(-z)) if act == 'silu' else z
 
 
@@ -468,7 +551,8 @@ if __name__ == '__main__':
     a = ap.parse_args()
     WCLIP = a.wclip
     DW = not a.no_dw
-    m0 = onnx.load(a.onnx)
+    m0 = load_model(a.onnx)
+    check_ops(m0, a.until)
     quant.set_input(m0)
     scales = quant.get_scales(m0, a.cal, a.kmax, a.zp, a.scales)
     mdl, nodes, idx, m = convert(a.onnx, a.until, quant.SIZE, scales, a.act)

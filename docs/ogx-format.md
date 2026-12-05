@@ -72,3 +72,19 @@ blobs    nblobs x 16 B  { u64 offset, u64 size }, then the blob data (64-aligned
   scale 1/255 (the ONNX input is RGB in [0,1]). Conv padval = the input tensor's zp. Add:
   `B = T (zp_o - 128) + T/2 - 64 (wA zp_a + wB zp_b)`.
 - Image pixel layout: HWC RGB, 3 bytes per pixel.
+
+## Converter op coverage vs the #2367 initial set (2026-12-05)
+`convert.py` refuses anything else before calibrating: exit status 1, `unsupported op <Op> (node '<name>')` for the first one in graph order that the
+requested outputs need. Every row below is exercised by `tools/onnx2nna/synth_test.py` (synthetic graphs, in `gate.sh`) or by yolov9-t / yoloxn.
+
+| #2367 op | Status |
+|---|---|
+| Conv, depthwise/grouped | yes (grouped densified, depthwise native; dilation and uneven padding refused) |
+| Add, Concat (axis 1, <= 4), Slice (axis 1), MaxPool, AveragePool | yes (constraints in `convert.build`) |
+| Upsample/Resize | nearest x2 only (also ConvTranspose 2x2/2 all-ones) |
+| SiLU, ReLU | yes, fused into the producing Conv (table activation) |
+| ReLU6 | yes: `Clip(0, t)` right after a Conv, attributes (opset < 11) or constant inputs, = ReLU with ceiling t |
+| Sigmoid | yes, fused after a Conv (32-segment fit over the calibrated pre-activation range + margin, within [-8, 8]) |
+| BatchNorm | folded into the Conv that feeds it (its only consumer); otherwise refused by name |
+| Pad, Reshape, Transpose | **not yet** (need executor ops; refused by name). Pad before a Conv could fold into its padding |
+| Gather, LSTM/GRU, attention, dynamic shapes, any other op | refused by name (non-goals in #2367) |

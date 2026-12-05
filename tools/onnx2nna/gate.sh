@@ -46,6 +46,8 @@ PY
 		python3 -I "$HERE/ogx_cmp.py" -e $E "$W/m.ogx" "$ONNA/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
 	done
 done
+echo "== op coverage on synthetic graphs (ReLU6 both Clip forms, Sigmoid, BatchNorm fold; named refusals)"
+python3 "$HERE/synth_test.py" "$CAL" "$EVAL" "$ONNA/ogx" cpu,oracle | tail -n 18
 if [ "${FULL:-0}" = 1 ]; then
 	# the whole network: six raw float head outputs (A_HEAD) bitwise on both engines, then the C decode
 	# against onnxruntime and the real integer pipeline end to end (set HEADS="six tensors" for other models)
