@@ -50,3 +50,8 @@ tools/ojzdl/nv12test.t41
 tools/ojzdl/nv12cvt
 tools/onna/pipeline
 tools/onna/pipeline.mips
+tools/onna/mx2test
+tools/onna/mx2test-t31.mips
+tools/onna/ogx-t31.mips
+tools/onna/nntest-t31.mips
+tools/onna/pipeline-t31.mips

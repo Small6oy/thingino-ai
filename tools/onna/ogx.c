@@ -9,6 +9,7 @@
 #include <string.h>
 #include <time.h>
 #include "ogx.h"
+#include "conv_mxu2.h"
 
 #define TENSOR_SZ 96
 #define OP_SZ 128
@@ -53,6 +54,12 @@ struct oop {
 	struct nna_silu tb;
 	const uint8_t *lut;	/* A_SILU_LUT: NNA_SILU_LUT bytes, shared between ops by the file */
 	struct nna_node nd;
+	int lutc_ok;
+	uint8_t *lutc;		/* mxu2 engine: this conv's SiLU table as a 32 KB LUT (same values as nna_requant_silu), made on first use */
+	int addlut_ok;
+	uint8_t *addlut;	/* mxu2 engine: an Add's 64 KB table (nna_add_lut), made on first use */
+	struct mx2conv mx;	/* conv_mxu2: prepared weights (made on first use) */
+	int mx_state;		/* 0 not tried, 1 ready, -1 this conv stays on conv_cpu */
 	int8_t *w2;		/* im2col weights (oc x kh*kw*ic) when the engine runs this conv as a 1x1 over im2col pixels */
 #ifdef ONNA_MXU3
 	struct nna_vrq *vrq;	/* per 32-oc block, for the MXU3 requant (made on first use) */
@@ -61,6 +68,8 @@ struct oop {
 
 struct ogx {
 	uint8_t *buf;
+	void *mx_scratch;	/* conv_mxu2 strip buffers */
+	size_t mx_bytes;
 	int nt, no;
 	struct otensor *t;
 	struct oop *op;
@@ -180,8 +189,9 @@ void ogx_free(struct ogx *m)
 		}
 	free(m->arena), free(m->ms);
 	free(m->S), free(m->lut), free(m->cols);
+	free(m->mx_scratch);
 	for (int i = 0; m->op && i < m->no; i++)
-		free(m->op[i].w2);
+		free(m->op[i].w2), free(m->op[i].lutc), free(m->op[i].addlut), mx2_free(&m->op[i].mx);
 #ifdef ONNA_MXU3
 	for (int i = 0; m->op && i < m->no; i++)
 		free(m->op[i].vrq);
@@ -346,6 +356,37 @@ long ogx_tensor_bytes(const struct ogx *m, int t) { return m->t[t].bytes; }
 const uint8_t *ogx_tensor(const struct ogx *m, int t) { return m->t[t].data; }
 
 /* the CPU reference: sums of int8 w * uint8 raw code, padding = padval, S[oy][ox][oc] */
+static int g_mxu2;	/* dense convs through conv_mxu2 (nn.c: the mxu2 engines) */
+
+void ogx_use_mxu2(int on) { g_mxu2 = on; }
+
+/* conv_mxu2 for a dense conv on the CPU engine: 0 done (sums in m->S), -1 not possible (use conv_cpu) */
+static int conv_mx(struct ogx *m, struct oop *o, const uint8_t *in, int H, int W, int ps)
+{
+	if (!g_mxu2)
+		return -1;
+	if (o->groups != 1) {
+		mx2_dw((const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, (int)o->oc, in, H, W, ps, m->S);
+		return 0;
+	}
+	if (!o->mx_state)
+		o->mx_state = mx2_prepare(&o->mx, (const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->oc, (int)o->ic) ? -1 : 1;
+	if (o->mx_state < 0)
+		return -1;
+	size_t need = mx2_scratch_bytes(&o->mx, (int)o->oc);
+
+	if (need > m->mx_bytes) {
+		void *p = realloc(m->mx_scratch, need);
+
+		if (!p)
+			return -1;
+		m->mx_scratch = p, m->mx_bytes = need;
+	}
+	mx2_conv(&o->mx, (int)o->kh, (int)o->kw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, (int)o->oc, (int)o->ic, in, H, W, ps,
+		 m->S, m->mx_scratch);
+	return 0;
+}
+
 static void conv_cpu(const struct oop *o, const uint8_t *in, int H, int W, int ps, int32_t *S)
 {
 	int OH = (H + 2 * (int)o->pad + o->attr[0] - (int)o->kh) / (int)o->stride + 1;
@@ -558,12 +599,32 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 			if (bad)
 				return -1;
 		}
+	} else if (!conv_mx(m, o, x->data, H, W, C)) {
+		if (check) {
+			int32_t *ref = malloc(sizeof(int32_t) * (size_t)(npx * o->oc));
+			long bad = 0;
+
+			if (!ref)
+				return -1;
+			conv_cpu(o, x->data, H, W, C, ref);
+			for (long k = 0; k < npx * (long)o->oc; k++)
+				bad += ref[k] != m->S[k];
+			free(ref);
+			fprintf(stderr, "ogx: op %d: conv %dx%d/%u %d->%u (%dx%d): mxu2 sums vs CPU: %ld of %ld differ\n", i,
+				o->kh, o->kw, o->stride, C, o->oc, H, W, bad, npx * (long)o->oc);
+			if (bad)
+				return -1;
+		}
 	} else {
 		conv_cpu(o, x->data, H, W, C, m->S);
 	}
 	if (o->act == A_SILU_LUT)
 		nna_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, y->data);
-	else if (o->act == A_SILU)
+	else if (o->act == A_SILU && g_mxu2 && (o->lutc || (o->lutc = malloc(NNA_SILU_LUT)))) {
+		if (!o->lutc_ok)
+			nna_silu_lut(&o->tb, o->lutc), o->lutc_ok = 1;
+		mx2_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lutc, y->data);
+	} else if (o->act == A_SILU)
 		nna_requant_silu(m->S, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, y->data);
 	else
 		nna_head(m->S, (int)npx, (int)o->oc, o->B, o->Fl, (float *)(void *)y->data);
@@ -626,6 +687,11 @@ static int run_copy(struct ogx *m, int i, const struct nna_be *be, int check)
 			}
 		} else
 #endif
+		if (g_mxu2 && !be && (o->addlut || (o->addlut = malloc(65536)))) {
+			if (!o->addlut_ok)
+				nna_add_lut(o->attr[0], o->attr[1], o->attr[2], o->attr[3], o->addlut), o->addlut_ok = 1;
+			nna_add_apply(a->data, b->data, (int)y->bytes, o->addlut, y->data);
+		} else
 		nna_add_ref(a->data, b->data, (int)y->bytes, o->attr[0], o->attr[1], o->attr[2], o->attr[3], y->data);
 	} else if (o->type == T_MAXPOOL) {	/* 5x5 stride 1 pad 2, padding never wins: nna_maxpool5 */
 		const struct otensor *x = &m->t[o->in[0]];

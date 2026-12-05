@@ -12,6 +12,7 @@
 #include <string.h>
 #include "nn.h"
 #include "ogx.h"
+#include "conv_mxu2.h"
 #ifdef ONNA_MXU3
 #include "be_mxu3.h"
 #endif
@@ -82,12 +83,21 @@ int nn_engine_open(const char *eng)
 		fprintf(stderr, "not a T41 build (make ogx-nna.mips)\n");
 		return 1;
 #endif
+	} else if (!strcmp(eng, "mxu2") || !strcmp(eng, "mxu2-ref")) {
+		/* the T31: dense convs on the MXU2 (exact sums as conv_cpu); mxu2-ref = the same algorithm in
+		 * portable C (host tests of everything but the SIMD kernel) */
+		if (!strcmp(eng, "mxu2") && !CONV_HAVE_MXU2) {
+			fprintf(stderr, "not a T31 build (make ogx-t31.mips)\n");
+			return 1;
+		}
+		ogx_use_mxu2(1);
 	} else if (strcmp(eng, "cpu")) {
 		fprintf(stderr, "nn: unknown engine %s\n", eng);
 		return 2;
 	}
 	g_bp = bp;
-	g_name = !strcmp(eng, "oracle") ? "oracle" : !strcmp(eng, "nna") ? "nna" : "cpu";
+	g_name = !strcmp(eng, "oracle") ? "oracle" : !strcmp(eng, "nna") ? "nna" : !strcmp(eng, "mxu2") ? "mxu2" :
+		 !strcmp(eng, "mxu2-ref") ? "mxu2-ref" : "cpu";
 	return 0;
 }
 

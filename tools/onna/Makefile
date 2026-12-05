@@ -86,7 +86,7 @@ ogxdec: ogxdec_main.c ogxdec.c ogxdec.h
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ ogxdec_main.c ogxdec.c -lm
 
 # ogx: the general OGX-format executor (docs/ogx-format.md); ORACLE=1 adds `-e oracle`
-OGXSRC = ogxmain.c ogx.c nn.c nnaeng.c nnacpu.c
+OGXSRC = ogxmain.c ogx.c conv_mxu2.c nn.c nnaeng.c nnacpu.c
 ifeq ($(ORACLE),1)
 OGXSRC += be_oracle.c oracle/nnaoracle.o
 endif
@@ -97,7 +97,7 @@ endif
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(OGXSRC) -pthread -lm
 
 # nntest: conformance test of the nn_* API (nn.h); ORACLE=1 for -e oracle
-NNSRC = nntest.c ogx.c nn.c nnaeng.c nnacpu.c
+NNSRC = nntest.c ogx.c conv_mxu2.c nn.c nnaeng.c nnacpu.c
 ifeq ($(ORACLE),1)
 NNSRC += be_oracle.c oracle/nnaoracle.o
 endif
@@ -108,14 +108,14 @@ endif
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(NNSRC) -pthread -lm
 
 # nntest-asan: the same under ASan + UBSan (host CPU engine), for `nntest -F` (corrupted blobs)
-nntest-asan: nntest.c ogx.c nn.c nnaeng.c nnacpu.c nn.h ogx.h nnacpu.h nnaeng.h
-	$(CC) -O1 -g $(WARN) $(FP) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ nntest.c ogx.c nn.c nnaeng.c nnacpu.c -pthread -lm
+nntest-asan: nntest.c ogx.c conv_mxu2.c nn.c nnaeng.c nnacpu.c nn.h ogx.h nnacpu.h nnaeng.h
+	$(CC) -O1 -g $(WARN) $(FP) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ nntest.c ogx.c conv_mxu2.c nn.c nnaeng.c nnacpu.c -pthread -lm
 
-nntest.mips: nntest.c ogx.c nn.c nn.h nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ nntest.c ogx.c nn.c nnaeng.c nnacpu.c be_mxu3.c -pthread -lm
+nntest.mips: nntest.c ogx.c conv_mxu2.c nn.c nn.h nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ nntest.c ogx.c conv_mxu2.c nn.c nnaeng.c nnacpu.c be_mxu3.c -pthread -lm
 
 # pipeline: preprocess (ojzdl_resize_nv12) + nn_run + decode in one process, timed per stage (host or MIPS)
-PLSRC = pipeline.c ogx.c nn.c nnaeng.c nnacpu.c ogxdec5.c ../ojzdl/ojzdl_resize.c
+PLSRC = pipeline.c ogx.c conv_mxu2.c nn.c nnaeng.c nnacpu.c ogxdec5.c ../ojzdl/ojzdl_resize.c
 pipeline: $(PLSRC) nn.h ogx.h ogxdec5.h
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(PLSRC) -pthread -lm
 
@@ -140,13 +140,31 @@ ogxmulti: oracle/nnaoracle.o
 endif
 	$(CC) $(CFLAGS) $(WARN) $(FP) -Wno-unused-function -o $@ ogxmulti.c $(filter-out ogxmain.c,$(OGXSRC)) -pthread -lm
 
-ogxmulti.mips: ogxmulti.c ogxmain.c ogx.c nn.c nn.h nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -Wno-unused-function -o $@ ogxmulti.c ogx.c nn.c nnaeng.c nnacpu.c be_mxu3.c -pthread -lm
+ogxmulti.mips: ogxmulti.c ogxmain.c ogx.c conv_mxu2.c nn.c nn.h nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -Wno-unused-function -o $@ ogxmulti.c ogx.c conv_mxu2.c nn.c nnaeng.c nnacpu.c be_mxu3.c -pthread -lm
 
 # ogx.mips: static T41 build of the CPU executor (-e cpu); MIPSCC=mipsel-linux-gnu-gcc works (glibc static runs on the uClibc board)
-ogx.mips: ogxmain.c ogx.c nn.c nn.h nnaeng.c nnacpu.c ogx.h nnacpu.h nnaeng.h
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -static -o $@ ogxmain.c ogx.c nn.c nnaeng.c nnacpu.c -pthread -lm
+ogx.mips: ogxmain.c ogx.c conv_mxu2.c nn.c nn.h nnaeng.c nnacpu.c ogx.h nnacpu.h nnaeng.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -static -o $@ ogxmain.c ogx.c conv_mxu2.c nn.c nnaeng.c nnacpu.c -pthread -lm
 
 # ogx-nna.mips: the same with `-e nna` (the real NNA through the MXU3 backend). Run it only with rvd stopped.
-ogx-nna.mips: ogxmain.c ogx.c nn.c nn.h nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ ogxmain.c ogx.c nn.c nnaeng.c nnacpu.c be_mxu3.c -pthread -lm
+ogx-nna.mips: ogxmain.c ogx.c conv_mxu2.c nn.c nn.h nnaeng.c nnacpu.c be_mxu3.c ogx.h nnacpu.h nnaeng.h be_mxu3.h mxu3.h hal_ivs_nna_pin.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ ogxmain.c ogx.c conv_mxu2.c nn.c nnaeng.c nnacpu.c be_mxu3.c -pthread -lm
+
+# T31 (Wyze v3, MXU2): the OGX executor with `-e mxu2` (dense convs on the MXU2, exact int32 sums), static mips32r2.
+# MIPSCC=mipsel-linux-gnu-gcc works; the MXU2 instructions are .word encodings (ojzdl/mxu2.h)
+T31SRC = ../ojzdl/ojzdl_mxu2.c
+T31FLAGS = -march=mips32r2 -DOGX_MXU2 -DOJZDL_MXU2 -static
+ogx-t31.mips: ogxmain.c ogx.c conv_mxu2.c conv_mxu2.h nn.c nn.h nnaeng.c nnacpu.c ogx.h nnacpu.h nnaeng.h $(T31SRC)
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ ogxmain.c ogx.c conv_mxu2.c nn.c nnaeng.c nnacpu.c $(T31SRC) -pthread -lm
+
+nntest-t31.mips: nntest.c ogx.c conv_mxu2.c conv_mxu2.h nn.c nn.h nnaeng.c nnacpu.c ogx.h nnacpu.h nnaeng.h $(T31SRC)
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ nntest.c ogx.c conv_mxu2.c nn.c nnaeng.c nnacpu.c $(T31SRC) -pthread -lm
+
+pipeline-t31.mips: $(PLSRC) $(T31SRC) conv_mxu2.c nn.h ogx.h ogxdec5.h
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ $(PLSRC) $(T31SRC) -pthread -lm
+
+mx2test: mx2test.c conv_mxu2.c conv_mxu2.h
+	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ mx2test.c conv_mxu2.c -lm
+mx2test-t31.mips: mx2test.c conv_mxu2.c conv_mxu2.h $(T31SRC)
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ mx2test.c conv_mxu2.c $(T31SRC) -lm

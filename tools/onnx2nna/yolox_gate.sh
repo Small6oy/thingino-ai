@@ -21,11 +21,16 @@ import quant
 quant.set_input(onnx.load(sys.argv[4]))
 quant.load_dir(sys.argv[3])[0].tofile(sys.argv[2] + '/img.rgb')
 PY
-for E in cpu oracle; do
+for E in cpu mxu2-ref oracle; do
 	python3 -I "$HERE/ogx_cmp.py" -e $E "$W/y.ogx" "$ONNA/ogx" "$W/img.rgb" 2>&1 | grep -E "vs golden|rror"
 done
-"$ONNA/nntest" "$W/img.rgb" "$W/y.ogx" 2>&1 | tail -n 1 | grep -q "nntest ok" || { echo "nntest FAILED"; exit 1; }
-echo "nntest ok (yoloxn)"
+for E in cpu mxu2-ref; do
+	"$ONNA/nntest" -e $E "$W/img.rgb" "$W/y.ogx" 2>&1 | tail -n 1 | grep -q "nntest ok" || { echo "nntest $E FAILED"; exit 1; }
+done
+echo "nntest ok (yoloxn: cpu, mxu2-ref)"
+# the T31 conv backend's algorithm (im2col, the 128 * sum(w) fold, padding) against a naive conv; the SIMD kernel itself runs on the board
+make -s -B -C "$ONNA" mx2test && "$ONNA/mx2test" 1500 | grep -q " 0 differ" || { echo "mx2test FAILED"; exit 1; }
+echo "mx2test ok (portable)"
 # the model package (#2367 layout): build, then verify = SHA256SUMS, byte-identical rebuild from source/ + convert.json, golden through nn_load
 LICENSE_FILE=${LICENSE_FILE:-/usr/share/common-licenses/Apache-2.0}
 make -s -C "$ONNA" nntest

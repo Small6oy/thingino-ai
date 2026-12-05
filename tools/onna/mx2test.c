@@ -1,0 +1,84 @@
+/*
+ * mx2test: conv_mxu2 against a naive int32 conv (conv_cpu's arithmetic) on random and extreme data:
+ * odd shapes (ic not a multiple of 16, oc not a multiple of 4, strides, pads incl. the asymmetric
+ * pad_x, 1x1, 3x3, 5x5), weights +-127, codes 0/255, padval 0..255. Built with -DOGX_MXU2 on the
+ * T31 it tests the SIMD kernel; on the host the portable one.
+ *
+ * Copyright (C) 2026 Thingino Project
+ * SPDX-License-Identifier: MIT
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "conv_mxu2.h"
+
+static unsigned rs = 12345;
+static unsigned rnd(void) { rs = rs * 1664525u + 1013904223u; return rs >> 8; }
+
+int main(int argc, char **argv)
+{
+	int cases = argc > 1 ? atoi(argv[1]) : 300, bad = 0, done = 0;
+
+	for (int n = 0; n < cases; n++) {
+		static const int ks[] = { 1, 1, 3, 3, 3, 5 }, ics[] = { 1, 3, 8, 16, 17, 32, 48, 64, 130 }, ocs[] = { 1, 2, 4, 5, 16, 18, 24, 32, 33 };
+		int kh = ks[rnd() % 6], kw = rnd() % 4 ? kh : ks[rnd() % 6], ic = ics[rnd() % 9], oc = ocs[rnd() % 9];
+		int stride = 1 + rnd() % 2, pad = kh > 1 ? (int)(rnd() % 3) : 0, px = kh > 1 && rnd() % 3 == 0 ? 1 : 0;
+		int H = 1 + rnd() % 20, W = 1 + rnd() % 20, ps = ic + (rnd() % 4 == 0 ? 3 : 0), padval = rnd() % 4 ? (int)(rnd() % 256) : (rnd() & 1 ? 0 : 255);
+		int mode = rnd() % 4;	/* 0 random, 1 extreme +-127 with x 0/255, 2 all +127 x 0, 3 all -127 x 0 */
+		int OH, OW;
+
+		if (kw != kh && pad >= kw)
+			pad = 0;
+		if (H + 2 * pad + px < kh || W + 2 * pad + px < kw)
+			continue;
+		OH = (H + 2 * pad + px - kh) / stride + 1, OW = (W + 2 * pad + px - kw) / stride + 1;
+		int8_t *w = malloc((size_t)kh * kw * oc * ic);
+		uint8_t *x = malloc((size_t)H * W * ps);
+		int32_t *S = malloc(sizeof(int32_t) * (size_t)OH * OW * oc), *R = malloc(sizeof(int32_t) * (size_t)OH * OW * oc);
+
+		for (long i = 0; i < (long)kh * kw * oc * ic; i++)
+			w[i] = mode == 0 ? (int8_t)((int)(rnd() % 255) - 127) : mode == 1 ? (rnd() & 1 ? 127 : -127) : mode == 2 ? 127 : -127;
+		for (long i = 0; i < (long)H * W * ps; i++)
+			x[i] = mode == 0 ? (uint8_t)rnd() : mode == 1 ? (rnd() & 1 ? 255 : 0) : mode == 2 ? 0 : 255;
+		if (mode == 2)		/* worst case of the pair sum: w 127, x code 0 (xs -128) */
+			padval = 0;
+		if (mode == 3)
+			padval = 255;
+		for (int oy = 0; oy < OH; oy++)
+			for (int ox = 0; ox < OW; ox++)
+				for (int o = 0; o < oc; o++) {
+					int32_t s = 0;
+
+					for (int ky = 0; ky < kh; ky++)
+						for (int kx = 0; kx < kw; kx++)
+							for (int i = 0; i < ic; i++) {
+								int iy = oy * stride + ky - pad, ix = ox * stride + kx - pad;
+								int v = iy < 0 || iy >= H || ix < 0 || ix >= W ? padval : x[((long)iy * W + ix) * ps + i];
+
+								s += w[(((long)ky * kw + kx) * oc + o) * ic + i] * v;
+							}
+					R[((long)oy * OW + ox) * oc + o] = s;
+				}
+		struct mx2conv c;
+
+		if (mx2_prepare(&c, w, kh, kw, oc, ic)) {
+			printf("prepare failed\n");
+			return 1;
+		}
+		void *sc = malloc(mx2_scratch_bytes(&c, oc));
+
+		mx2_conv(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, S, sc);
+		long nd = 0;
+
+		for (long i = 0; i < (long)OH * OW * oc; i++)
+			nd += S[i] != R[i];
+		if (nd) {
+			printf("DIFF case %d: %dx%d/%d pad %d+%d %d->%d on %dx%d ps %d padval %d mode %d: %ld of %ld\n", n, kh, kw, stride, pad, px, ic, oc, H, W, ps, padval, mode, nd, (long)OH * OW * oc);
+			bad++;
+		}
+		done++;
+		mx2_free(&c), free(sc), free(w), free(x), free(S), free(R);
+	}
+	printf("mx2test: %d cases, %d differ%s\n", done, bad, CONV_HAVE_MXU2 ? " (MXU2 kernel)" : " (portable)");
+	return bad != 0;
+}

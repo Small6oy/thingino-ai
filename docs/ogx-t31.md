@@ -55,6 +55,19 @@ measurement of a conv; it means an MXU2 dense-conv kernel is **worth writing**, 
 not plausible was extrapolated from the scalar reference and is withdrawn. Real-time (~10 fps) is still out of reach; ~1 fps may not be.
 Smaller models (yoloxn-class, which ship here) and audio remain the sure T31 targets.
 
+## T31 MXU2 conv backend (`-e mxu2`, 2026-12-04, Wyze v3): done, bit-exact
+`tools/onna/conv_mxu2.c` (engine `mxu2`; `mxu2-ref` = the same algorithm in portable C for host tests). Dense convs: im2col strips of 32 pixels as int8 `x ^ 0x80`
+(= x - 128), weights `[oc4][kp]` (kp = taps*ic up to 16, zero filled, -128 weights refused), `ojzdl_head4x4_mxu2` (DOTPS.h pair sums, at most 2*127*128 = 32512 so int16 holds for ANY data;
+DADDS.w widening to exact int32), then `S = acc + 128 * sum(w)` per output channel (padding pixels are `padval - 128`). Depthwise: a tight scalar loop (same sums).
+Two engine-side speedups that do not change a byte: the SiLU table requant goes through the 32 KB LUT (`nna_silu_lut`, built once per conv; the clamp is done in float before the rint, the rint is one `cvt.w.s`), and Add uses `nna_add_lut` (64 KB, once per op).
+Build: `make ogx-t31.mips nntest-t31.mips pipeline-t31.mips mx2test-t31.mips MIPSCC=mipsel-linux-gnu-gcc`.
+**Checks:** `mx2test` (random + extreme shapes/values, +-127 weights, codes 0/255, asymmetric pad, ic/oc not multiples of 16): 1,406 cases 0 differ on the board with the SIMD kernel (and on the host, portable); in `yolox_gate.sh`.
+yoloxn on the v3: `-c` every dense conv 0 differ, all three heads md5-equal to the host `-e cpu` run; package golden (`nntest-t31.mips -e mxu2 -G`, both frames) passes.
+yolov9-t on the v3: all six heads md5-equal to the host, 0 conv differs.
+**Speed (network only, rvd stopped; with rvd running about 20% slower):** yoloxn 6.35 s -> **0.78-0.80 s** steady (run 0 1.4 s: LUT builds); yolov9-t 11.9 s -> **0.78 s** (conv 0.74 s).
+Where yoloxn's time goes now: CPU requant ~0.35 s (the T31 FPU is slow, ~50 ns/element; an exact integer requant is the next lever), dense sums ~0.21 s (~1.5 GMAC/s, best-case kernel 3.5), depthwise sums ~0.2 s (scalar; an MXU2 pair-sum depthwise would fix it).
+Not done: QAT scales on this path, NV12 pipeline total on the v3 with the new engine, rvd-integrated figures.
+
 ## Parity: what "OGX replaces the legacy runtime" means (proposed; tolerances are the user's)
 Until a row passes, onnaq/ojzdl stay the shipping path on that chip, per shipped model. "Frozen" = no new features, bug fixes continue;
 all three runtimes coexist meanwhile (longer on the T31).
