@@ -118,6 +118,8 @@ process); all 114 fused requants 0 bytes differ; device detections on 60 frames 
 concat 2.5, add 2.0; 111 of 114 convs oc%16) vs **onnaq 55.7 ms** (46.6 best; conv 27, concat 12, stem 5, head 4, add 6) standalone. Conv is the OGX gap (54 vs 27 ms):
 the NNA depthwise/tiling path is untuned and the stem is not special-cased; concat is cheaper in OGX. Agreement with float on the 60 device frames, t = 0.3 / 0.4 / 0.5:
 OGX 96 / 91 / 100 %, onnaq 77 / 68 / 40 % (unshifted thresholds; see the score-shift note above).
+Per-op (`-TT`, T110): the **3-channel stem conv (op 0, 3x3/1 at 416x320, generic path with 3 of 32 lanes) is 12.3 ms of the 54 ms conv time** (onnaq's own stem path: 4.9 ms),
+the first depthwise (op 1) 3.6 ms; every other conv is <= 1.6 ms. So the stem is the first thing to fix (a stem path or a 4-channel/packed input), then the rest of the conv gap (about 42 vs 27 ms).
 Still open (was: NNA numbers on the T110, now done above) (`tools/onna/yoloxrun.sh`: engine sums, steady-state ms/frame for both runtimes, device detections), the T31 side (MXU2 conv, QAT scales).
 
 ## Decisions (user)
