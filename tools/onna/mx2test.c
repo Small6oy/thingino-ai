@@ -11,9 +11,49 @@
 #include <stdlib.h>
 #include <string.h>
 #include "conv_mxu2.h"
+#include "nnacpu.h"
 
 static unsigned rs = 12345;
 static unsigned rnd(void) { rs = rs * 1664525u + 1013904223u; return rs >> 8; }
+
+
+/* mx2_requant_lut (float clamp + cvt.w.s, unrolled) against nna_requant_silu on random sums, biases, scales (incl. values
+ * far outside the table domain) and random tables */
+static int rq_test(int cases)
+{
+	static uint8_t lut[NNA_SILU_LUT];
+	int bad = 0;
+
+	for (int n = 0; n < cases; n++) {
+		int16_t raw[64];
+		struct nna_silu tb;
+		int npx = 1 + rnd() % 40, noc = 1 + rnd() % 70;
+		int32_t *S = malloc(sizeof(int32_t) * (size_t)npx * noc), B[70];
+		float Fl[70];
+		uint8_t *a = malloc((size_t)npx * noc), *b = malloc((size_t)npx * noc);
+		int mag = rnd() % 4;
+
+		for (int i = 0; i < 32; i++)
+			raw[32 + i] = (int16_t)(rnd() % 30000 - 2000), raw[i] = (int16_t)(rnd() % 8000 - 3000);
+		nna_silu_load(&tb, raw);
+		nna_silu_lut(&tb, lut);
+		for (int c = 0; c < noc; c++) {
+			B[c] = (int32_t)(rnd() % 200000) - 100000;
+			Fl[c] = (float)(1 + rnd() % 100000) / 100000.0f * (mag == 0 ? 0.001f : mag == 1 ? 0.02f : mag == 2 ? 1.0f : 300.0f);
+		}
+		for (long i = 0; i < (long)npx * noc; i++)
+			S[i] = (int32_t)(rnd() % 4 ? (int)(rnd() % 400000) - 200000 : (int)(rnd() << 8) >> (rnd() % 8));
+		nna_requant_silu(S, npx, noc, B, Fl, &tb, a);
+		mx2_requant_lut(S, npx, noc, B, Fl, lut, b);
+		if (memcmp(a, b, (size_t)npx * noc)) {
+			printf("DIFF requant case %d (noc %d mag %d)\n", n, noc, mag);
+			bad++;
+		}
+		free(S), free(a), free(b);
+	}
+	printf("mx2test: requant %d cases, %d differ\n", cases, bad);
+	return bad;
+}
 
 int main(int argc, char **argv)
 {
@@ -79,6 +119,7 @@ int main(int argc, char **argv)
 		done++;
 		mx2_free(&c), free(sc), free(w), free(x), free(S), free(R);
 	}
+	bad += rq_test(cases);
 	printf("mx2test: %d cases, %d differ%s\n", done, bad, CONV_HAVE_MXU2 ? " (MXU2 kernel)" : " (portable)");
 	return bad != 0;
 }

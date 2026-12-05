@@ -164,7 +164,7 @@ nntest-t31.mips: nntest.c ogx.c conv_mxu2.c conv_mxu2.h nn.c nn.h nnaeng.c nnacp
 pipeline-t31.mips: $(PLSRC) $(T31SRC) conv_mxu2.c nn.h ogx.h ogxdec5.h
 	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ $(PLSRC) $(T31SRC) -pthread -lm
 
-mx2test: mx2test.c conv_mxu2.c conv_mxu2.h
-	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ mx2test.c conv_mxu2.c -lm
-mx2test-t31.mips: mx2test.c conv_mxu2.c conv_mxu2.h $(T31SRC)
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ mx2test.c conv_mxu2.c $(T31SRC) -lm
+mx2test: mx2test.c conv_mxu2.c conv_mxu2.h nnacpu.c
+	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ mx2test.c conv_mxu2.c nnacpu.c -lm
+mx2test-t31.mips: mx2test.c conv_mxu2.c conv_mxu2.h nnacpu.c $(T31SRC)
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ mx2test.c conv_mxu2.c nnacpu.c $(T31SRC) -lm

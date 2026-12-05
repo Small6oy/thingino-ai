@@ -66,7 +66,12 @@ yoloxn on the v3: `-c` every dense conv 0 differ, all three heads md5-equal to t
 yolov9-t on the v3: all six heads md5-equal to the host, 0 conv differs.
 **Speed (network only, rvd stopped; with rvd running about 20% slower):** yoloxn 6.35 s -> **0.78-0.80 s** steady (run 0 1.4 s: LUT builds); yolov9-t 11.9 s -> **0.78 s** (conv 0.74 s).
 Where yoloxn's time goes now: CPU requant ~0.35 s (the T31 FPU is slow, ~50 ns/element; an exact integer requant is the next lever), dense sums ~0.21 s (~1.5 GMAC/s, best-case kernel 3.5), depthwise sums ~0.2 s (scalar; an MXU2 pair-sum depthwise would fix it).
-Not done: QAT scales on this path, NV12 pipeline total on the v3 with the new engine, rvd-integrated figures.
+**One process, all stages, yoloxn on the v3 (`pipeline-t31.mips -e mxu2`, rvd stopped, 8 NV12 frames):** preprocess 14.6 ms, `nn_run` 781 ms, decode 2.5 ms, **total median 799 ms** (p95 824; cold first frame 1.29 s: the lazy LUT builds happen in run 0).
+**The gap that matters, same board, same minute, rvd stopped: ojzdl on the shipped `yoloxn-v1_t31.bin` = 104 ms (min of 10), OGX mxu2 = 781 ms, i.e. OGX is ~7.5x slower than the legacy T31 runtime.** So the T31 "speed in rvd" parity row is not met; the levers are the CPU requant (~0.35 s), the scalar depthwise (~0.2 s) and the dense kernel (~1.5 of 3.5 GMAC/s).
+Memory (VmHWM, static binary, incl. the 2.7 MB frame file): OGX mxu2 yoloxn 12.7 MB vs ojzdl 3.0 MB (the extra is mostly one 32 KB LUT per SiLU conv and a 64 KB LUT per Add, im2col scratch and the tensor arena; identical tables could be shared).
+Extra tests: `mx2test` also checks `mx2_requant_lut` against `nna_requant_silu` on random sums/biases/scales/tables (incl. values far outside the table domain): 20,000 cases on the v3 (real FPU `cvt.w.s`) 0 differ; `gate.sh` now runs `mxu2-ref` on every cut, the whole yolov9 network, `nntest`, and the ASan/UBSan blob fuzz.
+**QAT scales are not needed for OGX correctness:** `-e mxu2` (T31) and `-e nna` (T41) are each bit-exact to the host `-e cpu` on the same blob, so OGX outputs are byte-identical on both chips and the accuracy work (COCO AP50 23.0 vs onnaq 23.1) transfers unchanged. QAT scales would only matter for matching ojzdl's low-bit model.
+Not done: rvd-integrated figures (M3).
 
 ## Parity: what "OGX replaces the legacy runtime" means (proposed; tolerances are the user's)
 Until a row passes, onnaq/ojzdl stay the shipping path on that chip, per shipped model. "Frozen" = no new features, bug fixes continue;

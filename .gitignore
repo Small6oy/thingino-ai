@@ -55,3 +55,4 @@ tools/onna/mx2test-t31.mips
 tools/onna/ogx-t31.mips
 tools/onna/nntest-t31.mips
 tools/onna/pipeline-t31.mips
+tools/ojzdl/ojzdlrun.mips
