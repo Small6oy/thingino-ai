@@ -1,0 +1,42 @@
+# Throwaway Frigate for the Mirage ZMQ detector (tools: deploy/frigate-test/run.sh).
+# Reads $TEST_RTSP (a restream, not the camera), records nothing, detects at 1 fps.
+mqtt:
+  enabled: false
+detectors:
+  mirage:
+    type: zmq
+    endpoint: tcp://mirage-detector:5555
+    request_timeout_ms: 30000
+model:
+  # Not loaded by Frigate: the zmq detector only sends the file name, and mirage-frigate answers
+  # "model_available". labelmap = `mirage-frigate labelmap`.
+  path: /config/mirage.cact
+  labelmap_path: /config/labelmap.txt
+  width: 512
+  height: 512
+  input_tensor: nhwc
+  input_pixel_format: rgb
+  input_dtype: int
+record:
+  enabled: false
+snapshots:
+  enabled: true
+  retain:
+    default: 1
+cameras:
+  test-cam:
+    ffmpeg:
+      inputs:
+        - path: "{FRIGATE_TEST_RTSP}"
+          roles: [detect]
+    detect:
+      enabled: true
+      fps: 1
+      width: 640
+      height: 360
+    objects:
+      track: [person, car, dog, bicycle, motorcycle, truck]
+      filters:
+        person: {min_score: 0.3, threshold: 0.4}
+        car: {min_score: 0.3, threshold: 0.4}
+version: 0.18-0

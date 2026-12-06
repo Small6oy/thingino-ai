@@ -1,0 +1,5 @@
+/target
+/vendor
+*.jpg
+._*
+.DS_Store
