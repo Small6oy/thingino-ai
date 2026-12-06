@@ -433,6 +433,25 @@
     }
    },
    "alternates": []
+  },
+  {
+   "id": "x86-cactus/vlm-mirage-512x512/v1",
+   "name": "Mirage (Cactus-Compute): small vision model for scene description, open-vocabulary boxes, masks and OCR; evaluated for Frigate, not adopted",
+   "task": "vlm",
+   "classes": [
+    "open-vocabulary"
+   ],
+   "status": "deprecated",
+   "soc": [
+    "x86_64"
+   ],
+   "runtime": "cactus",
+   "input": "512x512",
+   "file": "x86-cactus/vlm-mirage-512x512/v1/model.cact",
+   "bytes": 21611043,
+   "md5": "25a7fd4b011a219bca851928bea0f425",
+   "ap50": null,
+   "alternates": []
   }
  ]
 }

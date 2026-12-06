@@ -7,6 +7,7 @@
 | [aitest/](aitest/) | on-camera benchmark harness: grabs a frame from rvd at a fixed rate, runs a backend (JZDL or ncnn), reports per-phase ms, CPU, RSS and detections, can save frames. `build.sh` cross-builds it. |
 | [nna/](nna/README.md) | T41 NNA (venus) runners `nnatest` / `nnappp`, their build, and the `t41l2` L2/ORAM module. |
 | [nnaop/](nnaop/README.md) | NumPy model of venus on the T41 NNA (toward an open runtime), checked against a QEMU trace. Notes: [docs/nna-runtime.md](../docs/nna-runtime.md). |
+| [mirage/](mirage/README.md) | **concluded, not adopted (2026-12-07):** Rust test bed for the Mirage vision model (Cactus-Compute) as a Frigate event describer and zmq detector; x86 timing, box hit rate and caption quality. |
 | [onna/](onna/README.md) | open runtime for the T41 NNA in C (venus-compatible `.bin`): on a Wyze Cam v4 its output equals venus's, with no nmem and no soc-nna. Notes: [docs/nna-runtime.md](../docs/nna-runtime.md). |
 
 The training pipeline and both exporters are in [train/](../train/). Ingenic runtime libraries,

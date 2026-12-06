@@ -1,0 +1,19 @@
+# Started/stopped by deploy/frigate-test/run.sh only.
+name: mirage-frigate-test
+services:
+  frigate-mirage-test:
+    image: ghcr.io/blakeblackshear/frigate:stable
+    container_name: frigate-mirage-test
+    shm_size: 256mb
+    environment:
+      FRIGATE_TEST_RTSP: ${TEST_RTSP}
+    volumes:
+      - ${TEST_DIR}/config:/config
+      - ${TEST_DIR}/media:/media/frigate
+    ports: ["127.0.0.1:8601:5000"]
+    networks: [home]
+    cpus: 1.5
+    restart: "no"
+networks:
+  home:
+    external: true

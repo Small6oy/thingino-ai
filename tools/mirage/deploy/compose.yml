@@ -1,0 +1,40 @@
+# mirage-frigate. Build first: tools/build.sh (image mirage-frigate:local).
+#   docker compose -p mirage-frigate -f deploy/compose.yml up -d                     # genai only
+#   docker compose -p mirage-frigate -f deploy/compose.yml --profile detector up -d  # + detector
+# Frigate (docker network "home") reaches them as http://mirage-genai:8099/v1 and
+# tcp://mirage-detector:5555. Host port 8596 = genai for scripts/HA (POST /v1/describe).
+name: mirage-frigate
+services:
+  mirage-genai:
+    image: mirage-frigate:local
+    container_name: mirage-genai
+    command: ["genai"]
+    environment:
+      MIRAGE_THREADS: "2"        # leave cores for Frigate; descriptions are per event
+      RUST_LOG: info
+    ports: ["8596:8099"]
+    networks: [home]
+    restart: unless-stopped
+    cpus: 2
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "/app/mirage-frigate", "health", "127.0.0.1:8099"]
+      interval: 60s
+
+  mirage-detector:
+    image: mirage-frigate:local
+    container_name: mirage-detector
+    command: ["detector"]
+    profiles: [detector]
+    environment:
+      MIRAGE_THREADS: "4"
+      MIRAGE_CONF: "0.25"
+      RUST_LOG: info
+    networks: [home]
+    restart: "no"
+    cpus: 4
+    mem_limit: 1g
+
+networks:
+  home:
+    external: true
