@@ -111,7 +111,7 @@ Options: `--epochs N`, `--bs N`, `--lr X`, `--workers N` (data-loading processes
 your camera), `--coco-root DIR` (local COCO 2017 store, or set `COCO_ROOT`; otherwise images
 are fetched per URL), `--t41-convert` (try the converter on a non-x86-64 machine), `--ogx-act pwl|lut` (SiLU
 activation mode for `yolov9t` OGX export; default `pwl`), `--ogx-eval N` (number of
-val frames for host int8 OGX AP50 evaluation when `--arch yolov9t`; default `200`,
+val frames for host int8 OGX AP50 evaluation when `--arch yolov9t`; default `600`,
 `0` to skip), `--no-ema` (disable `ModelEMA` for `yolov9t`). Defaults on CUDA and
 XPU: batch 64, lr 1e-3. `--bs 16 --lr 5e-4` reproduces the original Mac run. On an Arc Pro B70
 the full build is CPU-bound on image decode, so raise `--workers` before changing the batch size.
@@ -170,8 +170,8 @@ It prints the folder with the results, `out/full/`:
 
 When running `--arch yolov9t`, `out/full/` produces `model.onnx` (float export),
 `model.ogx` (quantized OGX model via `tools/onnx2ogx/convert.py`), `model.conf`
-(`decode = dfl`), `report.json`, `log.txt`, `checkpoint.pt`, and `ogx/` (quantization
-log, calibration data, and `--dump-c` reference outputs).
+(`decode = dfl`), `report.json`, `log.txt`, `checkpoint.pt`, and `ogx/`
+(calibration/eval frames in `calib/` and `eval/`, plus `scales.json`).
 
 Send `model_t31.bin`, `model_t41.onnx`, `model_t41.bin` (if present), `report.json`, `log.txt` and
 `checkpoint.pt` back to the person who asked you to run this (about 9 MB).

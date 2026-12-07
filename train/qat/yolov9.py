@@ -49,17 +49,17 @@ def load_state(path):
 
 
 def fold_conv_bn(conv, bn):
-    """Fold Conv2d (with optional bias) + BatchNorm2d -> (W, B) float32 numpy/tensor."""
-    W = conv.weight.detach().float()
-    b = conv.bias.detach().float() if conv.bias is not None else torch.zeros(W.shape[0], dtype=torch.float32)
-    g = bn.weight.detach().float()
-    be = bn.bias.detach().float()
-    mu = bn.running_mean.detach().float()
-    var = bn.running_var.detach().float()
+    """Fold Conv2d (with optional bias) + BatchNorm2d -> (W, B) float32 tensors."""
+    W = conv.weight.detach().double()
+    b = conv.bias.detach().double() if conv.bias is not None else torch.zeros(W.shape[0], dtype=torch.float64)
+    g = bn.weight.detach().double()
+    be = bn.bias.detach().double()
+    mu = bn.running_mean.detach().double()
+    var = bn.running_var.detach().double()
     k = g / torch.sqrt(var + bn.eps)
     Wf = W * k.view(-1, 1, 1, 1)
     bf = (b - mu) * k + be
-    return Wf, bf
+    return Wf.float(), bf.float()
 
 
 # ------------------------------------------------------------------ building blocks
@@ -97,9 +97,9 @@ class RepConv(nn.Module):
     def fused_wb(self):
         w3, b3 = self.conv1.fused_wb()
         w1, b1 = self.conv2.fused_wb()
-        w = w3.clone()
-        w[:, :, 1, 1] += w1[:, :, 0, 0]
-        return w, b3 + b1
+        w = w3.double().clone()
+        w[:, :, 1, 1] += w1.double()[:, :, 0, 0]
+        return w.float(), (b3.double() + b1.double()).float()
 
 
 class Bottleneck(nn.Module):
@@ -1012,8 +1012,8 @@ def build_onnx_yolov9(net, in_h, in_w):
         [helper.make_tensor_value_info('images', TensorProto.FLOAT, [1, 3, in_h, in_w])],
         out_infos, inits,
     )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 12)], producer_name='thingino-ai')
-    model.ir_version = 7
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 13)], producer_name='thingino-ai')
+    model.ir_version = 8
     model = shape_inference.infer_shapes(model)
     onnx.checker.check_model(model)
     return model
@@ -1026,7 +1026,7 @@ def export_yolov9_onnx(net, in_h, in_w, path, check_frames=None):
     net = net.eval().cpu()
     model = build_onnx_yolov9(net, in_h, in_w)
     onnx.save(model, path)
-    rep = dict(onnx_bytes=os.path.getsize(path), opset=12, outputs=['box8', 'cls8', 'box16', 'cls16', 'box32', 'cls32'])
+    rep = dict(onnx_bytes=os.path.getsize(path), opset=13, outputs=['box8', 'cls8', 'box16', 'cls16', 'box32', 'cls32'])
     if check_frames:
         try:
             import onnxruntime as ort
