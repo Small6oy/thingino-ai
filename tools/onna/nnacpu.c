@@ -82,7 +82,7 @@ void nna_add_ref(const uint8_t *a, const uint8_t *b, int n, int wa, int wb, int3
 		 uint8_t *out)
 {
 	for (int i = 0; i < n; i++) {
-		long long num = 64LL * (wa * a[i] + wb * b[i]) + B;
+		long long num = 64LL * ((long long)wa * a[i] + (long long)wb * b[i]) + B;	/* 64-bit: wa/wb come from the file */
 		long long qq = num / T;
 
 		if ((num % T) && ((num < 0) != (T < 0)))
@@ -199,6 +199,68 @@ void nna_silu_lut(const struct nna_silu *tb, uint8_t lut[NNA_SILU_LUT])
 	}
 }
 
+
+/* the definition (onnaq's qsum() with shift 2), exact in 64 bits: slow on a 32-bit core (a library division per byte) */
+void nna_requant_qsum_ref(const int32_t *S, int npx, int noc, const int32_t *B, const int32_t *T, const uint8_t *post, uint8_t *q)
+{
+	for (long p = 0; p < npx; p++)
+		for (int c = 0; c < noc; c++) {
+			int64_t r = 4 * (int64_t)S[p * noc + c] + B[c], t = T[c], u = r / t - (r % t && r < 0) + 128;
+
+			u = u < 0 ? 0 : u > 255 ? 255 : u;
+			q[p * noc + c] = post ? post[u] : (uint8_t)u;
+		}
+}
+
+/* the same bytes without a division per element: f = r * (1/T) in float, outside +-300 the answer is the clamp, inside
+ * q = (int)f is within 1 of floor(r / T) (the float error is ~1e-5 there) and the exact remainder r - q T moves it onto
+ * the floor. A sum that does not fit 32 bits (the converter keeps |4 S + B| < 2^31) takes the 64-bit definition. */
+void nna_requant_qsum(const int32_t *S, int npx, int noc, const int32_t *B, const int32_t *T, const uint8_t *post, uint8_t *q)
+{
+	float *rcp = malloc(sizeof(float) * (size_t)noc);
+
+	if (!rcp) {
+		nna_requant_qsum_ref(S, npx, noc, B, T, post, q);
+		return;
+	}
+	for (int c = 0; c < noc; c++)
+		rcp[c] = 1.0f / (float)T[c];
+	for (long p = 0; p < npx; p++)
+		for (int c = 0; c < noc; c++) {
+			int64_t r = 4 * (int64_t)S[p * noc + c] + B[c];
+			int32_t t = T[c], u;
+
+			if (r > INT32_MAX || r < INT32_MIN) {
+				int64_t v = r / t - (r % t && r < 0) + 128;
+
+				u = v < 0 ? 0 : v > 255 ? 255 : (int32_t)v;
+			} else {
+				int32_t r32 = (int32_t)r;
+				float f = (float)r32 * rcp[c];
+
+				if (f > 300.0f) {
+					u = 255;
+				} else if (f < -300.0f) {
+					u = 0;
+				} else {
+					int32_t k = (int32_t)f;
+					int64_t rem = r32 - (int64_t)k * t;
+
+					if (rem < 0)
+						k--, rem += t;
+					else if (rem >= t)
+						k++, rem -= t;
+					if (rem < 0)
+						k--, rem += t;
+					else if (rem >= t)
+						k++;
+					u = k + 128 < 0 ? 0 : k + 128 > 255 ? 255 : k + 128;
+				}
+			}
+			q[p * noc + c] = post ? post[u] : (uint8_t)u;
+		}
+	free(rcp);
+}
 
 void nna_requant_lut(const int32_t *S, int npx, int noc, const int32_t *B, const float *Fl,
 		     const uint8_t lut[NNA_SILU_LUT], uint8_t *q)

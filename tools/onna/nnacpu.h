@@ -31,6 +31,11 @@ void nna_silu_lut(const struct nna_silu *t, uint8_t lut[NNA_SILU_LUT]);
 void nna_requant_lut(const int32_t *S, int npx, int noc, const int32_t *B, const float *Fl,
 		     const uint8_t lut[NNA_SILU_LUT], uint8_t *q);
 
+/* the NNA's QSUM requant (what it computes through BT; onnaq's qsum() with shift 2): u = clamp(floor((4 S + B) / T) + 128, 0, 255),
+ * then q = post[u] (post NULL: q = u). T > 0 */
+void nna_requant_qsum_ref(const int32_t *S, int npx, int noc, const int32_t *B, const int32_t *T, const uint8_t *post, uint8_t *q);
+void nna_requant_qsum(const int32_t *S, int npx, int noc, const int32_t *B, const int32_t *T, const uint8_t *post, uint8_t *q);
+
 /* t = rint(f32(S + B) * Fl) for nvec vectors of 16 sums sharing one 16-channel block's B and Fl
  * (S and t: nvec x 16 int32). MXU3 when built with ONNA_MXU3, else the scalar float32 path. */
 void nna_requant_t(const int32_t *S, int nvec, const int32_t *B16, const float *Fl16, int32_t *t);

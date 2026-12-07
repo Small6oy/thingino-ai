@@ -1,0 +1,6 @@
+# The Python packages the converter and the gate run with. Pinned: the converter calibrates through onnxruntime, and the determinism
+# hashes (blob and scale table) are only comparable between runs with the same versions (convert.json records them).
+onnx==1.23.2
+onnxruntime==1.32.0
+numpy==2.5.5
+pillow==13.0.0
