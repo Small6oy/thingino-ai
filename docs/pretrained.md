@@ -113,9 +113,11 @@ on the T31; it suits the T41's NNA better.
 
 ## YOLOv9-T for OGX (`train/qat/yolov9.py`, `--arch yolov9t`)
 
-MIT-licensed `MultimediaTechLab/YOLO` `v9-t` architecture (2.0M eval params, GELAN + `RepNCSPELAN` +
-`AConv` + `SPPELAN`, 3 anchor-free DFL heads at strides 8/16/32 with `reg_max=16`). Trains in float
-with ModelEMA (disable with `--no-ema`), PGI auxiliary supervision (`0.25x` aux weight), Task-Aligned
+MIT-licensed `MultimediaTechLab/YOLO` `v9-t` architecture (2.02M eval params, 1.25 GMACs at
+416x320, 280 OGX ops; GELAN + `RepNCSPELAN` + `AConv` + `SPPELAN`, 3 anchor-free DFL heads at
+strides 8/16/32 with `reg_max=16`), replacing the unverified `dbro` OGX proof-of-concept fixture
+once a trained release is published. Trains in float with ModelEMA (disable with `--no-ema`), PGI
+auxiliary supervision (`0.25x` aux weight), Task-Aligned
 Assigner + CIoU + DFL + BCE loss, and optional DFL KL + class BCE distillation from
 `--distill yolov9_s|yolov9_m|yolov9_c` ([distillation.md](distillation.md)). Fuses `RepConv` + `BatchNorm`
 into single `3x3` SiLU convs and exports directly to float ONNX and universal `.ogx` via

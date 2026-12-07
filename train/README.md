@@ -152,7 +152,8 @@ For **publishable open models** (no Ingenic weights), use `--arch yoloxn` (YOLOX
 Apache-2.0), or `--arch yolov9t` (YOLOv9-T, MIT, float ONNX -> `.ogx` via `tools/onnx2ogx/convert.py`
 instead of JZDL/magik QAT) — see [docs/pretrained.md](../docs/pretrained.md) and
 `scripts/train-open-3class.sh`. For knowledge distillation from a larger YOLOX teacher
-(`--distill yolox_s|yolox_m|float`, anchor architectures), see [docs/distillation.md](../docs/distillation.md).
+(`--distill yolox_s|yolox_m|float`, anchor architectures) or YOLOv9 teacher
+(`--distill yolov9_s|yolov9_m|yolov9_c` for `yolov9t`), see [docs/distillation.md](../docs/distillation.md).
 
 ## When it finishes
 

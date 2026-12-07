@@ -51,7 +51,7 @@ Licence: every YOLOX teacher is Apache-2.0 and every YOLOv9 teacher (`yolov9_s`,
 | `yolov9_m` | 20.1M | — | — | — |
 | `yolov9_c` | 25.5M | — | — | — |
 | (student `yoloxn`) | 0.90M | 0.34 | 2.6–2.9 GB (Phase 1) / 7.2–7.3 GB (Phase 2 QAT) | — |
-| (student `yolov9t`) | 2.0M | ~2.5 | — | — |
+| (student `yolov9t`) | 2.02M | 1.25 | — | — |
 
 Measured on an NVIDIA RTX Spark N1X (`sm_121`, CUDA 13.4, PyTorch 2.14, bf16, `bs=64`, with PR #83's
 compiled `channels_last` frozen teacher). Start with `--quick` (~1–2 min on a Blackwell-class GPU);

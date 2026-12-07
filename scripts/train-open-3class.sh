@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fine-tune the openly licensed detectors for three classes: person, pet, vehicle (no package).
-# For a GPU machine. Every model it makes starts from Apache-2.0 weights and open data only,
+# For a GPU machine. Every model it makes starts from Apache-2.0 or MIT weights and open data only,
 # so the results can be published.
 #
 # Usage: scripts/train-open-3class.sh [yoloxn|yoloxt|yolov9t|mnv4n|both] [extra build_model.py options...]
