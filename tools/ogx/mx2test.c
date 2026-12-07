@@ -146,7 +146,7 @@ static int dw_test(int cases)
 			printf("dw prepare failed\n");
 			return 1;
 		}
-		mx2_dw_lut(&d, stride, pad, px, padval, x, H, W, ps, lut, qb);
+		mx2_dw_lut(&d, stride, pad, px, padval, x, H, W, ps, lut, qb, 0);
 		if (memcmp(qa, qb, (size_t)OH * OW * oc)) {
 			printf("DIFF dw case %d: %dx%d/%d pad %d+%d oc %d on %dx%d ps %d padval %d mode %d\n", n, kh, kw, stride, pad, px, oc, H, W, ps, padval, mode);
 			bad++;
@@ -162,7 +162,7 @@ static int dw_test(int cases)
 			nna_silu_lut(&tb, flut);
 			d.amul = mx2_fit_requant(flut, dy, &d.anc);
 			mx2_requant_lut(S, OH * OW, oc, B, Fl, flut, qa);
-			mx2_dw_lut(&d, stride, pad, px, padval, x, H, W, ps, flut, qc);
+			mx2_dw_lut(&d, stride, pad, px, padval, x, H, W, ps, flut, qc, 0);
 			if (d.amul == 0.0f || memcmp(qa, qc, (size_t)OH * OW * oc)) {
 				printf("DIFF dw fitted case %d: %dx%d/%d pad %d+%d oc %d on %dx%d ps %d padval %d mode %d (dy %d anc %d amul %g)\n", n, kh, kw, stride, pad, px, oc, H, W, ps, padval, mode, dy, d.anc, d.amul);
 				bad++;
@@ -181,12 +181,12 @@ static int dw_test(int cases)
 				struct mx2dw dq;
 				const uint8_t *pt = (n & 1) ? post : NULL;
 
-				if (mx2_dw_prepare_qsum(&dq, w, kh, kw, oc, B, Tq, pt)) {
+				if (mx2_dw_prepare_qsum(&dq, w, kh, kw, oc, B, Tq, pt, 0, 255)) {
 					printf("dw qsum prepare failed\n");
 					return 1;
 				}
 				nna_requant_qsum_ref(S, OH * OW, oc, B, Tq, pt, qa);
-				mx2_dw_lut(&dq, stride, pad, px, padval, x, H, W, ps, pt, qb);
+				mx2_dw_lut(&dq, stride, pad, px, padval, x, H, W, ps, pt, qb, 0);
 				if (memcmp(qa, qb, (size_t)OH * OW * oc)) {
 					printf("DIFF dw qsum case %d: %dx%d/%d pad %d+%d oc %d on %dx%d\n", n, kh, kw, stride, pad, px, oc, H, W);
 					bad++;
@@ -456,7 +456,7 @@ static int silu_vec_test(void)
 
 					mx2_conv(&c2, 1, 1, 1, 0, 0, 0, oc, oc, x2, 16, 16, oc, S2, sc2);
 					nna_requant_silu(S2, 256, oc, B1, F1, &tb, qa2);
-					mx2_conv_lut(&c2, 1, 1, 1, 0, 0, 0, oc, oc, x2, 16, 16, oc, &rq2, qb2, sc2);
+					mx2_conv_lut(&c2, 1, 1, 1, 0, 0, 0, oc, oc, x2, 16, 16, oc, &rq2, qb2, 0, sc2);
 					if (memcmp(qa2, qb2, (size_t)256 * oc)) {
 						printf("DIFF silu_vec sweep blk %d oc %d\n", blk, oc);
 						bad++;
@@ -475,7 +475,7 @@ static int silu_vec_test(void)
 
 			mx2_conv(&c, 1, 1, 1, 0, 0, 0, oc, oc, x, H, W, oc, S, sc);
 			nna_requant_silu(S, npx, oc, B, Fl, &tb, qa);
-			mx2_conv_lut(&c, 1, 1, 1, 0, 0, 0, oc, oc, x, H, W, oc, &rq, qb, sc);
+			mx2_conv_lut(&c, 1, 1, 1, 0, 0, 0, oc, oc, x, H, W, oc, &rq, qb, 0, sc);
 			if (memcmp(qa, qb, (size_t)npx * oc)) {
 				printf("DIFF silu_vec kind %d oc %d\n", kind, oc);
 				bad++;
@@ -563,7 +563,7 @@ int main(int argc, char **argv)
 			struct mx2rq rq = { Bq, Fq, lut, 0, NULL, NULL, 0.0f, 0, NULL, NULL };
 
 			mx2_requant_lut(S, OH * OW, oc, Bq, Fq, lut, qa);
-			mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rq, qb, sc);
+			mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rq, qb, 0, sc);
 			if (memcmp(qa, qb, (size_t)OH * OW * oc)) {
 				printf("DIFF fused case %d: %dx%d/%d pad %d+%d %d->%d on %dx%d\n", n, kh, kw, stride, pad, px, ic, oc, H, W);
 				bad++;
@@ -581,7 +581,7 @@ int main(int argc, char **argv)
 				struct mx2rq rqf = { Bq, Fq, flut, 0, NULL, NULL, amul, anc, NULL, NULL };
 
 				mx2_requant_lut(S, OH * OW, oc, Bq, Fq, flut, qa);
-				mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rqf, qf, sc);
+				mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rqf, qf, 0, sc);
 				if (amul == 0.0f || memcmp(qa, qf, (size_t)OH * OW * oc)) {
 					printf("DIFF fused fit case %d: %dx%d/%d pad %d+%d %d->%d on %dx%d (dy %d anc %d)\n", n, kh, kw, stride, pad, px, ic, oc, H, W, dy, anc);
 					bad++;
@@ -605,7 +605,7 @@ int main(int argc, char **argv)
 				struct mx2rq rq = { Bq, NULL, NULL, 1, Tq, n & 1 ? post : NULL, 0.0f, 0, NULL, NULL };
 
 				nna_requant_qsum_ref(S, OH * OW, oc, Bq, Tq, rq.post, qa);
-				mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rq, qb, sc);
+				mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rq, qb, 0, sc);
 				if (memcmp(qa, qb, (size_t)OH * OW * oc)) {
 					printf("DIFF fused qsum case %d: %dx%d/%d pad %d+%d %d->%d on %dx%d\n", n, kh, kw, stride, pad, px, ic, oc, H, W);
 					bad++;
@@ -722,7 +722,7 @@ int main(int argc, char **argv)
 
 					mx2_conv(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, S, sc);
 					mx2_requant_lut(S, npx, oc, B, Fl, flut, qa);
-					mx2_conv_lut(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, &rq, qb, sc);
+					mx2_conv_lut(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, &rq, qb, 0, sc);
 					if (memcmp(qa, qb, (size_t)npx * oc)) {
 						printf("DIFF pw_i16 ic %d oc %d npx %d\n", ic, oc, npx);
 						bad++;
@@ -792,7 +792,7 @@ int main(int argc, char **argv)
 				if (mx2_qsum_safe(w, k * k, oc, ic, B, T)) {
 					struct mx2qs qs;
 
-					if (mx2_qsum_prepare(&qs, w, k * k, oc, ic, B, T, pt))
+					if (mx2_qsum_prepare(&qs, w, k * k, oc, ic, B, T, pt, 0, 255))
 						return 1;
 					if (mode <= 2 && !qs.fit) {
 						printf("qsum fit expected 1 for mode %d\n", mode);
@@ -805,7 +805,7 @@ int main(int argc, char **argv)
 					struct mx2rq rq = { B, NULL, NULL, 1, T, pt, 0.0f, 0, NULL, &qs };
 
 					nna_requant_qsum_ref(S, npx, oc, B, T, pt, qa);
-					mx2_conv_lut(&mc, k, k, 1, pad, 0, 128, oc, ic, x, H, W, ic, &rq, qb, sc);
+					mx2_conv_lut(&mc, k, k, 1, pad, 0, 128, oc, ic, x, H, W, ic, &rq, qb, 0, sc);
 					if (memcmp(qa, qb, (size_t)npx * oc)) {
 						printf("DIFF dense qs mode %d: %dx%d %d->%d\n", mode, k, k, ic, oc);
 						bad++;
@@ -853,10 +853,10 @@ int main(int argc, char **argv)
 						post[u] = (uint8_t)(255 - u);
 					pt = post;
 				}
-				if (mx2_dw_prepare_qsum(&dq, w, k, k, oc, B, T, pt))
+				if (mx2_dw_prepare_qsum(&dq, w, k, k, oc, B, T, pt, 0, 255))
 					return 1;
 				nna_requant_qsum_ref(S, OH * OW, oc, B, T, pt, qa);
-				mx2_dw_lut(&dq, st, pad, 0, 128, x, H, W, oc, pt, qb);
+				mx2_dw_lut(&dq, st, pad, 0, 128, x, H, W, oc, pt, qb, 0);
 				if (memcmp(qa, qb, (size_t)OH * OW * oc)) {
 					printf("DIFF dw qs mode %d: %dx%d s%d oc%d\n", mode, k, k, st, oc);
 					bad++;
@@ -949,7 +949,7 @@ int main(int argc, char **argv)
 
 						mx2_conv(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, S, sc);
 						nna_requant_silu(S, npx, oc, B, Fl, &tb, qa);
-						mx2_conv_lut(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, &rq, qb, sc);
+						mx2_conv_lut(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, &rq, qb, 0, sc);
 						if (memcmp(qa, qb, (size_t)npx * oc)) {
 							printf("DIFF pw_i16_silu ic %d oc %d npx %d\n", ic, oc, npx);
 							bad++;
@@ -1013,6 +1013,346 @@ int main(int argc, char **argv)
 						ex_done++;
 						mx2_free(&mc), free(sc), free(w), free(x), free(S), free(R);
 					}
+		}
+		{	/* strided qps > oc checks (concat aliasing): unaligned ch_off = 24, qps = oc + 40, sentinel bytes preserved */
+			static const int q_cfgs[][4] = {
+				{ 1, 16, 16, 1 },	/* 1x1 wi16 */
+				{ 1, 48, 32, 1 },	/* 1x1 non-wi16 */
+				{ 3, 16, 16, 1 },	/* 3x3 ring ic%16==0 */
+				{ 3, 24, 32, 2 },	/* 3x3 ring ic=24 stride 2 */
+			};
+			static uint8_t flut[NNA_SILU_LUT];
+			struct nna_silu tb;
+
+			for (int i = 0; i < 32; i++)
+				tb.dy[i] = 1020, tb.y[i] = (int16_t)(1020 * i);
+			nna_silu_lut(&tb, flut);
+			int anc = 0;
+			float amul = mx2_fit_requant(flut, 1020, &anc);
+			struct mx2silu sv;
+
+			mx2_silu_prepare(&sv, tb.y, tb.dy);
+			for (size_t ci = 0; ci < sizeof(q_cfgs) / sizeof(*q_cfgs); ci++) {
+				int k = q_cfgs[ci][0], ic = q_cfgs[ci][1], oc = q_cfgs[ci][2], st = q_cfgs[ci][3];
+				int pad = k == 3 ? 1 : 0, H = 9, W = 13;
+				int OH = (H + 2 * pad - k) / st + 1, OW = (W + 2 * pad - k) / st + 1;
+				long npx = (long)OH * OW;
+				int ch_off = 24, qps = oc + 40;
+				int8_t *w = malloc((size_t)k * k * oc * ic);
+				uint8_t *x = malloc((size_t)H * W * ic);
+				int32_t *S = malloc(sizeof(int32_t) * (size_t)npx * oc);
+				int32_t *B = malloc(sizeof(int32_t) * (size_t)oc);
+				int32_t *T = malloc(sizeof(int32_t) * (size_t)oc);
+				float *Fl = malloc(sizeof(float) * (size_t)oc);
+				uint8_t *qa = malloc((size_t)npx * oc), *qb0 = malloc((size_t)npx * qps + 32);
+				uint8_t *qb = (uint8_t *)(((uintptr_t)qb0 + 15) & ~(uintptr_t)15);
+				uint8_t post[256];
+
+				for (long i = 0; i < (long)k * k * oc * ic; i++)
+					w[i] = (int8_t)((int)(rnd() % 255) - 127);
+				for (long i = 0; i < (long)H * W * ic; i++)
+					x[i] = (uint8_t)rnd();
+				for (int o = 0; o < oc; o++) {
+					B[o] = (int32_t)(rnd() % 20000) - 10000;
+					Fl[o] = (float)(1 + rnd() % 1000) / 50000.0f;
+					T[o] = 30 + (int32_t)(rnd() % 4000);
+				}
+				for (int u = 0; u < 256; u++)
+					post[u] = (uint8_t)(u > 210 ? 210 : u);
+				struct mx2conv mc;
+
+				if (mx2_prepare(&mc, w, k, k, oc, ic))
+					return 1;
+				void *sc = malloc(mx2_scratch_bytes(&mc, oc));
+
+				mx2_conv(&mc, k, k, st, pad, 0, 128, oc, ic, x, H, W, ic, S, sc);
+				for (int mode = 0; mode < 3; mode++) {
+					struct mx2qs qs;
+					struct mx2rq rq = { B, Fl, flut, 0, NULL, NULL, amul, anc, NULL, NULL };
+
+					if (mode == 1) {
+						rq.silu = &sv, rq.amul = 0.0f, rq.anc = 0;
+						nna_requant_silu(S, (int)npx, oc, B, Fl, &tb, qa);
+					} else if (mode == 2) {
+						if (mx2_qsum_prepare(&qs, w, k * k, oc, ic, B, T, post, 0, 255))
+							return 1;
+						rq = (struct mx2rq){ B, NULL, NULL, 1, T, post, 0.0f, 0, NULL, &qs };
+						nna_requant_qsum_ref(S, (int)npx, oc, B, T, post, qa);
+					} else {
+						mx2_requant_lut(S, (int)npx, oc, B, Fl, flut, qa);
+					}
+					memset(qb, 0xa5, (size_t)npx * qps);
+					mx2_conv_lut(&mc, k, k, st, pad, 0, 128, oc, ic, x, H, W, ic, &rq, qb + ch_off, qps, sc);
+					for (long p = 0; p < npx; p++)
+						for (int c = 0; c < qps; c++) {
+							uint8_t want = (c >= ch_off && c < ch_off + oc) ? qa[p * oc + (c - ch_off)] : 0xa5;
+
+							if (qb[p * qps + c] != want) {
+								printf("DIFF qps conv cfg %zu mode %d p %ld c %d\n", ci, mode, p, c);
+								bad++;
+								goto next_qps_conv;
+							}
+						}
+next_qps_conv:
+					if (mode == 2)
+						mx2_qsum_free(&qs);
+					ex_done++;
+				}
+				mx2_free(&mc), free(sc), free(w), free(x), free(S), free(B), free(T), free(Fl), free(qa), free(qb0);
+			}
+			for (int dk = 1; dk <= 3; dk += 2) {	/* dw1x1 and dw3x3 strided qps */
+				int oc = 32, st = dk == 3 ? 2 : 1, pad = dk == 3 ? 1 : 0, H = 9, W = 13;
+				int OH = (H + 2 * pad - dk) / st + 1, OW = (W + 2 * pad - dk) / st + 1;
+				long npx = (long)OH * OW;
+				int ch_off = 24, qps = oc + 40;
+				int8_t *w = malloc((size_t)dk * dk * oc);
+				uint8_t *x = malloc((size_t)H * W * oc);
+				int32_t *S = malloc(sizeof(int32_t) * (size_t)npx * oc);
+				int32_t *B = malloc(sizeof(int32_t) * (size_t)oc);
+				int32_t *T = malloc(sizeof(int32_t) * (size_t)oc);
+				float *Fl = malloc(sizeof(float) * (size_t)oc);
+				uint8_t *qa = malloc((size_t)npx * oc), *qb0 = malloc((size_t)npx * qps + 32);
+				uint8_t *qb = (uint8_t *)(((uintptr_t)qb0 + 15) & ~(uintptr_t)15);
+				uint8_t post[256];
+
+				for (long i = 0; i < (long)dk * dk * oc; i++)
+					w[i] = (int8_t)((int)(rnd() % 255) - 127);
+				for (long i = 0; i < (long)H * W * oc; i++)
+					x[i] = (uint8_t)rnd();
+				for (int o = 0; o < oc; o++) {
+					B[o] = (int32_t)(rnd() % 20000) - 10000;
+					Fl[o] = (float)(1 + rnd() % 1000) / 50000.0f;
+					T[o] = 30 + (int32_t)(rnd() % 4000);
+				}
+				for (int u = 0; u < 256; u++)
+					post[u] = (uint8_t)(u > 210 ? 210 : u);
+				mx2_dw(w, dk, dk, st, pad, 0, 128, oc, x, H, W, oc, S);
+				for (int mode = 0; mode < 2; mode++) {
+					struct mx2dw dq;
+
+					if (mode == 0) {
+						if (mx2_dw_prepare(&dq, w, dk, dk, oc, B, Fl))
+							return 1;
+						dq.amul = amul, dq.anc = anc;
+						mx2_requant_lut(S, (int)npx, oc, B, Fl, flut, qa);
+					} else {
+						if (mx2_dw_prepare_qsum(&dq, w, dk, dk, oc, B, T, post, 0, 255))
+							return 1;
+						nna_requant_qsum_ref(S, (int)npx, oc, B, T, post, qa);
+					}
+					memset(qb, 0xa5, (size_t)npx * qps);
+					mx2_dw_lut(&dq, st, pad, 0, 128, x, H, W, oc, mode == 0 ? flut : post, qb + ch_off, qps);
+					for (long p = 0; p < npx; p++)
+						for (int c = 0; c < qps; c++) {
+							uint8_t want = (c >= ch_off && c < ch_off + oc) ? qa[p * oc + (c - ch_off)] : 0xa5;
+
+							if (qb[p * qps + c] != want) {
+								printf("DIFF qps dw dk %d mode %d p %ld c %d\n", dk, mode, p, c);
+								bad++;
+								goto next_qps_dw;
+							}
+						}
+next_qps_dw:
+					mx2_dw_free(&dq);
+					ex_done++;
+				}
+				free(w), free(x), free(S), free(B), free(T), free(Fl), free(qa), free(qb0);
+			}
+		}
+		/* dadds_qs unit tests: 1x1 PW and 3x3 DW with wrapping int16 accumulators,
+		 * both x_lo == 0 and x_lo > 0, dense and unaligned strided qps outputs. */
+		{
+			static const int pw_ics[] = { 16, 32, 64, 128 };
+			static const int pw_ocs[] = { 16, 32 };
+			static const int pw_npx[] = { 4, 13, 35 };
+			static const int xr_lo[] = { 0, 5 };
+			static const int xr_hi[] = { 63, 70 };
+
+			for (size_t ii = 0; ii < sizeof(pw_ics) / sizeof(*pw_ics); ii++) {
+				for (size_t oi = 0; oi < sizeof(pw_ocs) / sizeof(*pw_ocs); oi++) {
+					for (size_t ni = 0; ni < sizeof(pw_npx) / sizeof(*pw_npx); ni++) {
+						for (int xi = 0; xi < 2; xi++) {
+							int ic = pw_ics[ii], oc = pw_ocs[oi], npx = pw_npx[ni];
+							int x_lo = xr_lo[xi], x_hi = xr_hi[xi];
+							int w_budget = 65535 / (x_hi - x_lo);
+							int ch_off = 24, qps = xi ? (oc + 40) : 0;
+							int out_s = qps ? qps : oc;
+							int8_t *w = malloc((size_t)oc * ic);
+							uint8_t *x = malloc((size_t)npx * ic);
+							int32_t *S = malloc(sizeof(int32_t) * (size_t)npx * oc);
+							int32_t *B = malloc(sizeof(int32_t) * (size_t)oc);
+							int32_t *T = malloc(sizeof(int32_t) * (size_t)oc);
+							uint8_t *qa = malloc((size_t)npx * oc);
+							uint8_t *qb0 = malloc((size_t)npx * out_s + 32);
+							uint8_t *qb = (uint8_t *)(((uintptr_t)qb0 + 15) & ~(uintptr_t)15);
+							uint8_t post[256];
+							struct mx2conv mc;
+							struct mx2qs qs;
+							int lo = xi ? 13 : 0, hi = 211;
+							const uint8_t *pt = xi ? post : NULL;
+
+							if (xi)
+								for (int u = 0; u < 256; u++)
+									post[u] = (uint8_t)(u < lo ? lo : u > hi ? hi : u);
+							for (int o = 0; o < oc; o++) {
+								int rem = w_budget;
+								int wsum = 0;
+								for (int c = 0; c < ic; c++) {
+									int max_a = rem / (ic - c);
+									int8_t v = 0;
+									if (max_a > 0) {
+										int mag = 1 + (int)(rnd() % (unsigned)(max_a > 120 ? 120 : max_a));
+										int neg = (o & 1) ? (c % 5 != 0) : (c % 7 == 0);
+										v = (int8_t)(neg ? -mag : mag);
+									}
+									w[o * ic + c] = v;
+									rem -= v < 0 ? -v : v;
+									wsum += v;
+								}
+								T[o] = 150 + (int32_t)(rnd() % 350);
+								B[o] = -wsum * ((x_lo + x_hi) / 2) + (int32_t)(rnd() % 64) * T[o];
+							}
+							for (long i = 0; i < (long)npx * ic; i++)
+								x[i] = (uint8_t)(x_lo + (int)(rnd() % (unsigned)(x_hi - x_lo + 1)));
+							if (mx2_prepare(&mc, w, 1, 1, oc, ic))
+								return 1;
+							if (!mx2_qsum_safe(w, 1, oc, ic, B, T)) {
+								printf("dadds pw unsafe: ic %d oc %d\n", ic, oc);
+								return 1;
+							}
+							if (mx2_qsum_prepare(&qs, w, 1, oc, ic, B, T, pt, x_lo, x_hi))
+								return 1;
+							if (!qs.fit || !qs.dadds_ok) {
+								printf("dadds pw expected fit & dadds_ok: ic %d oc %d fit=%d dadds=%d\n",
+								       ic, oc, qs.fit, qs.dadds_ok);
+								bad++;
+							}
+							void *sc = malloc(mx2_scratch_bytes(&mc, oc));
+							mx2_conv(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, S, sc);
+							nna_requant_qsum_ref(S, npx, oc, B, T, pt, qa);
+							memset(qb, 0xa5, (size_t)npx * out_s);
+							struct mx2rq rq = { B, NULL, NULL, 1, T, pt, 0.0f, 0, NULL, &qs };
+							mx2_conv_lut(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, &rq,
+							             qb + (qps ? ch_off : 0), qps, sc);
+							for (int p = 0; p < npx; p++) {
+								for (int c = 0; c < out_s; c++) {
+									uint8_t want = (!qps || (c >= ch_off && c < ch_off + oc))
+										? qa[p * oc + (qps ? c - ch_off : c)] : 0xa5;
+									if (qb[p * out_s + c] != want) {
+										printf("DIFF dadds pw ic %d oc %d npx %d xi %d p %d c %d got %u want %u\n",
+										       ic, oc, npx, xi, p, c, qb[p * out_s + c], want);
+										bad++;
+										goto next_dadds_pw;
+									}
+								}
+							}
+next_dadds_pw:
+							mx2_qsum_free(&qs);
+							mx2_free(&mc), free(sc), free(w), free(x), free(S), free(B), free(T), free(qa), free(qb0);
+							ex_done++;
+						}
+					}
+				}
+			}
+
+			static const int dw_ocs[] = { 16, 32 };
+			static const int dw_sts[] = { 1, 2 };
+			static const int dw_pads[] = { 1, 0 };
+			static const int dw_padxs[] = { 0, 1 };
+
+			for (size_t oi = 0; oi < sizeof(dw_ocs) / sizeof(*dw_ocs); oi++) {
+				for (size_t si = 0; si < sizeof(dw_sts) / sizeof(*dw_sts); si++) {
+					for (int pi = 0; pi < 2; pi++) {
+						for (int mode = 0; mode < 2; mode++) {
+							int oc = dw_ocs[oi], st = dw_sts[si];
+							int pad = dw_pads[pi], padx = dw_padxs[pi];
+							int H = 9, W = 13;
+							int OH = (H + 2 * pad + padx - 3) / st + 1;
+							int OW = (W + 2 * pad + padx - 3) / st + 1;
+							int npx = OH * OW;
+							int ch_off = 24, qps = mode ? (oc + 40) : 0;
+							int out_s = qps ? qps : oc;
+							int8_t *w = malloc((size_t)9 * oc);
+							uint8_t *x = malloc((size_t)H * W * oc);
+							int32_t *S = malloc(sizeof(int32_t) * (size_t)npx * oc);
+							int32_t *B = malloc(sizeof(int32_t) * (size_t)oc);
+							int32_t *T = malloc(sizeof(int32_t) * (size_t)oc);
+							uint8_t *qa = malloc((size_t)npx * oc);
+							uint8_t *qb0 = malloc((size_t)npx * out_s + 32);
+							uint8_t *qb = (uint8_t *)(((uintptr_t)qb0 + 15) & ~(uintptr_t)15);
+							uint8_t post[256];
+							struct mx2dw dq;
+							const uint8_t *pt = mode ? post : NULL;
+
+							if (mode)
+								for (int u = 0; u < 256; u++)
+									post[u] = (uint8_t)(u < 11 ? 11 : u > 205 ? 205 : u);
+							for (int o = 0; o < oc; o++) {
+								int wsum = 0;
+								for (int t = 0; t < 9; t++) {
+									int mag = 75 + (int)(rnd() % 35);
+									int neg = (o & 1) ? (t < 7) : (t >= 8);
+									int8_t v = (int8_t)(neg ? -mag : mag);
+									w[t * oc + o] = v;
+									wsum += v;
+								}
+								T[o] = 160 + (int32_t)(rnd() % 340);
+								B[o] = -wsum * 31 + (int32_t)(rnd() % 64) * T[o];
+							}
+							for (long i = 0; i < (long)H * W * oc; i++)
+								x[i] = (uint8_t)(rnd() % 64);
+							if (!mx2_qsum_safe(w, 9, oc, 1, B, T)) {
+								printf("dadds dw unsafe: oc %d\n", oc);
+								return 1;
+							}
+							if (mx2_dw_prepare_qsum(&dq, w, 3, 3, oc, B, T, pt, 0, 63))
+								return 1;
+							if (!dq.qs_fit || !dq.dadds_ok) {
+								printf("dadds dw expected fit & dadds_ok: oc %d fit=%d dadds=%d\n",
+								       oc, dq.qs_fit, dq.dadds_ok);
+								bad++;
+							}
+							for (int oy = 0; oy < OH; oy++) {
+								for (int ox = 0; ox < OW; ox++) {
+									for (int c = 0; c < oc; c++) {
+										int32_t acc = 0;
+										for (int ky = 0; ky < 3; ky++) {
+											int iy = oy * st - pad + ky;
+											for (int kx = 0; kx < 3; kx++) {
+												int ix = ox * st - pad + kx;
+												int xv = (iy >= 0 && iy < H && ix >= 0 && ix < W)
+													? x[(iy * W + ix) * oc + c] : 0;
+												acc += xv * w[(ky * 3 + kx) * oc + c];
+											}
+										}
+										S[(oy * OW + ox) * oc + c] = acc;
+									}
+								}
+							}
+							nna_requant_qsum_ref(S, npx, oc, B, T, pt, qa);
+							memset(qb, 0xa5, (size_t)npx * out_s);
+							mx2_dw_lut(&dq, st, pad, padx, 0, x, H, W, oc, pt,
+							           qb + (qps ? ch_off : 0), qps);
+							for (int p = 0; p < npx; p++) {
+								for (int c = 0; c < out_s; c++) {
+									uint8_t want = (!qps || (c >= ch_off && c < ch_off + oc))
+										? qa[p * oc + (qps ? c - ch_off : c)] : 0xa5;
+									if (qb[p * out_s + c] != want) {
+										printf("DIFF dadds dw oc %d st %d pi %d mode %d p %d c %d got %u want %u\n",
+										       oc, st, pi, mode, p, c, qb[p * out_s + c], want);
+										bad++;
+										goto next_dadds_dw;
+									}
+								}
+							}
+next_dadds_dw:
+							mx2_dw_free(&dq);
+							free(w), free(x), free(S), free(B), free(T), free(qa), free(qb0);
+							ex_done++;
+						}
+					}
+				}
+			}
 		}
 		printf("mx2test: extra %d cases, %d differ\n", ex_done, bad);
 	}
