@@ -1,5 +1,5 @@
 /*
- * ogx executor, M1 slice (see ogx.h, docs/ogx-format.md).
+ * ogx executor (see ogx.h, docs/ogx-format.md).
  *
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT

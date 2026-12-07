@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Thingino Project
 # SPDX-License-Identifier: MIT
 # ogxrun.sh: runs ON the T41 camera, from /mnt/mmcblk0p1 (the only place it writes). Needs ogx-nna.mips (ogxdec.mips and r40?.dets optional), full.ogx,
-# f40{0,1,2}.rgb and the host -e cpu outputs d40{0,1,2}.* there. Stops rvd (ASK THE USER FIRST), checks that nothing
+# f40{0,1,2}.rgb and the host -e cpu outputs d40{0,1,2}.* there. Stops rvd (agree that with the camera's owner first), checks that nothing
 # holds soc-nna, runs -e nna -c on 3 frames (stops at the first failure), times 3 runs, restores with S31raptor restart.
 # one-off: stop rvd, run ogx-nna.mips on the NNA, restore. Works only under /mnt/mmcblk0p1.
 D=/mnt/mmcblk0p1

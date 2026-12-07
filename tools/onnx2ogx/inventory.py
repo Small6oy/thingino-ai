@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Thingino Project
 # SPDX-License-Identifier: MIT
-"""ONNX inventory for the general runtime (M0): op histogram, Conv MACs, I/O, op coverage.
+"""ONNX inventory for OGX: op histogram, Conv MACs, I/O, op coverage.
 
   inventory.py model.onnx [model2.onnx ...]
 
 Prints per model: inputs/outputs with shapes, op histogram (SiLU = Sigmoid*x counted apart),
 Conv MACs (needs shape inference; Cout*Cin/groups*kh*kw*Hout*Wout), and which ops fall outside
-the executor's planned op set (COVERED: NNA/CPU lowering exists or is planned for M1; FLOAT_CPU:
+the executor's planned op set (COVERED: lowered by the converter and executor; FLOAT_CPU:
 float32 CPU fallback; anything else = needs work or export-time refusal).
 Needs the `onnx` package.
 """
@@ -17,7 +17,8 @@ import sys
 import onnx
 from onnx import shape_inference
 
-# Ops the M1 executor lowers (int8 NNA conv + CPU kernels in nnacpu.c, or planned for yolov9-t).
+# Ops the OGX converter and executor handle (int8 NNA conv + CPU kernels in nnacpu.c), plus a few it folds or does not support yet
+# (Pad, Reshape, Transpose: convert.py refuses them by name).
 COVERED = {'Conv', 'ConvTranspose', 'Add', 'Mul', 'Sigmoid', 'Concat', 'Slice', 'Split', 'MaxPool',
            'AveragePool', 'Resize', 'Relu', 'Clip', 'Pad', 'Reshape', 'Transpose', 'Identity',
            'BatchNormalization'}

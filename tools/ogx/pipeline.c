@@ -2,7 +2,7 @@
  * pipeline: the whole camera-side chain in ONE process, timed per stage: NV12 640x360 -> RGB 416x320 (ojzdl_resize_nv12),
  * nn_run (OGX yoloxn), anchor decode + NMS (ogxdec5). The first real consumer of nn.h.
  *   pipeline [-e cpu|nna|oracle] [-n frames] [-r fps] [-p secs] model.ogx frames.nv12 anchors8 anchors16 anchors32
- * -r paces the frames (a detector's rate, as nnvd would run it; default: back to back); -p prints a report every
+ * -r paces the frames (a detector's rate, as a detector daemon would run it; default: back to back); -p prints a report every
  * secs seconds: frames, per-stage median / worst over that interval, VmRSS / VmHWM, detections (a soak).
  * The class count comes from the heads: 3 anchors x (5 + classes) channels. -u unlinks model and frames once they are
  * read (a camera with no SD card holds them in tmpfs, i.e. RAM).

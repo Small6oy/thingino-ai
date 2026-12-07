@@ -6,10 +6,10 @@ conv; Slice / Concat (channel axis) / AveragePool become copy-like ops whose ten
 (union-find class), so they are byte copies and need no rescale. Activations are u8, zero point 128
 (the image: scale 1/255, zero point 0).
 
-  convert.py model.onnx out.ogx [--until TENSOR] [--size 320] [--calib 8] [--check 4]
+  convert.py model.onnx out.ogx --cal DIR [--eval DIR] [--scales FILE] [--until TENSOR] [--check N] [--strict]
 
---until: convert only what TENSOR needs, and make it the model output (default: --layers-like cut
-at the first unsupported op is NOT done: unsupported ops are an error, listed by name).
+--until: convert only what TENSOR needs, and make it the model output (unsupported ops are an error, listed
+by name; the graph is not cut at the first one).
 Checks (floats from onnxruntime):
   per layer : each conv fed the dequantized GOLDEN input of that layer vs its float conv + SiLU
               (catches converter bugs without compounding drift; want <= ~1.5 output LSB)

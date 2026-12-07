@@ -4,7 +4,7 @@
 # yoloxrun.sh: runs ON a T41 camera from /mnt/mmcblk0p1/yx (the only place it writes): yoloxn v1 through OGX
 # (ogx-nna.mips, yoloxn.ogx) against the legacy onnaq.mips (yoloxn-v1_t41.bin) on the NNA, on frames f<N>.rgb
 # (416x320 RGB) with the host -e cpu results d<N>.<tensor> for the first frame. Needs ogxdec.mips.
-# Stops rvd (ASK THE USER FIRST), checks that nothing holds soc-nna, restores with S31raptor restart.
+# Stops rvd (agree that with the camera's owner first), checks that nothing holds soc-nna, restores with S31raptor restart.
 # Output: per frame ogx_<N>.dets / onnaq_<N>.dets (x1 y1 x2 y2 score class), timing on stdout.
 D=/mnt/mmcblk0p1/yx
 cd $D || exit 1

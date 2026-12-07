@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Thingino Project
 # SPDX-License-Identifier: MIT
 """What does the camera's preprocessing (NV12 640x360 -> RGB 416x320 stretch through ojzdl_resize_nv12: BT.601 full range, jzdl bilinear)
-cost the FLOAT yoloxn, compared with the PIL path every accuracy number in docs/ogx-t31.md used?
+cost the FLOAT yoloxn, compared with the PIL path every accuracy number in docs/ogx-results.md used?
   prep_cmp.py model.onnx model.conf imgdir nv12cvt_binary [N] [--ogx model.ogx ogx_binary] [--dump out.pkl]
 Each image is squash-resized to 640x360, converted to NV12 (BT.601 full range, 2x2 chroma average, the inverse of the camera's decode), then
   A  PIL BILINEAR from the original straight to 416x320 (the reference used so far)

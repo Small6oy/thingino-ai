@@ -1,6 +1,6 @@
 /*
  * ogx: executor for the general OGX model format (docs/ogx-format.md), beside onnaq.
- * M1 slice: Conv (+ SiLU or float head) on HWC uint8 codes. Convs run through nnaeng (a backend
+ * Conv (with its fused requant), Slice, Concat, Add, pools, Resize on HWC uint8 codes. Convs run through nnaeng (a backend
  * `be`, or the CPU reference when be == NULL); the requant is nnacpu's.
  *
  * Copyright (C) 2026 Thingino Project
