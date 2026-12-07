@@ -6,10 +6,15 @@ Design and roadmap for Thingino on-camera AI detection.
 - [tasks.md](tasks.md) — phased task breakdown with gates (v3 first).
 - [done.md](done.md) — tasks.md items that are implemented (and, where it applies, verified on a camera).
 - [benchmark.md](benchmark.md) — how we benchmark against the Aqara G100.
-- [jzdl-runtime.md](jzdl-runtime.md) — ojzdl, our own T31 JZDL runtime: bit-identical to libjzdl, MXU2 kernels, as fast on the camera.
-- [nna-runtime.md](nna-runtime.md) — toward an open T41 NNA runtime: what venus does, layer by layer, reproduced exactly in NumPy.
+- [jzdl-runtime.md](jzdl-runtime.md) — ojzdl, our own T31 JZDL runtime: bit-identical to libjzdl, MXU2 kernels, faster on the camera.
+- [jzdl-format.md](jzdl-format.md) — JZDL v4/v5 binary format, layer types, arithmetic, and weight layouts.
+- [nna-runtime.md](nna-runtime.md) — onna, our own open T41 NNA runtime: what venus does, layer by layer, with `0 B` `nmem`.
 - [ogx.md](ogx.md) — OGX (Open General ONNX): ONNX models on the T41 NNA and the T31 MXU2 without the closed toolchain (format, `nn_*` API, package, measurements: `ogx-*.md`).
+- [one-model-two-exports.md](one-model-two-exports.md) — shared training weights exported for both T31 (JZDL) and T41 (ONNX/NNA).
+- [pretrained.md](pretrained.md) — open pretrained starting checkpoints and evaluations.
+- [model-types.md](model-types.md) — supported architectures and graph layouts.
+- [model-conf.md](model-conf.md) — model config / sidecar format.
 - [distillation.md](distillation.md) — training the camera model from a bigger teacher (YOLOX-S/M/L) or from its own float net; GPU guidance.
 - [aqara-g100-detections.md](aqara-g100-detections.md) — the G100 detection/event catalog (the commercial reference we borrow from).
 
-Household/LAN operational detail (camera addresses, build host) is kept in private notes, not here. The JZDL model-format notes migrate here next (held while a training run uses them).
+Household/LAN operational detail (camera addresses, build host) is kept in private notes, not here.

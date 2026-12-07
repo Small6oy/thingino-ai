@@ -26,9 +26,9 @@ float head convs. The converter refuses any other op **by name** before calibrat
 
 ## How it relates to the other runtimes
 `onnaq` (T41, venus `.bin`) and `ojzdl` (T31, jzdl `.bin`) are bit-exact open replacements of Ingenic's runtimes and keep shipping: `ojzdl`
-is still the faster T31 path (`OGX -e mxu2` is about 1.35x slower on yoloxn, see [ogx-results.md](ogx-results.md)). OGX is the path for models
+is still the faster default T31 path vs 8-bit `OGX -e mxu2` (~1.42x on yoloxn), while `--target t31` (6-bit PTQ + modular `int16` `DADDS.h`) brings `OGX -e mxu2` to near-parity (~95.7–96.9 ms vs ~93.7–94.7 ms, ~1.01–1.02x, see [ogx-results.md](ogx-results.md)). OGX is the path for models
 those toolchains cannot carry (YOLOv9 with Resize / Slice), for ONNX models in general, and for one format across both chips. On the T41 it beats
-onnaq on the average time of the same network. OGX reuses onnaq's NNA/CPU requant code (`tools/onna/nnaeng.c`, `nnacpu.c`) and keeps its own T31 MXU2 kernels in `tools/ogx/conv_mxu2.c` (sharing only instruction encodings in `tools/ojzdl/mxu2.h`; `pipeline-t31.mips` links `ojzdl_vresize_mxu2` from `tools/ojzdl/ojzdl_mxu2.c`).
+onnaq on the average time of the same network. OGX reuses onnaq's NNA/CPU requant code (`tools/onna/nnaeng.c`, `nnacpu.c`) on T41/CPU and shares the T31 MXU2 instruction encodings (`tools/ojzdl/mxu2.h`) and core MXU2 primitives (`tools/ojzdl/ojzdl_mxu2.c`: `ojzdl_pw_dadds_qs_mxu2`, `ojzdl_dw_row_dadds_qs_mxu2`, `ojzdl_head4x4_mxu2`, `ojzdl_head_scale_mxu2`, `ojzdl_copy_rows_mxu2`, `ojzdl_input_mxu2`, and `ojzdl_vresize_mxu2`) with `ojzdl`, keeping OGX-specific 3x3/depthwise/small-ic kernels, SiLU/QSUM requant, Add, and AvgPool in `tools/ogx/conv_mxu2.c`.
 
 For the camera software, `tools/ogx/nn.h` is the backend contract: its shape is that of `libraptor_hal_nn` (gtxaspec/raptor-hal#30), and
 [ogx-nn-api.md](ogx-nn-api.md) maps one onto the other. The converter and the package format live here.
@@ -37,7 +37,7 @@ For the camera software, `tools/ogx/nn.h` is the backend contract: its shape is 
 ```sh
 export PYTHONPATH=dir-with-onnx-onnxruntime-pillow-numpy
 python3 tools/onnx2ogx/inventory.py model.onnx                       # which ops, how many MACs, anything outside the supported set
-python3 tools/onnx2ogx/convert.py model.onnx model.ogx --cal cal_dir --eval eval_dir --strict
+python3 tools/onnx2ogx/convert.py model.onnx model.ogx --cal cal_dir --eval eval_dir --strict   # add --target t31 for 6-bit PTQ / T31 DADDS.h
 make -C tools/ogx ogx && tools/ogx/ogx -e cpu model.ogx input.raw out     # writes out.<tensor> for every output
 ```
 Cameras: `make -C tools/ogx ogx-nna.mips` (T41) or `ogx-t31.mips MIPSCC=mipsel-linux-gnu-gcc` (T31); run scripts in `tools/ogx`.

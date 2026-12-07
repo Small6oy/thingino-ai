@@ -77,12 +77,13 @@ libjzdl's code was only scanned to see which instructions it uses (`tools/ojzdl/
 |---|---|
 | 1×1 (53, 74) | 4 pixels × 16 outputs per block. Each weight block is loaded once per input pair; `REPI.h` broadcasts each pixel's input pair; 8 `DADDS.h` per pair. Requant: `ADD`, `MULQ.h`, `SRAR.h`, clamp, `SHUFV` narrow, store. |
 | 1×1 + pool (74) | Fused: convolve two input rows into a small scratch buffer, then `MAXS.b` pools them into one output row. |
-| Depthwise (73) | Padded input copy; the 10 weight vectors stay in registers per 16 channels. Per pixel: 9 tap loads, `SHUFV` interleaves the tap pairs, then `DOTPS`/`DADDS` and the same requant. |
-| First conv (46) | Each kernel row is 9 contiguous HWC bytes, so it is the 1×1 scheme with rows as inputs. The Q31 requant is vectorised too: `DOTPS.w` widens even and odd outputs to words, then `ADD`, `MULQ.w`, `SRAR.w`, clamp, and `SHUFV` + `ORV` narrow. |
-| Heads (51) | `DOTPS.h`, then `DADDS.w` against a ones vector for an exact int32 sum, then the float scale. |
-| Pool (75), input | `MAXS.b`; the input's `rgb − 128` is `rgb XOR 0x80` (`XORIB`). |
+| Depthwise (73) | 3-row L1 ring buffer (`ojzdl_dw_row_mxu2`); the 10 weight vectors stay in registers per 16 channels. Per pixel: 9 tap loads, `SHUFV` interleaves the tap pairs, then `DOTPS`/`DADDS` and the same requant. |
+| First conv (46) | 3-row L1 ring buffer (`ojzdl_first_mxu2`). Each kernel row is 9 contiguous HWC bytes, so it is the 1×1 scheme with rows as inputs. The Q31 requant is vectorised too: `DOTPS.w` widens even and odd outputs to words, then `ADD`, `MULQ.w`, `SRAR.w`, clamp, and `SHUFV` + `ORV` narrow. |
+| Heads (51) | 32-pixel strip-tiled `ojzdl_head4x4_mxu2` (`DOTPS.h`, then `DADDS.w` against a ones vector for an exact int32 sum, with hoisted controls, interleaved horizontal sums, and `nc == 1/2/3` unrolls), followed by vectorized float scale (`ojzdl_head_scale_mxu2`). |
+| Concat (71) | Vectorized strided row copy (`ojzdl_copy_rows_mxu2`, 16/32/64-byte `LU1Q`/`SU1Q` paths). |
+| Pool (75), input | `MAXS.b`; the input's `rgb − 128` is `rgb XOR 0x80` (`XORIB`, 64 B/step unrolled in `ojzdl_input_mxu2`). |
 
-**Memory:** one arena holds every activation, with offsets planned at load from each blob's live range, plus one scratch buffer. Both are touched once at load time, so a frame does no allocation and takes no page faults. persondet needs a 1.46 MB arena and 0.54 MB of scratch.
+**Memory:** one arena holds every activation, with offsets planned at load from each blob's live range, plus one scratch buffer. Both are touched once at load time, so a frame does no allocation and takes no page faults. With 3-row ring buffers for depthwise/first-conv and 32-pixel strip tiling for heads, `yoloxn` uses a 910 KB arena and 10.4 KB of scratch (`VmHWM` **2.5 MB** on the camera).
 
 Weights are held once. A 1×1 or depthwise layer that runs on the MXU2 kernels keeps only the MXU2 block layout; the C path reads that layout too (tail pixels, `OJZDL_SIMD=0`). Every other layer keeps only the natural layout. The first conv keeps both (a few KB). The model file is not kept: the requant arrays and head bias/scale are copied out at load. The layout is chosen before anything is allocated, so the load leaves no freed copies in the heap. For yoloxn_v1 (v4 file, 864 KB) on the T31 build this took the heap after one forward from 4.44 MB to 2.76 MB, with identical output.
 
@@ -149,6 +150,13 @@ QEMU numbers are not a guide to the camera: QEMU emulates MXU2 with helper calls
 - On COCO frames full of people, the best confidence is about 0.06, far below rvd's default threshold of 0.40. Even fed directly, the sample model scores below 0.01 on a squashed COCO frame. The likely cause is the transposed input header (the runtime sees a 320-wide, 416-tall image while the camera frame is 640×360, so the image is squashed). Worth raising upstream with the detection work.
 - Any non-yolov5 model, such as persondet or our person/pet/package model, crashes the C++ backend (out-of-bounds decode). Ours refuses it cleanly. Those models need their own decode, which the AI task list already plans ("multi-class JZDL in raptor-hal").
 
+## Shared MXU2 kernels with OGX (2026-12-07)
+
+`tools/ojzdl/` (`mxu2.h` and `ojzdl_mxu2.{c,h}`) now acts as the shared T31 MXU2 ISA and kernel layer for both `ojzdl` and `tools/ogx/` (paralleling `tools/onna/` on the T41), while keeping `ojzdl`'s own file list unchanged for `raptor-hal`:
+- Shared primitives: `ojzdl_head4x4_mxu2` (with OGX's hoisted controls, 2-pixel interleaved horizontal sums, and `nc == 1/2/3` unrolls), `ojzdl_head_scale_mxu2` (vector float head scale), `ojzdl_copy_rows_mxu2` (vector strided row copy), `ojzdl_input_mxu2` (64 B/step `XORIB`), and `ojzdl_vresize_mxu2`.
+- Backported L1 tiling into `ojzdl.c`: 3-row L1 ring buffers for `conv_first` (`ojzdl_first_mxu2`) and `conv_dw` (`ojzdl_dw_row_mxu2`), plus 32-pixel head strip tiling.
+- **Verified on Wyze Cam v3** (`yoloxn-v1_t31.bin`, `rvd` stopped): `mxu2test.mips` PASS (0 failures), `headtest.mips` PASS (541 cases, 0 mismatches; `head_scale` 0.504 ms vs 1.381 ms scalar), `ojzdlrun.mips` SIMD bit-identical to `OJZDL_SIMD=0`, **93.8 ms min / 94.7 ms avg** over 20 runs (down from 101.3 / 102.8 ms), scratch **10,368 B**, peak RSS (`VmHWM`) **2,528 kB**.
+
 ## Next
 
 - **8-bit kernels.** Wyze Cam v3, 2026-11-25, forward only, fastest of 5–10, raptor running (rvd with JZDL detection, so both runtimes share the CPU with it):
@@ -167,5 +175,3 @@ QEMU numbers are not a guide to the camera: QEMU emulates MXU2 with helper calls
 - **Upstream:** propose the raptor-hal backend and a Buildroot option to choose it.
 - **yolov5 speed:** about 13 ms behind libjzdl. Its many narrow 1×1 layers and the add (still C) are the candidates.
 - **Speed:** the 1×1 layers are 45 of the ~67 ms. Try 8-pixel blocks and row tiling for L1.
-- **Memory:**
-  - give blobs a pad ring inside the arena, so depthwise needs no padded copy;
