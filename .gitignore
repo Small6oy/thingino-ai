@@ -26,3 +26,21 @@ models/**/*.bin
 models/**/*.onnx
 models/**/*.mgk
 models/**/*.pt
+
+# build outputs of tools/ogx, tools/onna and tools/ojzdl (host binaries and the cross-built *.mips / *.t41)
+*.mips
+*.t41
+tools/ogx/ogx
+tools/ogx/ogxdec
+tools/ogx/ogxdec5
+tools/ogx/ogxmulti
+tools/ogx/nntest
+tools/ogx/nntest-asan
+tools/ogx/mx2test
+tools/ogx/pipeline
+tools/ojzdl/nv12test
+tools/ojzdl/nv12cvt
+tools/onna/onnaq
+tools/onna/test_cpu
+# the NNA oracle is generated from GPL-licensed QEMU source and is never committed
+tools/onna/oracle/nnaoracle.*
