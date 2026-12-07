@@ -17,11 +17,28 @@ docs/pretrained.md).
 import hashlib, os, sys, urllib.request
 
 YOLOX = 'https://github.com/Megvii-BaseDetection/YOLOX'
+YOLO_V9 = 'https://github.com/MultimediaTechLab/YOLO'
 NANODET = 'https://github.com/RangiLyu/nanodet'
 HF = 'https://huggingface.co/timm/'
 
 # name: (what, licence, licence URL, [(file, URL, sha256)])
 SOURCES = {
+    'yolov9_t': ('YOLOv9-T, COCO detector (WongKinYiu / MultimediaTechLab YOLO, release v1.0-alpha; 2.0M params)', 'MIT',
+                 'https://raw.githubusercontent.com/MultimediaTechLab/YOLO/main/LICENSE',
+                 [('v9-t.pt', YOLO_V9 + '/releases/download/v1.0-alpha/v9-t.pt',
+                   '73a51422da00db19af048e876b392591065db8872ee1aa41d5d8354169141be2')]),
+    'yolov9_s': ('YOLOv9-S, COCO detector (WongKinYiu / MultimediaTechLab YOLO, release v1.0-alpha; 7.2M params); distillation teacher', 'MIT',
+                 'https://raw.githubusercontent.com/MultimediaTechLab/YOLO/main/LICENSE',
+                 [('v9-s.pt', YOLO_V9 + '/releases/download/v1.0-alpha/v9-s.pt',
+                   '8a2c74fff91e9649cfe6ccf9d173926fc85fab1a28ec8c8e762c099304624a86')]),
+    'yolov9_m': ('YOLOv9-M, COCO detector (WongKinYiu / MultimediaTechLab YOLO, release v1.0-alpha; 20.1M params); distillation teacher', 'MIT',
+                 'https://raw.githubusercontent.com/MultimediaTechLab/YOLO/main/LICENSE',
+                 [('v9-m.pt', YOLO_V9 + '/releases/download/v1.0-alpha/v9-m.pt',
+                   'e4e4ecbf2bb113dfb64372a1d623957d9f1b18de7c6980d202ddd71bc9a85556')]),
+    'yolov9_c': ('YOLOv9-C, COCO detector (WongKinYiu / MultimediaTechLab YOLO, release v1.0-alpha; 25.5M params); distillation teacher', 'MIT',
+                 'https://raw.githubusercontent.com/MultimediaTechLab/YOLO/main/LICENSE',
+                 [('v9-c.pt', YOLO_V9 + '/releases/download/v1.0-alpha/v9-c.pt',
+                   'b66df73be150f1025574b4399148815d5c510cf3d8f7fc7db216228e298132c6')]),
     'yolox_nano': ('YOLOX-Nano, COCO detector (Megvii, release 0.1.1rc0; 0.91M params, 416 px)', 'Apache-2.0',
                    'https://raw.githubusercontent.com/Megvii-BaseDetection/YOLOX/main/LICENSE',
                    [('yolox_nano.pth', YOLOX + '/releases/download/0.1.1rc0/yolox_nano.pth',

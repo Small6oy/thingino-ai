@@ -12,7 +12,7 @@ DATA_ROOT/{train,val}/{images,labels} from data_prep.py. Starts from Ingenic's p
 crop stretched to 416x320, RGB. Decode/anchors match aitest headed_decode (YOLOv5 style,
 yolov3-tiny anchors). Each epoch: eval mAP@0.5 per class and export a .bin.
 """
-import contextlib, gc, glob, json, math, os, random, sys, time
+import contextlib, copy, gc, glob, json, math, os, random, sys, time
 os.environ.setdefault('TORCHINDUCTOR_COMPILE_THREADS', '4')
 import numpy as np
 import torch
@@ -77,8 +77,6 @@ def model_conf(net, classes=None, in_h=None, in_w=None):
     """The model's sidecar, model.conf: rvd's [motion] keys for this model, so a camera runs it
     without hand-typed settings (raptor.conf's own [motion] keys override these). INI text."""
     classes = list(classes or CLASSES)
-    anc = anchors_of(net)
-    strides = sorted(int(s) for s in anc)
     lines = ['# thingino-ai model sidecar: rvd [motion] defaults for this model',
              '# (keys in raptor.conf [motion] override these)',
              '[motion]',
@@ -86,8 +84,16 @@ def model_conf(net, classes=None, in_h=None, in_w=None):
              'num_classes = %d' % len(classes),
              'class_names = %s' % ','.join(classes),
              'class_thresholds = %s' % ','.join(str(THRESH.get(c, 30)) for c in classes)]
-    for st in strides:
-        lines.append('anchors_%d = %s' % (st, ','.join('%g,%g' % tuple(a) for a in anc[st])))
+    if getattr(net, 'decode_type', None) == 'dfl':
+        strides = sorted(int(s) for s in net.strides)
+        lines.append('decode = dfl')
+        lines.append('reg_max = %d' % net.reg_max)
+        lines.append('strides = %s' % ','.join(str(s) for s in strides))
+    else:
+        anc = anchors_of(net)
+        strides = sorted(int(s) for s in anc)
+        for st in strides:
+            lines.append('anchors_%d = %s' % (st, ','.join('%g,%g' % tuple(a) for a in anc[st])))
     lines.append('input = %dx%d' % (in_w or W, in_h or H))
     lines.append('preprocess = stretch')
     return '\n'.join(lines) + '\n'
@@ -430,6 +436,41 @@ def teacher_outs(teacher, x, amp_bf16=False, channels_last=False):
     return {s: o.float() for s, o in head_dict(teacher, raw).items()}
 
 
+@torch.no_grad()
+def teacher_outs_raw(teacher, x, amp_bf16=False, channels_last=False):
+    """The frozen teacher's raw output list for the same (augmented) batch the student sees."""
+    if channels_last:
+        x = x.to(memory_format=torch.channels_last)
+    ctx = torch.amp.autocast('cuda', dtype=torch.bfloat16) if amp_bf16 else contextlib.nullcontext()
+    with ctx:
+        raw = teacher(x)
+    return [o.float() for o in raw]
+
+
+class ModelEMA:
+    """Exponential moving average of model weights/buffers with warmup ramp."""
+
+    def __init__(self, net, decay=0.9999, tau=2000.0):
+        self.ema = copy.deepcopy(net).eval()
+        for p in self.ema.parameters():
+            p.requires_grad_(False)
+        self.updates = 0
+        self.decay = decay
+        self.tau = tau
+
+    @torch.no_grad()
+    def update(self, model):
+        self.updates += 1
+        d = self.decay * (1.0 - math.exp(-self.updates / self.tau))
+        msd = model.state_dict()
+        for k, v in self.ema.state_dict().items():
+            src = msd[k].detach()
+            if v.dtype.is_floating_point:
+                v.mul_(d).add_(src, alpha=1.0 - d)
+            else:
+                v.copy_(src)
+
+
 def prepare_teacher(teacher, dev, channels_last=False):
     """Frozen, eval mode (BatchNorm running statistics), on the training device."""
     teacher = teacher.to(dev, memory_format=torch.channels_last if channels_last else torch.preserve_format).eval()
@@ -572,13 +613,19 @@ MIN_BOX_TRAIN = [MIN_BOX]   # set by build_model --min-box; 0 = train on every b
 def evaluate(net, loader, dev, amp_bf16=False, channels_last=False):
     net.eval()
     dets, gts = [], []
+    is_dfl = getattr(net, 'decode_type', None) == 'dfl'
+    if is_dfl:
+        import yolov9
     amp_ctx = (lambda: torch.amp.autocast('cuda', dtype=torch.bfloat16)) if (amp_bf16 and _is_cuda(dev)) else contextlib.nullcontext
     for x, t in loader:
         x = x.to(dev, memory_format=torch.channels_last if channels_last else torch.preserve_format, non_blocking=True)
         with amp_ctx():
             raw = net(x)
-        outs = {s: o.float() for s, o in head_dict(net, raw).items()}
-        dets += decode(outs, anchors=anchors_of(net))
+        if is_dfl:
+            dets += yolov9.decode_dfl(raw, nc=NC, reg_max=net.reg_max, strides=net.strides)
+        else:
+            outs = {s: o.float() for s, o in head_dict(net, raw).items()}
+            dets += decode(outs, anchors=anchors_of(net))
         for i in range(len(x)):
             gts.append(t[t[:, 0] == i][:, 1:])
     LAST_EVAL.clear()
@@ -627,15 +674,24 @@ def yolon_template_path():
 
 
 ARCHS = {'persondet': ('persondet', 'scratch'), 'yolon': ('persondet',), 'yoloxn': ('yolox', 'scratch'),
-         'yoloxt': ('yolox', 'scratch'), 'mnv4n': ('mnv4', 'scratch')}
+         'yoloxt': ('yolox', 'scratch'), 'mnv4n': ('mnv4', 'scratch'), 'yolov9t': ('yolov9', 'scratch')}
+OGX_ARCHS = ('yolov9t',)
+
+
+def is_ogx_arch(arch):
+    return arch in OGX_ARCHS
+
+
 # arch -> allowed inits. 'persondet' = the vendor model's own weights (Ingenic: private); 'yolox' =
 # Megvii's Apache-2.0 YOLOX-Nano / YOLOX-Tiny COCO weights; 'mnv4' = timm's Apache-2.0 MobileNetV4
-# backbone + YOLOX-Nano's neck and heads; 'scratch' = random. Every init except 'persondet'
-# goes through a float stage first (float_start_net -> pretrain_float -> make_qat_init).
+# backbone + YOLOX-Nano's neck and heads; 'yolov9' = MIT-licensed WongKinYiu / MultimediaTechLab
+# v9-t COCO weights (float + OGX pipeline); 'scratch' = random. Every init except 'persondet'
+# goes through a float stage first (float_start_net -> pretrain_float -> make_qat_init, or
+# train_float_ogx for OGX-only architectures).
 
 
 def needs_float_stage(arch, init):
-    return init != 'persondet'
+    return init != 'persondet' and not is_ogx_arch(arch)
 
 
 def calib_images(root, n=32, split='train'):
@@ -648,6 +704,11 @@ def calib_images(root, n=32, split='train'):
 def float_start_net(arch, init, root=None):
     """The float network (BatchNorm on, quantisation off) the float stage starts from. root: the
     dataset, for archs whose start needs calibration images (mnv4n's offsets)."""
+    if arch == 'yolov9t':
+        import yolov9
+        if init == 'yolov9':
+            return yolov9.from_yolov9(yolov9.weights_path(), CLASSES, H, W)
+        return yolov9.scratch_float(CLASSES, H, W)
     if arch == 'mnv4n':
         import mnv4
         if init == 'mnv4':
@@ -693,25 +754,34 @@ def export_any(net, path=None):
 
 def check_resume(ck, net, path):
     """Refuse to resume a checkpoint made for other classes (e.g. a v1 3-class run)."""
-    if hasattr(net, 'spec'):
+    if getattr(net, 'decode_type', None) == 'dfl':
+        k = 'model.22.heads.0.class_conv.2.weight'
+        if k not in ck['net']:
+            raise SystemExit('%s belongs to a different architecture; use --name NAME' % path)
+        want, have = net.model[22].heads[0].class_conv[2].weight.shape[0], ck['net'][k].shape[0]
+        have_nc = have
+    elif hasattr(net, 'spec'):
         k = 'convs.%d.weight' % net.head_layers[0]
         if k not in ck['net']:
             raise SystemExit('%s belongs to a different architecture; use --name NAME' % path)
         want, have = net.convs[str(net.head_layers[0])].weight.shape[0], ck['net'][k].shape[0]
+        have_nc = have // 3 - 5
     elif hasattr(net, 'heads'):
         k = 'heads.0.weight'
         if k not in ck['net']:
             raise SystemExit('%s belongs to a different architecture; use --name NAME' % path)
         want, have = net.heads[0].weight.shape[0], ck['net'][k].shape[0]
+        have_nc = have // 3 - 5
     else:
         if 'L.l20.weight' not in ck['net']:
             raise SystemExit('%s belongs to a different architecture; use --name NAME' % path)
         want = net.L['l20'].weight.shape[0]
         have = ck['net']['L.l20.weight'].shape[0]
+        have_nc = have // 3 - 5
     if have != want:
         raise SystemExit('%s was made for %d classes, this build has %d (%s). Start a separate run '
                          'with --name NAME (images already downloaded are reused).'
-                         % (path, have // 3 - 5, NC, ', '.join(CLASSES)))
+                         % (path, have_nc, NC, ', '.join(CLASSES)))
 
 
 def qat_net(nc):
@@ -1008,6 +1078,141 @@ def train(root, out, epochs=30, bs=16, lr=5e-4, limit=None, workers=6, dev=None,
             teacher.to('cpu')
         net.to('cpu')
         del opt, sched, run_teacher, run_kd
+        gc.collect()
+        if use_cuda:
+            torch.cuda.empty_cache()
+    return history, best
+
+
+def train_float_ogx(root, out, epochs=80, bs=16, lr=1e-3, limit=None, workers=6, dev=None, pkg_weight=4.0,
+                    progress=None, arch='yolov9t', init='yolov9', teacher=None, kd_w=1.0,
+                    start_net=None, tag='float', use_ema=True):
+    """Float training for OGX-only architectures (e.g. yolov9t): AdamW + cosine warmup, DFL/TAL loss,
+    optional ModelEMA and YOLOv9 teacher distillation, per-epoch AP50 evaluation and resumable checkpoints."""
+    import yolov9
+    os.makedirs(out, exist_ok=True)
+    dev = pick_device(dev)
+    use_cuda = _is_cuda(dev)
+    use_bf16 = _bf16_ok(dev)
+    net = start_net if start_net is not None else float_start_net(arch, init, root)
+    tds, tr, va = _loaders(root, bs, limit, workers, dev, pkg_weight)
+    start, best, history = 0, -1.0, []
+    ck_path = os.path.join(out, 'last.pt' if tag == 'float' else '%s_last.pt' % tag)
+    best_path = os.path.join(out, 'best.pt' if tag == 'float' else '%s_best.pt' % tag)
+    ck = None
+    if os.path.exists(ck_path):
+        ck = torch.load(ck_path, map_location='cpu', weights_only=True)
+        check_resume(ck, net, ck_path)
+        net.load_state_dict(ck['net'])
+        start, best, history = ck['epoch'] + 1, float(ck.get('best', -1.0)), ck.get('history', [])
+    if start >= epochs:
+        return history, best
+    opt = sched = run_net = run_teacher = run_kd = ema = None
+    try:
+        if use_cuda:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
+        net = net.to(dev, memory_format=torch.channels_last if use_cuda else torch.preserve_format)
+        if use_ema:
+            ema = ModelEMA(net)
+            if ck is not None and 'ema' in ck:
+                ema.ema.load_state_dict(ck['ema'])
+                ema.updates = int(ck.get('ema_updates', 0))
+        opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=5e-4, fused=use_cuda)
+        steps = max(1, epochs * len(tr))
+        sched = torch.optim.lr_scheduler.LambdaLR(
+            opt, lambda k: 0.5 * (1 + math.cos(math.pi * min(1, k / steps))) * min(1, (k + 1) / 1000))
+        if ck is not None and 'opt' in ck:
+            opt.load_state_dict(ck['opt'])
+            sched.load_state_dict(ck['sched'])
+            for g in opt.param_groups:
+                g['fused'] = use_cuda
+        ck = None
+        if teacher is not None:
+            teacher = prepare_teacher(teacher, dev, channels_last=use_cuda)
+            run_teacher = torch.compile(teacher) if (use_cuda and steps >= 1000) else teacher
+            run_kd = torch.compile(yolov9.kd_loss_dfl) if (use_cuda and steps >= 1000) else yolov9.kd_loss_dfl
+        amp_ctx = (lambda: torch.amp.autocast('cuda', dtype=torch.bfloat16)) if use_bf16 else contextlib.nullcontext
+        run_net = torch.compile(net) if (use_cuda and steps >= 1000) else net
+        who = ('%s, init %s' % (arch, init)) if start_net is None else getattr(net, 'source', type(net).__name__)
+        with open(os.path.join(out, 'log.txt'), 'a') as log:
+            say = lambda m: print(m, file=log, flush=True)
+            say('%s ogx train (%s): %d imgs, val %d, device %s, bs %d, lr %g, epochs %d, start %d, bf16=%s, ema=%s%s'
+                % (tag, who, len(tds), len(va.dataset), dev, bs, lr, epochs, start, use_bf16, use_ema,
+                   (', distill from %s x %g' % (getattr(teacher, 'source', 'teacher'), kd_w)) if teacher is not None else ''))
+            info = dict(epochs=epochs, iters=len(tr), bs=bs, device=dev, history=history, best=best, phase=tag)
+            if start == 0 and init != 'scratch':
+                eval_net = ema.ema if ema is not None else net
+                aps = evaluate(eval_net, va, dev, amp_bf16=use_bf16, channels_last=use_cuda)
+                say('%s epoch -1 (%s init) AP50 %s' % (tag, init, ' '.join('%s %.3f' % (c, v) for c, v in zip(CLASSES, aps))))
+                history.append(dict(epoch=-1, ap=dict(zip(CLASSES, [float(v) for v in aps]))))
+            for ep in range(start, epochs):
+                net.train()
+                t0 = time.time()
+                for k, (x, t) in enumerate(tr):
+                    x = _gpu_color_aug(x.to(dev, non_blocking=True), channels_last=use_cuda)
+                    t = t.to(dev, non_blocking=True)
+                    with amp_ctx():
+                        raw = run_net(x)
+                    loss, _ = yolov9.yolov9_loss(raw, t, NC, min_box=MIN_BOX_TRAIN[0],
+                                                 reg_max=net.reg_max, strides=net.strides)
+                    if teacher is not None:
+                        kd, _ = run_kd(raw, teacher_outs_raw(run_teacher, x, use_bf16), NC, net.reg_max)
+                        loss = loss + kd_w * kd
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(net.parameters(), 10.0)
+                    opt.step()
+                    sched.step()
+                    if ema is not None:
+                        ema.update(net)
+                    if progress and (k % 20 == 0 or k == len(tr) - 1):
+                        progress(dict(info, stage=tag, epoch=ep, it=k + 1,
+                                      img_s=(k + 1) * bs / (time.time() - t0),
+                                      loss=loss.item(), t_epoch=time.time() - t0))
+                    if k % 200 == 0:
+                        say('%s ep %d it %d/%d loss %.4f %.1f img/s'
+                            % (tag, ep, k, len(tr), loss.item(), (k + 1) * bs / (time.time() - t0)))
+                t_train = time.time() - t0
+                if progress:
+                    progress(dict(info, stage='eval', epoch=ep, it=len(tr), t_epoch=t_train))
+                eval_net = ema.ema if ema is not None else net
+                aps = evaluate(eval_net, va, dev, amp_bf16=use_bf16, channels_last=use_cuda)
+                mean = float(np.nanmean(aps))
+                say('%s epoch %d AP50 %s  mean %.3f  (%.0f s)'
+                    % (tag, ep, ' '.join('%s %.3f' % (c, v) for c, v in zip(CLASSES, aps)), mean, time.time() - t0))
+                history.append(dict(epoch=ep, ap=dict(zip(CLASSES, [float(v) for v in aps])), mean=mean,
+                                    seconds=round(time.time() - t0),
+                                    ap_sized={k_: {ck_: float(cv_) for ck_, cv_ in v_.items()}
+                                              for k_, v_ in LAST_EVAL.items()}))
+                say('         AP50 objects >= 32 px: %s'
+                    % ' '.join('%s %.3f' % kv for kv in LAST_EVAL['medium_large'].items()))
+                sd_cpu = {k_: v_.detach().cpu().contiguous() for k_, v_ in net.state_dict().items()}
+                eval_sd = {k_: v_.detach().cpu().contiguous() for k_, v_ in eval_net.state_dict().items()}
+                if mean > best:
+                    best = mean
+                    torch.save({'net': eval_sd, 'epoch': ep, 'mean': mean, 'init': init, 'arch': arch,
+                                'classes': CLASSES}, best_path + '.tmp')
+                    os.replace(best_path + '.tmp', best_path)
+                ck_obj = {'net': sd_cpu, 'opt': opt.state_dict(), 'sched': sched.state_dict(), 'epoch': ep,
+                          'best': best, 'history': history}
+                if ema is not None:
+                    ck_obj['ema'] = eval_sd
+                    ck_obj['ema_updates'] = ema.updates
+                torch.save(ck_obj, ck_path + '.tmp')
+                os.replace(ck_path + '.tmp', ck_path)
+                info.update(history=history, best=best)
+                if progress:
+                    progress(dict(info, stage='epoch_done', epoch=ep, it=len(tr), t_epoch=time.time() - t0))
+    finally:
+        setup_exact_math()
+        if teacher is not None:
+            teacher.to('cpu')
+        if ema is not None:
+            ema.ema.to('cpu')
+        net = net.to('cpu', memory_format=torch.contiguous_format)
+        del opt, sched, run_net, run_teacher, run_kd, ema
         gc.collect()
         if use_cuda:
             torch.cuda.empty_cache()

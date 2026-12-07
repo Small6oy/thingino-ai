@@ -10,6 +10,8 @@ upstream licence is saved next to it.
 
 | Name | What | Licence | Status |
 |---|---|---|---|
+| `yolov9_t` | YOLOv9-T COCO detector (WongKinYiu / MultimediaTechLab YOLO, release `v1.0-alpha`; 2.0M params) | MIT | **wired in:** `--arch yolov9t --init yolov9` (float ONNX -> `.ogx`) |
+| `yolov9_s`, `yolov9_m`, `yolov9_c` | YOLOv9-S / M / C COCO detectors (MultimediaTechLab YOLO, release `v1.0-alpha`) | MIT | **wired in:** `--distill yolov9_s|yolov9_m|yolov9_c` (teachers for `--arch yolov9t`) |
 | `yolox_nano` | YOLOX-Nano COCO detector (Megvii, release 0.1.1rc0) | Apache-2.0 | **wired in:** `--arch yoloxn --init yolox` |
 | `yolox_tiny` | YOLOX-Tiny COCO detector (5.06M params) | Apache-2.0 | **wired in:** `--arch yoloxt --init yolox` (T41-dedicated) |
 | `mnv4_small_050` | MobileNetV4 conv-small 0.5x, ImageNet-1k (timm) | Apache-2.0 | **wired in:** `--arch mnv4n --init mnv4` (+ YOLOX-Nano neck/heads) |
@@ -108,6 +110,16 @@ YOLOX-Nano's neck and heads (Megvii's weights). Features: stride 8 (32 ch), 16 (
 **Cost:** ~380M MACs per frame, of which 81.5M are dense 3x3 convs (stem, blocks 0.0 and 1.0) on the
 T31's slow type 46 path (~0.6 GMAC/s, so ~135 ms for those alone). Expect it to be slower than YOLO-N
 on the T31; it suits the T41's NNA better.
+
+## YOLOv9-T for OGX (`train/qat/yolov9.py`, `--arch yolov9t`)
+
+MIT-licensed `MultimediaTechLab/YOLO` `v9-t` architecture (2.0M eval params, GELAN + `RepNCSPELAN` +
+`AConv` + `SPPELAN`, 3 anchor-free DFL heads at strides 8/16/32 with `reg_max=16`). Trains in float
+with ModelEMA (disable with `--no-ema`), PGI auxiliary supervision (`0.25x` aux weight), Task-Aligned
+Assigner + CIoU + DFL + BCE loss, and optional DFL KL + class BCE distillation from
+`--distill yolov9_s|yolov9_m|yolov9_c` ([distillation.md](distillation.md)). Fuses `RepConv` + `BatchNorm`
+into single `3x3` SiLU convs and exports directly to float ONNX and universal `.ogx` via
+`tools/onnx2ogx/convert.py` (no JZDL/magik QAT; decoded by `tools/ogx/ogxdec.c -m dfl`).
 
 ## NanoDet-Plus: no T31 port
 

@@ -26,7 +26,8 @@ missed) carry more than the labels do, so the student gets more signal per image
 |---|---|---|---|
 | `none` (default) | - | - | as before |
 | `float` | the run's own float network | QAT (phase 2) | cheapest: targets the quantisation loss only |
-| `yolox_tiny`, `yolox_s`, `yolox_m`, `yolox_l` | YOLOX as Megvii released it (SiLU, SPP, Focus; Apache-2.0) with our heads | float stage + QAT | `--arch yoloxn` / `mnv4n` only. A teacher stage (phase 0) first fine-tunes it on our classes in float |
+| `yolox_tiny`, `yolox_s`, `yolox_m`, `yolox_l` | YOLOX as Megvii released it (SiLU, SPP, Focus; Apache-2.0) with our heads | float stage + QAT | `--arch yoloxn` / `mnv4n` / `yoloxt` only. A teacher stage (phase 0) first fine-tunes it on our classes in float |
+| `yolov9_s`, `yolov9_m`, `yolov9_c` | YOLOv9 (`v9-s`, `v9-m`, `v9-c`; MIT, MultimediaTechLab/YOLO `v1.0-alpha`) | float (`--arch yolov9t`) | `--arch yolov9t` only. Phase 0 fine-tunes the teacher on our classes (with ModelEMA), then `kd_loss_dfl` teaches `yolov9t` via DFL KL + soft class BCE |
 
 The teacher's heads are ours (YOLOv5-style anchors on strides 8 / 16 / 32, started from YOLOX's
 own objectness / class predictions as `yoloxn.from_yolox` does), so student and teacher are
@@ -36,8 +37,7 @@ cell, class BCE against its class probabilities, and a box term, both weighted b
 (`kd_loss`, `teacher_outs`); check: `python3 qat/teacher.py --check` (YOLOX-Nano teacher features ==
 `yoloxn.yolox_forward`, max diff 0).
 
-Licence: every teacher is Apache-2.0 and trained on the same open data, so a distilled model stays
-publishable exactly like the plain one.
+Licence: every YOLOX teacher is Apache-2.0 and every YOLOv9 teacher (`yolov9_s`, `yolov9_m`, `yolov9_c`) is MIT, trained on the same open data, so a distilled model stays publishable exactly like the plain one.
 
 ## Size, GPU memory and speed
 
@@ -47,7 +47,11 @@ publishable exactly like the plain one.
 | `yolox_s` | 8.95M | 4.32 | 4.6 GB alloc / 5.1 GB res | 2.4 GB alloc / 2.8 GB res |
 | `yolox_m` | 25.3M | 11.9 | 8.2 GB alloc / 9.2 GB res | 4.4 GB alloc / 4.9 GB res |
 | `yolox_l` | 54.2M | 25.2 | — | — |
+| `yolov9_s` | 7.2M | — | — | — |
+| `yolov9_m` | 20.1M | — | — | — |
+| `yolov9_c` | 25.5M | — | — | — |
 | (student `yoloxn`) | 0.90M | 0.34 | 2.6–2.9 GB (Phase 1) / 7.2–7.3 GB (Phase 2 QAT) | — |
+| (student `yolov9t`) | 2.0M | ~2.5 | — | — |
 
 Measured on an NVIDIA RTX Spark N1X (`sm_121`, CUDA 13.4, PyTorch 2.14, bf16, `bs=64`, with PR #83's
 compiled `channels_last` frozen teacher). Start with `--quick` (~1–2 min on a Blackwell-class GPU);
@@ -97,6 +101,9 @@ DISTILL=float scripts/train-open-3class.sh yoloxn
 # bigger teacher
 DISTILL=yolox_s scripts/train-open-3class.sh yoloxn --teacher-bs 32       # 16 GB cards
 DISTILL=yolox_m scripts/train-open-3class.sh yoloxn                       # 24 GB+ / unified memory
+
+# YOLOv9-T with ModelEMA + MIT YOLOv9 teacher (OGX output)
+DISTILL=yolov9_m scripts/train-open-3class.sh yolov9t
 ```
 
 Run names get `-kd-<teacher>` and a round tag (`TAG`, default `r2`), so a new round never resumes an

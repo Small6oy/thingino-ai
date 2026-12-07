@@ -33,18 +33,23 @@ Options:
                       --t41-from re-exports only (training resumes at its end)
     --classes LIST    train only these manifest classes, in this order, e.g. person,pet,vehicle
                       (default: all of manifest/classes.json); boxes of the others are dropped
-    --input WxH       model input size, yoloxn / yoloxt / mnv4n only (default 416x320; multiples of 32).
+    --input WxH       model input size, yoloxn / yoloxt / mnv4n / yolov9t (default 416x320; multiples of 32).
                       384x224 keeps the camera's 16:9 and needs ~65 % of the compute
     --arch A          persondet (default), yolon (Ingenic's YOLOv5 sample graph), yoloxn (YOLOX-Nano:
                       3 heads, strides 8/16/32; qat/yoloxn.py), yoloxt (YOLOX-Tiny: width 0.375, dense
-                      3x3, T41-oriented; qat/yoloxn.py) or mnv4n (MobileNetV4-conv-small-0.5
-                      backbone + YOLOX-Nano neck/heads; qat/mnv4.py; heavy on the T31's slow conv path)
+                      3x3, T41-oriented; qat/yoloxn.py), mnv4n (MobileNetV4-conv-small-0.5
+                      backbone + YOLOX-Nano neck/heads; qat/mnv4.py; heavy on the T31's slow conv path),
+                      or yolov9t (MIT WongKinYiu / MultimediaTechLab v9-t: float -> ONNX -> OGX;
+                      qat/yolov9.py, tools/onnx2ogx/convert.py)
     --init I          persondet / yolon: persondet (default: fine-tune Ingenic's weights; models stay
                       private) or, persondet only, scratch (random start, float pre-training then QAT).
                       yoloxn / yoloxt: yolox (default: Megvii's Apache-2.0 COCO weights, float fine-tune
                       then QAT) or scratch. mnv4n: mnv4 (default: timm's Apache-2.0 ImageNet backbone +
-                      YOLOX-Nano neck/heads) or scratch. scratch and yolox use no Ingenic weights, so the models can be
-                      shared (yolox, mnv4: Apache-2.0). Default run name: full[-INIT][-ARCH].
+                      YOLOX-Nano neck/heads) or scratch. yolov9t: yolov9 (default: MIT v9-t COCO weights)
+                      or scratch. scratch, yolox, mnv4 and yolov9 use no Ingenic weights, so the models
+                      can be shared. Default run name: full[-INIT][-ARCH].
+    --ogx-act M       activation table for OGX conversion (yolov9t): pwl (default) or lut
+    --ogx-eval N      validation frames for the OGX int8 evaluation check (default 600, 0 = skip)
     --min-box PX      leave boxes smaller than PX (sqrt(w*h) at 416x320) out of the loss (default 12, 0 = off)
     --float-epochs N  float stage epochs (default 120 with --init scratch, 80 with --init yolox / mnv4;
                       the 20-epoch runs of 2026-11-25 were still improving when the float stage ended)
@@ -56,7 +61,11 @@ Options:
                                  heads: first trained in float on our classes (teacher stage), then it
                                  teaches both the float stage and QAT. qat/teacher.py. GPU memory: see
                                  docs/distillation.md (16 GB: yolox_s; 32 GB+ or unified memory: yolox_m / l)
+                      yolov9_s | yolov9_m | yolov9_c  (yolov9t only)
+                                 a bigger MIT YOLOv9 (MultimediaTechLab/YOLO v1.0-alpha) fine-tuned in
+                                 float on our classes first, then teaching yolov9t via DFL KL + class BCE
     --kd W            weight of the distillation loss (default 1.0)
+    --no-ema          disable ModelEMA during yolov9t float training (enabled by default)
     --teacher-epochs N  teacher stage epochs (default 30)
     --teacher-bs N --teacher-lr X  teacher stage batch size / learning rate (default: --bs / 1e-3)
     --float-lr X      float pre-training learning rate (default 2e-3 on CUDA/XPU, 1e-3 otherwise)
@@ -247,9 +256,11 @@ def cuda_arch_ok(cap, arch_list):
     return False
 
 
-def check_env(a, work):
+def check_env(a, work, need_ort=False):
     try:
         import numpy, PIL, torch, torchvision, onnx  # noqa: F401
+        if need_ort:
+            import onnxruntime  # noqa: F401
     except ImportError as e:
         raise SystemExit('missing Python package: %s\nInstall the requirements first, see README.md.' % e.name)
     import torch
@@ -552,6 +563,40 @@ def selftest(root, dev, force, init='persondet', arch='persondet'):
     return dict(bit_exact=exact, device_vs_cpu_max_diff=dev_diff, acc_bound_max=int(max(rep.values())))
 
 
+def selftest_ogx(root, dev, force, init='yolov9', arch='yolov9t'):
+    """Verify float ONNX export parity, OGX op coverage (convert.check_ops), and GPU vs CPU forward."""
+    import tempfile, numpy as np, torch, yolov9
+    from train import float_start_net, H as TH, W as TW
+    net = float_start_net(arch, init, root).eval()
+    frames = val_frames(root, 2)
+    with tempfile.TemporaryDirectory() as td:
+        tmp_onnx = os.path.join(td, 'selftest.onnx')
+        rep = yolov9.export_yolov9_onnx(net, TH, TW, tmp_onnx, check_frames=frames)
+        d = rep.get('onnx_vs_torch_max_diff')
+        ok_ort = d is not None and d < 1e-4
+        print('  float ONNX vs PyTorch: max diff %s (%s)' % ('%.2e' % d if d is not None else 'n/a', 'OK' if ok_ort else 'TOO LARGE'))
+        if not ok_ort and not force:
+            raise SystemExit('ONNX export does not match PyTorch; pass --force to ignore')
+        ogx_tools = os.path.join(HERE, '..', 'tools', 'onnx2ogx')
+        if ogx_tools not in sys.path:
+            sys.path.insert(0, ogx_tools)
+        import convert as ogx_convert
+        ogx_convert.check_ops(ogx_convert.load_model(tmp_onnx))
+        print('  OGX op coverage (tools/onnx2ogx/convert.py): OK')
+    dev_diff = 0.0
+    if dev != 'cpu':
+        x = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2).float()
+        with torch.no_grad():
+            c = net.cpu()(x)
+            g = net.to(dev)(x.to(dev))
+        dev_diff = max(float((a - b.cpu()).abs().max()) for a, b in zip(c, g))
+        ok = dev_diff < 1e-3
+        print('  %s forward vs CPU: max logit diff %.2g (%s)' % (dev, dev_diff, 'OK' if ok else 'TOO LARGE'))
+        if not ok and not force:
+            raise SystemExit('the GPU forward does not match the CPU one; re-run with --device cpu, or --force to train anyway')
+    return dict(onnx_vs_torch_max_diff=d, device_vs_cpu_max_diff=dev_diff, ogx_ops_ok=True)
+
+
 # ------------------------------------------------------------------ 5. training with status
 def make_progress(status, epochs):
     t_start = time.time()
@@ -747,6 +792,140 @@ def export_t41_stage(a, net, data_root, out, dev, limit, clip='add', t31_net=Non
     return rep
 
 
+def _eval_ogx_int8(ogx_path, net, data_root, n, limit):
+    """Score model.ogx (via tools/ogx/ogx -e cpu if built, else tools/onnx2ogx/ogx.py) vs float PyTorch."""
+    import subprocess, tempfile, numpy as np, torch, yolov9
+    from concurrent.futures import ThreadPoolExecutor
+    from train import DetSet, ap50, CLASSES
+    ogx_tools = os.path.join(HERE, '..', 'tools', 'onnx2ogx')
+    if ogx_tools not in sys.path:
+        sys.path.insert(0, ogx_tools)
+    import ogx as ogx_mod
+
+    ds = DetSet(data_root, 'val', False, (limit // 5) if limit else 3000)
+    n = min(n, len(ds))
+    frames, gts = [], []
+    for i in np.linspace(0, len(ds) - 1, n).astype(int):
+        x, t = ds[i]
+        frames.append(np.ascontiguousarray(x.permute(1, 2, 0).numpy().astype(np.uint8)))
+        gts.append(t[:, 1:])
+
+    m = ogx_mod.read(ogx_path)
+    out_names = ['box8', 'cls8', 'box16', 'cls16', 'box32', 'cls32']
+    out_idx = {t.name: i for i, t in enumerate(m.tensors) if t.flags & 2}
+    out_shapes = {t.name: tuple(t.dims[1:]) for t in m.tensors if t.flags & 2}  # (H, W, C)
+    ogx_bin = os.path.join(HERE, '..', 'tools', 'ogx', 'ogx')
+    use_c = os.access(ogx_bin, os.X_OK)
+    t0 = time.time()
+    print('  OGX int8 evaluation on %d validation frames (%s)' % (n, 'tools/ogx/ogx -e cpu' if use_c else 'NumPy golden'))
+
+    if use_c:
+        with tempfile.TemporaryDirectory() as td:
+            def run_one(k):
+                inp = os.path.join(td, 'in_%d.rgb' % k)
+                pre = os.path.join(td, 'out_%d' % k)
+                frames[k].tofile(inp)
+                r = subprocess.run([ogx_bin, '-e', 'cpu', ogx_path, inp, pre], capture_output=True, text=True)
+                if r.returncode:
+                    raise RuntimeError('ogx -e cpu failed: ' + r.stderr[-300:])
+                res = [np.fromfile(pre + '.' + nm, '<f4').reshape(out_shapes[nm]).transpose(2, 0, 1) for nm in out_names]
+                os.remove(inp)
+                for nm in out_names:
+                    os.remove(pre + '.' + nm)
+                return res
+            jobs = max(1, min(8, (os.cpu_count() or 2) - 1, n))
+            with ThreadPoolExecutor(jobs) as ex:
+                per_frame = list(ex.map(run_one, range(n)))
+        qs = [torch.from_numpy(np.stack([pf[j] for pf in per_frame])) for j in range(len(out_names))]
+    else:
+        per_frame = []
+        for f in frames:
+            v = ogx_mod.run(m, {0: f})
+            per_frame.append([v[out_idx[nm]].astype(np.float32).transpose(2, 0, 1) for nm in out_names])
+        qs = [torch.from_numpy(np.stack([pf[j] for pf in per_frame])) for j in range(len(out_names))]
+
+    net = net.eval().cpu()
+    x = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2).float()
+    with torch.no_grad():
+        batches = [net(x[k:k + 32]) for k in range(0, n, 32)]
+    fs = [torch.cat([b[j] for b in batches]) for j in range(len(out_names))]
+
+    cos = {nm: float(torch.nn.functional.cosine_similarity(a.flatten(1), b.flatten(1)).mean())
+           for nm, a, b in zip(out_names, qs, fs)}
+
+    def score(outs):
+        dets = []
+        for k in range(0, n, 64):
+            dets += yolov9.decode_dfl([o[k:k + 64] for o in outs], nc=len(CLASSES),
+                                      reg_max=net.reg_max, strides=net.strides)
+        return dict(zip(CLASSES, ap50(dets, gts)))
+
+    rep = dict(frames=n, seconds=round(time.time() - t0), runner='ogx_cpu' if use_c else 'numpy_golden',
+               cosine_int8_vs_float=cos, ap50=dict(float=score(fs), ogx_int8=score(qs)))
+    print('  int8 vs float outputs: cosine ' + ', '.join('%s %.4f' % kv for kv in cos.items()))
+    for k, lab in (('float', 'Float ONNX/PT'), ('ogx_int8', 'OGX int8')):
+        print('  %-15s AP50 %s   (%d frames)' % (lab, aps_str(rep['ap50'][k]), n))
+    return rep
+
+
+def export_ogx_stage(a, net, onnx_path, data_root, out, dev, limit):
+    """Calibrate and convert float ONNX -> model.ogx via tools/onnx2ogx/convert.py."""
+    import subprocess
+    from PIL import Image
+    from torch.utils.data import DataLoader
+    from train import DetSet, collate, evaluate, CLASSES
+    ogx_dir = os.path.join(out, 'ogx')
+    cal_dir = os.path.join(ogx_dir, 'calib')
+    eval_dir = os.path.join(ogx_dir, 'eval')
+    os.makedirs(cal_dir, exist_ok=True)
+    os.makedirs(eval_dir, exist_ok=True)
+
+    frames, src = calib_frames(a, data_root, n=100)
+    for i, f in enumerate(frames):
+        Image.fromarray(f).save(os.path.join(cal_dir, '%04d.jpg' % i), quality=95)
+    ev_frames = val_frames(data_root, 8)
+    for i, f in enumerate(ev_frames):
+        Image.fromarray(f).save(os.path.join(eval_dir, '%04d.jpg' % i), quality=95)
+
+    ogx_act = arg(a, '--ogx-act', 'pwl').lower()
+    ogx_out = os.path.join(out, 'model.ogx')
+    scales_path = os.path.join(ogx_dir, 'scales.json')
+    conv_py = os.path.join(HERE, '..', 'tools', 'onnx2ogx', 'convert.py')
+    cmd = [sys.executable, conv_py, onnx_path, ogx_out + '.tmp',
+           '--cal', cal_dir, '--eval', eval_dir, '--scales', scales_path,
+           '--kmax', '5', '--zp', 'fit', '--act', ogx_act, '--check', '3', '--strict']
+    env = dict(os.environ)
+    if arg(a, '--calib', None):
+        env['OGX_NOGRAY'] = '1'
+    print('  converting ONNX -> OGX (%d calibration frames from %s, act=%s)' % (len(frames), src, ogx_act))
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    if r.stdout:
+        for line in r.stdout.strip().splitlines():
+            print('   ', line)
+    if r.returncode:
+        if r.stderr:
+            print(r.stderr, file=sys.stderr)
+        raise SystemExit('OGX conversion failed (exit %d)' % r.returncode)
+    os.replace(ogx_out + '.tmp', ogx_out)
+
+    va = DataLoader(DetSet(data_root, 'val', False, (limit // 5) if limit else 3000), 32, num_workers=2, collate_fn=collate)
+    aps = evaluate(net.to(dev), va, dev)
+    net.to('cpu')
+    rep = dict(
+        ogx_bytes=os.path.getsize(ogx_out),
+        ogx_md5=hashlib.md5(open(ogx_out, 'rb').read()).hexdigest(),
+        act=ogx_act,
+        calib_images=len(frames),
+        calib_source='custom' if arg(a, '--calib', None) else 'validation images',
+        float_ap50=dict(zip(CLASSES, aps)),
+    )
+    print('  float AP50: ' + '  '.join('%s %.3f' % (c, v) for c, v in zip(CLASSES, aps)))
+    n_eval = arg(a, '--ogx-eval', 600)
+    if n_eval > 0:
+        rep['int8_eval'] = _eval_ogx_int8(ogx_out, net, data_root, n_eval, limit)
+    return rep
+
+
 # ------------------------------------------------------------------ main
 def main(a):
     quick = '--quick' in a
@@ -766,26 +945,44 @@ def main(a):
     if '--classes' in a:                        # read by qat/train.py at import: set it before that
         os.environ['THINGINO_AI_CLASSES'] = arg(a, '--classes', None)
     if '--input' in a:
-        if arch not in ('yoloxn', 'yoloxt', 'mnv4n'):
-            raise SystemExit('--input needs --arch yoloxn, yoloxt or mnv4n (persondet and yolon are fixed 416x320 graphs)')
+        if arch not in ('yoloxn', 'yoloxt', 'mnv4n', 'yolov9t'):
+            raise SystemExit('--input needs --arch yoloxn, yoloxt, mnv4n or yolov9t (persondet and yolon are fixed 416x320 graphs)')
         os.environ['THINGINO_AI_INPUT'] = arg(a, '--input', None)
-    from train import ARCHS, needs_float_stage, CLASSES as selected
+    from train import ARCHS, needs_float_stage, is_ogx_arch, CLASSES as selected
     CLASSES[:] = selected
     if arch not in ARCHS:
         raise SystemExit('--arch must be one of %s' % ', '.join(ARCHS))
-    if arch in ('yoloxn', 'yoloxt', 'mnv4n') and '--init' not in a:
-        init = {'yoloxn': 'yolox', 'yoloxt': 'yolox', 'mnv4n': 'mnv4'}[arch]
+    if arch in ('yoloxn', 'yoloxt', 'mnv4n', 'yolov9t') and '--init' not in a:
+        init = {'yoloxn': 'yolox', 'yoloxt': 'yolox', 'mnv4n': 'mnv4', 'yolov9t': 'yolov9'}[arch]
     if init not in ARCHS[arch]:
         raise SystemExit('--arch %s takes --init %s' % (arch, ' or '.join(ARCHS[arch])))
+    ogx_only = is_ogx_arch(arch)
+    ogx_act = arg(a, '--ogx-act', 'pwl').lower()
+    if ogx_act not in ('pwl', 'lut'):
+        raise SystemExit('--ogx-act must be pwl or lut, not %r' % ogx_act)
+    ogx_eval = arg(a, '--ogx-eval', 600)
+    if ogx_eval < 0:
+        raise SystemExit('--ogx-eval must be >= 0')
     from teacher import SIZES as TEACHERS
-    if distill not in ('none', 'float') + TEACHERS:
-        raise SystemExit('--distill must be none, float or one of %s' % ', '.join(TEACHERS))
-    if t41_from(a) == 'float' and not needs_float_stage(arch, init):
-        raise SystemExit('--t41-from float needs a float stage (--init yolox, mnv4 or scratch)')
-    if distill == 'float' and not needs_float_stage(arch, init):
-        raise SystemExit('--distill float needs a float stage (--init yolox, mnv4 or scratch)')
-    if distill in TEACHERS and arch not in ('yoloxn', 'yoloxt', 'mnv4n'):
-        raise SystemExit('--distill %s needs --arch yoloxn, yoloxt or mnv4n (3 heads, strides 8/16/32)' % distill)
+    from yolov9 import TEACHERS as V9_TEACHERS
+    all_teachers = TEACHERS + V9_TEACHERS
+    if distill not in ('none', 'float') + all_teachers:
+        raise SystemExit('--distill must be none, float or one of %s' % ', '.join(all_teachers))
+    if ogx_only:
+        if distill != 'none' and distill not in V9_TEACHERS:
+            raise SystemExit('--distill %s is not supported with --arch %s (use none or %s)' % (
+                distill, arch, ', '.join(V9_TEACHERS)))
+        if '--t41-from' in a:
+            raise SystemExit('--t41-from is not used with --arch %s (float -> OGX only)' % arch)
+    else:
+        if distill in V9_TEACHERS:
+            raise SystemExit('--distill %s needs --arch yolov9t' % distill)
+        if t41_from(a) == 'float' and not needs_float_stage(arch, init):
+            raise SystemExit('--t41-from float needs a float stage (--init yolox, mnv4 or scratch)')
+        if distill == 'float' and not needs_float_stage(arch, init):
+            raise SystemExit('--distill float needs a float stage (--init yolox, mnv4 or scratch)')
+        if distill in TEACHERS and arch not in ('yoloxn', 'yoloxt', 'mnv4n'):
+            raise SystemExit('--distill %s needs --arch yoloxn, yoloxt or mnv4n (3 heads, strides 8/16/32)' % distill)
     name = arg(a, '--name', None) or (('quick' if quick else 'full') + ('-' + init if init != 'persondet' else '')
                                       + ('-' + arch if arch != 'persondet' else '')
                                       + ('-' + '-'.join(CLASSES) if CLASSES != LABEL_CLASSES else '')
@@ -796,23 +993,35 @@ def main(a):
     status = Status(os.path.join(run_dir, 'status.json'))
     t0 = time.time()
     total = 7
-    print('thingino-ai model build: ' + ' / '.join(CLASSES) + ', one model for T31 (JZDL) + T41 (NNA)%s' % ('  [QUICK smoke test]' if quick else ''))
+    target_desc = 'float ONNX -> OGX (T31 + T41)' if ogx_only else 'one model for T31 (JZDL) + T41 (NNA)'
+    print('thingino-ai model build: ' + ' / '.join(CLASSES) + ', %s%s' % (target_desc, '  [QUICK smoke test]' if quick else ''))
     print('run %s, work dir %s, arch %s, start: %s' % (name, work, arch, {
-        'scratch': 'from scratch (float pre-training, then QAT)',
+        'scratch': 'from scratch (float training -> OGX)' if ogx_only else 'from scratch (float pre-training, then QAT)',
+        'yolov9': "WongKinYiu / MultimediaTechLab v9-t COCO weights (MIT; float fine-tune -> OGX)",
         'yolox': "Megvii's %s COCO weights (Apache-2.0; float fine-tune, then QAT)" % ('YOLOX-Tiny' if arch == 'yoloxt' else 'YOLOX-Nano'),
         'mnv4': "timm's MobileNetV4 + Megvii's YOLOX-Nano neck/heads (Apache-2.0; float fine-tune, then QAT)"}.get(init, "Ingenic's %s weights" % arch)))
 
     step(1, total, 'checking the machine')
-    dev, gpu = check_env(a, work)
+    dev, gpu = check_env(a, work, need_ort=ogx_only)
     accel = dev.startswith('cuda') or dev.startswith('xpu')
-    epochs = arg(a, '--epochs', 1 if quick else 30)
+    if ogx_only:
+        default_epochs = 1 if quick else (arg(a, '--float-epochs', 120 if init == 'scratch' else 80) if '--float-epochs' in a else (120 if init == 'scratch' else 80))
+        epochs = arg(a, '--epochs', default_epochs)
+    else:
+        epochs = arg(a, '--epochs', 1 if quick else 30)
     bs = arg(a, '--bs', 64 if accel else 16)
     lr = arg(a, '--lr', 1e-3 if accel else 5e-4)
     workers = arg(a, '--workers', max(2, min(16, (os.cpu_count() or 4) - 2)))
     limit = arg(a, '--limit', 2000 if quick else 0) or None
     status.update(force=True, stage='check', device=dev, gpu=gpu, epochs=epochs, bs=bs, lr=lr)
 
-    if init in ('yolox', 'mnv4'):
+    if init == 'yolov9':
+        step(2, total, 'starting weights: YOLOv9-T (MultimediaTechLab/YOLO, MIT)')
+        sys.path.insert(0, os.path.join(HERE, 'data'))
+        import fetch_pretrained
+        pre = os.environ.setdefault('THINGINO_PRETRAINED', os.path.join(HERE, 'cache', 'pretrained'))
+        fetch_pretrained.main([pre, '--only', 'yolov9_t'])
+    elif init in ('yolox', 'mnv4'):
         yolox_name = 'YOLOX-Tiny' if arch == 'yoloxt' else 'YOLOX-Nano'
         yolox_key = 'yolox_tiny' if arch == 'yoloxt' else 'yolox_nano'
         step(2, total, 'starting weights: %s (Apache-2.0)' % {'yolox': '%s (Megvii)' % yolox_name,
@@ -831,8 +1040,8 @@ def main(a):
         step(2, total, 'persondet starting weights')
         get_template()
 
-    if distill in TEACHERS:
-        print('  teacher for distillation: %s (Megvii, Apache-2.0)' % distill)
+    if distill in TEACHERS or distill in V9_TEACHERS:
+        print('  teacher for distillation: %s (%s)' % (distill, 'MultimediaTechLab, MIT' if distill in V9_TEACHERS else 'Megvii, Apache-2.0'))
         sys.path.insert(0, os.path.join(HERE, 'data'))
         import fetch_pretrained
         pre = os.environ.setdefault('THINGINO_PRETRAINED', os.path.join(HERE, 'cache', 'pretrained'))
@@ -841,6 +1050,106 @@ def main(a):
     step(3, total, 'dataset (COCO + Open Images, %d classes, ~4.5 GB)' % len(CLASSES))
     data_root = os.path.join(work, 'dataset')
     counts = get_dataset(data_root, arg(a, '--jobs', 32), limit, status)
+
+    if ogx_only:
+        step(4, total, 'self-test: float ONNX export & OGX op coverage')
+        status.update(force=True, stage='selftest')
+        st = selftest_ogx(data_root, dev, '--force' in a, init, arch)
+
+        use_ema = '--no-ema' not in a
+        te = arg(a, '--teacher-epochs', 1 if quick else 30)
+        step(5, total, 'training: %d epochs (float, ema=%s), batch %d, lr %g on %s (%s)' % (epochs, use_ema, bs, lr, dev, gpu or dev))
+        print('  live status: %s' % status.path)
+        import torch, yolov9
+        import train as train_mod
+        train_mod.MIN_BOX_TRAIN[0] = arg(a, '--min-box', train_mod.MIN_BOX)
+        from train import train_float_ogx, float_start_net, model_conf
+        tnet = None
+        if distill in V9_TEACHERS:
+            print('  phase 0: teacher %s, float fine-tune on our classes, %d epochs' % (distill, te))
+            tnet = yolov9.build_teacher(distill, CLASSES, train_mod.H, train_mod.W)
+            train_float_ogx(data_root, run_dir, epochs=te, bs=arg(a, '--teacher-bs', bs),
+                            lr=arg(a, '--teacher-lr', 1e-3), limit=limit, workers=workers, dev=dev,
+                            progress=make_progress(status, te), arch=arch, init='yolov9',
+                            start_net=tnet, tag='teacher', use_ema=use_ema)
+            status.done()
+            tb_path = os.path.join(run_dir, 'teacher_best.pt')
+            tl_path = os.path.join(run_dir, 'teacher_last.pt')
+            tck = torch.load(tb_path if os.path.exists(tb_path) else tl_path, map_location='cpu', weights_only=True)
+            tnet.load_state_dict(tck['net'] if os.path.exists(tb_path) else tck.get('ema', tck['net']))
+            tnet.source = distill
+        if tnet is not None:
+            print('  phase 1: student %s, %d epochs, distilled from %s (kd=%g)' % (arch, epochs, distill, kd_w))
+        history, best = train_float_ogx(data_root, run_dir, epochs=epochs, bs=bs, lr=lr, limit=limit,
+                                        workers=workers, dev=dev, progress=make_progress(status, epochs),
+                                        arch=arch, init=init, teacher=tnet, kd_w=kd_w, use_ema=use_ema)
+
+        step(6, total, 'ONNX export: float ONNX from best checkpoint')
+        status.update(force=True, stage='export_onnx')
+        ck = torch.load(os.path.join(run_dir, 'best.pt'), map_location='cpu', weights_only=True)
+        net = float_start_net(arch, 'scratch')
+        net.load_state_dict(ck['net'])
+        net.eval()
+        out = os.path.join(HERE, 'out', name)
+        os.makedirs(out, exist_ok=True)
+        onnx_out = os.path.join(out, 'model.onnx')
+        onnx_rep = yolov9.export_yolov9_onnx(net, train_mod.H, train_mod.W, onnx_out + '.tmp',
+                                             check_frames=val_frames(data_root, 4))
+        os.replace(onnx_out + '.tmp', onnx_out)
+        d = onnx_rep.get('onnx_vs_torch_max_diff')
+        print('  model.onnx (epoch %d): %.1f MB, ONNX == PyTorch: max diff %s' % (
+            ck['epoch'] + 1, onnx_rep['onnx_bytes'] / 2 ** 20, '%.2e' % d if d is not None else 'n/a'))
+        if (d is None or d >= 1e-4) and '--force' not in a:
+            raise SystemExit('ONNX export verification failed (max diff %s); pass --force to ignore' % d)
+        with open(os.path.join(out, 'model.conf'), 'w') as f:
+            f.write(model_conf(net))
+        shutil.copy(os.path.join(run_dir, 'log.txt'), os.path.join(out, 'log.txt'))
+        shutil.copy(os.path.join(run_dir, 'best.pt'), os.path.join(out, 'checkpoint.pt'))
+
+        step(7, total, 'OGX export: int8 conversion via tools/onnx2ogx/convert.py')
+        status.update(force=True, stage='export_ogx')
+        ogx_rep = export_ogx_stage(a, net, onnx_out, data_root, out, dev, limit)
+
+        import numpy, torchvision
+        report = dict(
+            name=name, quick=quick, finished=time.strftime('%Y-%m-%d %H:%M:%S'), total_time=fmt_t(time.time() - t0),
+            machine=dict(platform=platform.platform(), python=platform.python_version(), torch=torch.__version__,
+                         torchvision=torchvision.__version__, numpy=numpy.__version__, device=dev, gpu=gpu,
+                         cpus=os.cpu_count()),
+            settings=dict(epochs=epochs, bs=bs, lr=lr, workers=workers, limit=limit, init=init, arch=arch,
+                          input='%dx%d' % (train_mod.W, train_mod.H), min_box=arg(a, '--min-box', 12),
+                          distill=distill, kd=kd_w if distill != 'none' else 0,
+                          teacher_epochs=te if distill in V9_TEACHERS else 0, ema=use_ema,
+                          ogx_act=ogx_act, ogx_eval=ogx_eval),
+            classes=CLASSES,
+            dataset=counts, selftest=st,
+            best=dict(epoch=ck['epoch'], mean_ap50=round(best, 4),
+                      onnx_bytes=onnx_rep['onnx_bytes'],
+                      onnx_md5=hashlib.md5(open(onnx_out, 'rb').read()).hexdigest(),
+                      onnx_vs_torch_max_diff=d,
+                      ogx_bytes=ogx_rep['ogx_bytes'], ogx_md5=ogx_rep['ogx_md5']),
+            ogx=ogx_rep, history=history)
+        rep_path = os.path.join(out, 'report.json')
+        with open(rep_path + '.tmp', 'w') as f:
+            json.dump(clean(report), f, indent=1)
+        os.replace(rep_path + '.tmp', rep_path)
+        status.update(force=True, stage='done', out=out)
+        b = history[[h['epoch'] for h in history].index(ck['epoch'])]['ap']
+        print('\nDone in %s. Best epoch %d, AP50:' % (fmt_t(time.time() - t0), ck['epoch'] + 1))
+        print('  Float PyTorch      %s' % aps_str(b))
+        bs_ = history[[h['epoch'] for h in history].index(ck['epoch'])].get('ap_sized', {}).get('medium_large')
+        if bs_:
+            print('    objects >= 32 px %s   (what a camera alert usually cares about)' % aps_str(bs_))
+        q = (ogx_rep.get('int8_eval') or {}).get('ap50', {}).get('ogx_int8')
+        if q:
+            print('  OGX int8           %s   (%d-frame subset, see report.json)' % (aps_str(q), ogx_rep['int8_eval']['frames']))
+        send = ['model.onnx', 'model.ogx', 'model.conf', 'report.json', 'log.txt', 'checkpoint.pt']
+        print('Please send us these files from\n  %s\n  %s' % (out, ', '.join(send)))
+        if init == 'scratch':
+            print('This model was trained from scratch on open data only (no Ingenic weights).')
+        else:
+            print('This model starts from MIT-licensed weights (WongKinYiu / MultimediaTechLab YOLO v9-t) and open data (no Ingenic weights).')
+        return
 
     step(4, total, 'self-test: exact integer arithmetic')
     status.update(force=True, stage='selftest')
