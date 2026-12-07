@@ -5,7 +5,7 @@ and the host. Overview: [docs/ogx.md](../../docs/ogx.md); format: [ogx-format.md
 
 | File | What |
 |---|---|
-| `convert.py` | ONNX -> `.ogx`: `convert.py model.onnx out.ogx --cal DIR --eval DIR [--strict] [--scales FILE] [--until TENSOR]` |
+| `convert.py` | ONNX -> `.ogx`: `convert.py model.onnx out.ogx --cal DIR --eval DIR [--strict] [--target default\|t31] [--abits N] [--scales FILE] [--until TENSOR]` |
 | `quant.py`, `silu_table.py`, `ogx.py` | calibration and activation tables; blob writer/reader and the NumPy golden executor |
 | `mkpackage.py` | `build` / `verify` a model package |
 | `inventory.py` | op histogram, MACs and ops outside the supported set, for a model you have not converted yet |
@@ -27,6 +27,7 @@ environment variables (see the header of `gate.sh`): `YOLOV9`, `YOLOX` + `YOLOX_
 GPL-licensed QEMU source that is never committed (`fetch_inputs.sh` fetches only `hw/misc/ingenic-nna.c` at a pinned commit); without it the
 oracle engine is skipped and the gate says so. CI (`.github/workflows/ogx.yml`) runs `quick` on every pull request that touches the OGX code and `full` nightly and on demand.
 `--scales FILE` of `convert.py` is read if present (its key hashes the model, input size, calibration files, kmax and zp), else calibrated and written.
+`--target t31` (or `--abits N`) selects 6-bit `[0, 63]` PTQ activations with per-channel L1 weight clipping (`floor(65535 / x_span)`) so `ogx -e mxu2` on T31 can use wrapping modular `int16` (`DADDS.h`) accumulation while keeping `-e cpu`, `-e mxu2-ref`, and `-e nna` bit-exact.
 
 ## Running on a camera
 Build with `make -C tools/ogx ogx-nna.mips` (T41) or `ogx-t31.mips` (T31) and use `tools/ogx/ogxrun.sh` / `yoloxrun.sh`. Stop the camera's own NN user first

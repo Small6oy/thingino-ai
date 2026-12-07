@@ -53,7 +53,7 @@ def files_of(dirs):
     return sorted(f for d in dirs for f in glob.glob(d + '/*.jpg'))
 
 
-def get_scales(m, cal_dirs, kmax, zpmode, path=None):
+def get_scales(m, cal_dirs, kmax, zpmode, path=None, qmax=255):
     """The scale table (+ info), from `path` if that file exists and was made with the same
     calibration files / kmax / zp mode, else calibrated now and written to `path`."""
     import json, hashlib, os
@@ -64,22 +64,24 @@ def get_scales(m, cal_dirs, kmax, zpmode, path=None):
         key = hashlib.sha1((key + '%dx%d' % SIZE_WH).encode()).hexdigest()[:12]
     if path and os.path.exists(path):
         j = json.load(open(path))
-        if (j['kmax'], j['zp'], j['cal_key']) == (kmax, zpmode, key):
+        if (j['kmax'], j['zp'], j['cal_key'], j.get('qmax', 255)) == (kmax, zpmode, key, qmax):
             table = {t: (float(v[0]), int(v[1])) for t, v in j['table'].items()}
             info = dict(pre={t: tuple(v) for t, v in j['pre'].items()},
                         cls={c: tuple(v) for c, v in j['cls'].items()},
                         members={c: [tuple(x) for x in v] for c, v in j['members'].items()}, find=None)
             return table, info
-        raise SystemExit(f'{path}: made with kmax {j["kmax"]} zp {j["zp"]} cal {j["cal_key"]}, '
-                         f'asked for {kmax} {zpmode} {key}; delete it to recalibrate')
-    table, info = scale_table(m, load_dir(cal_dirs), kmax, zpmode)
+        raise SystemExit(f'{path}: made with kmax {j["kmax"]} zp {j["zp"]} cal {j["cal_key"]} qmax {j.get("qmax", 255)}, '
+                         f'asked for {kmax} {zpmode} {key} {qmax}; delete it to recalibrate')
+    table, info = scale_table(m, load_dir(cal_dirs), kmax, zpmode, qmax=qmax)
     if path:
-        json.dump(dict(kmax=kmax, zp=zpmode, cal_key=key, n_cal=len(files),
-                       table={t: list(v) for t, v in table.items()},
-                       pre={t: list(v) for t, v in info['pre'].items()},
-                       cls={c: list(v) for c, v in info['cls'].items()},
-                       members={c: [list(x) for x in v] for c, v in info['members'].items()}),
-                  open(path, 'w'), sort_keys=True)   # canonical: the file is byte-stable (determinism)
+        obj = dict(kmax=kmax, zp=zpmode, cal_key=key, n_cal=len(files),
+                   table={t: list(v) for t, v in table.items()},
+                   pre={t: list(v) for t, v in info['pre'].items()},
+                   cls={c: list(v) for c, v in info['cls'].items()},
+                   members={c: [list(x) for x in v] for c, v in info['members'].items()})
+        if qmax != 255:
+            obj['qmax'] = qmax
+        json.dump(obj, open(path, 'w'), sort_keys=True)   # canonical: the file is byte-stable (determinism)
     return table, info
 
 
@@ -247,7 +249,7 @@ def tensor_stats(m, names, imgs):
     return {t: (np.array(mx[t]), np.array(mn[t])) for t in names}
 
 
-def scale_table(m, cal_imgs, kmax=5, zpmode='fit', until=None):
+def scale_table(m, cal_imgs, kmax=5, zpmode='fit', until=None, qmax=255):
     """{tensor name: (scale, zp)} for every quantized-class tensor of the body, and info:
     {'members': {class: [(member hi, name)]}, 'find': find}"""
     body, qpoints, find, prod, init = body_and_classes(m, until)
@@ -267,8 +269,8 @@ def scale_table(m, cal_imgs, kmax=5, zpmode='fit', until=None):
             sz[c] = (hi / 127, 128)
         else:
             lo = min(lo, 0.0)
-            s = (hi - lo) / 255
-            sz[c] = (s, int(np.clip(np.rint(-lo / s), 0, 255)))
+            s = (hi - lo) / qmax
+            sz[c] = (s, int(np.clip(np.rint(-lo / s), 0, qmax)))
     table = {}
     for t in body:
         c = find(t)
