@@ -8,6 +8,8 @@
 | [nna/](nna/README.md) | T41 NNA (venus) runners `nnatest` / `nnappp`, their build, and the `t41l2` L2/ORAM module. |
 | [nnaop/](nnaop/README.md) | NumPy model of venus on the T41 NNA (toward an open runtime), checked against a QEMU trace. Notes: [docs/nna-runtime.md](../docs/nna-runtime.md). |
 | [mirage/](mirage/README.md) | **concluded, not adopted (2026-12-07):** Rust test bed for the Mirage vision model (Cactus-Compute) as a Frigate event describer and zmq detector; x86 timing, box hit rate and caption quality. |
+| [ogx/](ogx/README.md) | OGX (Open General ONNX) runtime: executes `.ogx` models on the T41 NNA, the T31 MXU2 or in portable C; the `nn_*` tensor API. Overview: [docs/ogx.md](../docs/ogx.md). |
+| [onnx2ogx/](onnx2ogx/README.md) | ONNX -> OGX converter, model package builder, unified regression gate and accuracy tools. |
 | [onna/](onna/README.md) | open runtime for the T41 NNA in C (venus-compatible `.bin`): on a Wyze Cam v4 its output equals venus's, with no nmem and no soc-nna. Notes: [docs/nna-runtime.md](../docs/nna-runtime.md). |
 
 The training pipeline and both exporters are in [train/](../train/). Ingenic runtime libraries,
