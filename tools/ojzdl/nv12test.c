@@ -118,7 +118,7 @@ int main(int argc, char **argv)
 		{641, 361, 416, 320}, {639, 359, 383, 223}, {2, 2, 1, 1}, {3, 5, 7, 9}, {1920, 1080, 416, 320},
 	};
 	int z, s, i, w, h, dw, dh, runs, cases = 0, bad = 0;
-	double t0, a, t_rows = 1e9, t_nv12 = 1e9;
+	double t0, a, t_rows = 1e9, t_nv12 = 1e9, *tv;
 	size_t fsz;
 	uint8_t *f, *out;
 	ojzdl_resize *r;
@@ -167,6 +167,7 @@ int main(int argc, char **argv)
 	c.nv12 = f;
 	c.w = w;
 	c.h = h;
+	tv = malloc(sizeof(double) * (size_t)(runs > 0 ? runs : 1));
 	for (i = 0; i < runs; i++) {
 		t0 = now_ms();
 		ojzdl_resize_rows(r, get_row, &c, out);
@@ -176,7 +177,17 @@ int main(int argc, char **argv)
 		ojzdl_resize_nv12(r, f, out);
 		a = now_ms() - t0;
 		t_nv12 = a < t_nv12 ? a : t_nv12;
+		tv[i] = a;
 	}
+	if (tv && runs > 1) {		/* steady state of ojzdl_resize_nv12: median, 95th percentile, worst */
+		int j;
+
+		for (i = 1; i < runs; i++)
+			for (a = tv[i], j = i - 1; j >= 0 && tv[j] > a; j--)
+				tv[j + 1] = tv[j], tv[j] = a;
+		printf("ojzdl_resize_nv12 over %d runs: median %.2f ms, p95 %.2f, worst %.2f\n", runs, tv[runs / 2], tv[runs * 95 / 100], tv[runs - 1]);
+	}
+	free(tv);
 	printf("%dx%d -> %dx%d, best of %d: per-pixel rows %.2f ms, ojzdl_resize_nv12 %.2f ms\n", w, h, dw,
 	       dh, runs, t_rows, t_nv12);
 	ojzdl_resize_free(r);
