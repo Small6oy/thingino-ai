@@ -48,8 +48,11 @@ def load_state(path):
     return {k: (v.float() if torch.is_floating_point(v) else v) for k, v in ck.items() if hasattr(v, 'shape')}
 
 
-def fold_conv_bn(conv, bn):
-    """Fold Conv2d (with optional bias) + BatchNorm2d -> (W, B) float32 tensors."""
+def fold_conv_bn(conv, bn, double=False):
+    """Fold Conv2d (with optional bias) + BatchNorm2d -> (W, B) tensors.
+
+    The fold runs in float64. The result is rounded to float32 unless `double`
+    is set: callers that sum several folds (RepConv) round once, at the end."""
     W = conv.weight.detach().double()
     b = conv.bias.detach().double() if conv.bias is not None else torch.zeros(W.shape[0], dtype=torch.float64)
     g = bn.weight.detach().double()
@@ -59,6 +62,8 @@ def fold_conv_bn(conv, bn):
     k = g / torch.sqrt(var + bn.eps)
     Wf = W * k.view(-1, 1, 1, 1)
     bf = (b - mu) * k + be
+    if double:
+        return Wf, bf
     return Wf.float(), bf.float()
 
 
@@ -78,8 +83,8 @@ class Conv(nn.Module):
     def forward(self, x):
         return self.act(self.bn(self.conv(x)))
 
-    def fused_wb(self):
-        return fold_conv_bn(self.conv, self.bn)
+    def fused_wb(self, double=False):
+        return fold_conv_bn(self.conv, self.bn, double)
 
 
 class RepConv(nn.Module):
@@ -95,11 +100,11 @@ class RepConv(nn.Module):
         return self.act(self.conv1(x) + self.conv2(x))
 
     def fused_wb(self):
-        w3, b3 = self.conv1.fused_wb()
-        w1, b1 = self.conv2.fused_wb()
-        w = w3.double().clone()
-        w[:, :, 1, 1] += w1.double()[:, :, 0, 0]
-        return w.float(), (b3.double() + b1.double()).float()
+        w3, b3 = self.conv1.fused_wb(double=True)    # float64 folds, one rounding after the sum
+        w1, b1 = self.conv2.fused_wb(double=True)
+        w = w3.clone()
+        w[:, :, 1, 1] += w1[:, :, 0, 0]
+        return w.float(), (b3 + b1).float()
 
 
 class Bottleneck(nn.Module):
@@ -1019,6 +1024,9 @@ def build_onnx_yolov9(net, in_h, in_w):
     return model
 
 
+ONNX_REL_TOL = 1e-3     # max |onnx - torch| / max(1, max |torch|): clean v9-t <= 2e-5, fold/graph bugs >= 3e-2
+
+
 def export_yolov9_onnx(net, in_h, in_w, path, check_frames=None):
     """Export YOLOv9T (Main branch 0..22) to float ONNX at `path`. Returns report dict."""
     import onnx
@@ -1033,15 +1041,21 @@ def export_yolov9_onnx(net, in_h, in_w, path, check_frames=None):
             sess = ort.InferenceSession(path, providers=['CPUExecutionProvider'])
         except ImportError:
             sess = None
-        worst = 0.0
+        worst = worst_rel = 0.0
         for f in check_frames:
             x = torch.from_numpy(f).permute(2, 0, 1)[None].float()
             with torch.no_grad():
                 tor = net(x)
             if sess is not None:
                 ort_out = sess.run(rep['outputs'], {'images': (x / 255.0).numpy()})
-                worst = max([worst] + [float(np.abs(o - t.numpy()).max()) for o, t in zip(ort_out, tor)])
+                for o, t in zip(ort_out, tor):
+                    d = float(np.abs(o - t.numpy()).max())
+                    worst = max(worst, d)
+                    worst_rel = max(worst_rel, d / max(1.0, float(t.abs().max())))
         rep['onnx_vs_torch_max_diff'] = worst if sess is not None else None
+        # float32 conv sums differ between onnxruntime and PyTorch in proportion to the output
+        # size (trained v9-t: ~1e-4..1e-3 absolute on outputs up to ~85); gate on the relative diff
+        rep['onnx_vs_torch_rel_diff'] = worst_rel if sess is not None else None
     return rep
 
 

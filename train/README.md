@@ -175,7 +175,9 @@ When running `--arch yolov9t`, `out/full/` produces `model.onnx` (float export),
 (calibration/eval frames in `calib/` and `eval/`, plus `scales.json`).
 
 Send `model_t31.bin`, `model_t41.onnx`, `model_t41.bin` (if present), `report.json`, `log.txt` and
-`checkpoint.pt` back to the person who asked you to run this (about 9 MB).
+`checkpoint.pt` back to the person who asked you to run this (about 9 MB). For `--arch yolov9t`
+send `model.onnx`, `model.ogx`, `model.conf`, `report.json`, `log.txt` and `checkpoint.pt` instead
+(the run prints this list at the end).
 **Don't publish the models or the checkpoint** (no commit, release or upload): they are derived from Ingenic's
 persondet weights.
 
