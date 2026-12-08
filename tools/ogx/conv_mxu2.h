@@ -59,8 +59,14 @@ struct mx2qs {
 	int lo, hi;		/* post clamp bounds [lo, hi] (0..255) */
 	int fit;		/* 1: every channel has exact zero-correction rcp */
 	int clamp_only;		/* 1: post is clamp(lo, hi) (NULL -> [0, 255]) */
+	int8_t *wp16;		/* ojzdl-blocked 1x1 weights when modular DADDS.h qualifies */
+	int16_t *mid16;		/* [oc] (smin + smax + 1) >> 1 midpoint offset per channel */
+	int32_t *bfp_mid;	/* [oc] permuted B + 128 * T + 4 * mid */
+	float *rcpp;		/* [oc] permuted exact zero-correction rcp */
+	int dadds_ok, x_lo, x_hi;
 };
-int mx2_qsum_prepare(struct mx2qs *qs, const int8_t *w, int taps, int oc, int ic, const int32_t *B, const int32_t *T, const uint8_t *post);
+int mx2_qsum_prepare(struct mx2qs *qs, const int8_t *w, int taps, int oc, int ic, const int32_t *B, const int32_t *T, const uint8_t *post,
+		     int x_lo, int x_hi);
 void mx2_qsum_free(struct mx2qs *qs);
 
 /* the fused requant description (the conv's own B, Fl and 32 KB LUT, as mx2_requant_lut takes them) */
@@ -111,28 +117,31 @@ void mx2_add_apply(const struct mx2add *ad, const uint8_t *a, const uint8_t *b, 
 /* depthwise conv + table requant, fused (oc % 16 == 0, no -128 weight): w = [ky][kx][oc]. The prepared data owns copies of w, B, Fl. */
 struct mx2dw {
 	int8_t *w, *wi;
-	int32_t *bfp, *bf, *b0, *tp, *t0, *qbfp;
+	int32_t *bfp, *bf, *b0, *tp, *t0, *qbfp, *qbfp_mid;
+	int16_t *mid16;
 	float *flp, *fl0, *qflp;
 	int kh, kw, oc, ng, np, qsum;
 	int anc;
 	float amul;	/* set by the caller before mx2_dw_lut: the fitted stage 2 of the table requant (mx2_fit_requant), 0 = through the LUT */
 	int qs_fit, qs_lo, qs_hi;
+	int dadds_ok, x_lo, x_hi;
 };
 int mx2_dw_prepare(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, const int32_t *B, const float *Fl);
 /* the same for the act 6 requant (B, T, optional post table; mx2_dw_lut's `lut` argument is then the post table or NULL) */
-int mx2_dw_prepare_qsum(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, const int32_t *B, const int32_t *T, const uint8_t *post);
+int mx2_dw_prepare_qsum(struct mx2dw *d, const int8_t *w, int kh, int kw, int oc, const int32_t *B, const int32_t *T, const uint8_t *post,
+			int x_lo, int x_hi);
 void mx2_dw_free(struct mx2dw *d);
 /* q [OH x OW x oc] = the table requant of the depthwise sums, byte-equal to mx2_dw + mx2_requant_lut */
 void mx2_dw_lut(const struct mx2dw *d, int stride, int pad, int pad_x, int padval, const uint8_t *x, int H, int W, int ps, const uint8_t *lut,
-		uint8_t *q);
+		uint8_t *q, int qps);
 
 /* x: HWC u8 codes (ps bytes per pixel, ps >= ic), H x W; S: OH x OW x oc int32. scratch is
  * mx2_scratch_bytes(...) bytes, any alignment. */
 size_t mx2_scratch_bytes(const struct mx2conv *c, int oc);
 void mx2_conv(const struct mx2conv *c, int kh, int kw, int stride, int pad, int pad_x, int padval, int oc, int ic,
 	      const uint8_t *x, int H, int W, int ps, int32_t *S, void *scratch);
-/* the same conv with the requant fused per 32-pixel strip: q [OH x OW x oc] equals mx2_requant_lut applied to mx2_conv's S */
+/* the same conv with the requant fused per 32-pixel strip: q [OH x OW x qstride] equals mx2_requant_lut applied to mx2_conv's S */
 void mx2_conv_lut(const struct mx2conv *c, int kh, int kw, int stride, int pad, int pad_x, int padval, int oc, int ic,
-		  const uint8_t *x, int H, int W, int ps, const struct mx2rq *rq, uint8_t *q, void *scratch);
+		  const uint8_t *x, int H, int W, int ps, const struct mx2rq *rq, uint8_t *q, int qps, void *scratch);
 
 #endif

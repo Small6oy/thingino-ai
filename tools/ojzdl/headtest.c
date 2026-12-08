@@ -48,13 +48,52 @@ int main(int argc, char **argv)
 					bad++; printf("MISMATCH ci %d co %d npx %zu\n", ci, co, npx);
 				}
 			}
+	/* check ojzdl_head_scale_mxu2 bitwise over co in cos_ and npx in {1, 3, 4, 32} */
+	{
+		static int32_t hb[33];
+		static float hsc[33], yv[32 * 33], yr[32 * 33];
+		static const size_t hnpxs[] = { 1, 3, 4, 32 };
+		for (int o = 0; o < 33; o++)
+			hb[o] = rand() % 100000 - 50000, hsc[o] = 0.001f * (o + 1);
+		for (unsigned oc = 0; oc < sizeof(cos_) / sizeof(*cos_); oc++)
+			for (unsigned pc = 0; pc < sizeof(hnpxs) / sizeof(*hnpxs); pc++) {
+				int co = cos_[oc]; size_t npx = hnpxs[pc];
+				ref(x, npx, 16, w, co, r);
+				for (size_t p = 0; p < npx; p++)
+					for (int o = 0; o < co; o++)
+						yr[p * co + o] = (float)(r[p * co + o] + hb[o]) * hsc[o];
+				ojzdl_head_scale_mxu2(r, npx, co, hb, hsc, yv);
+				cases++;
+				if (memcmp(yv, yr, npx * co * sizeof(float))) {
+					bad++; printf("SCALE MISMATCH co %d npx %zu\n", co, npx);
+				}
+			}
+	}
+	/* check ojzdl_copy_rows_mxu2 over row_bytes and non-contiguous strides */
+	{
+		static uint8_t csrc[32 * 200], cdst[32 * 200], cref[32 * 200];
+		static const size_t rbs[] = { 3, 15, 16, 24, 32, 48, 64, 80, 128 };
+		for (size_t i = 0; i < sizeof(csrc); i++) csrc[i] = (uint8_t)rand();
+		for (unsigned ri = 0; ri < sizeof(rbs) / sizeof(*rbs); ri++) {
+			size_t rb = rbs[ri], ss = rb + 17, ds = rb + 31, nr = 17;
+			memset(cdst, 0xa5, sizeof(cdst));
+			memset(cref, 0xa5, sizeof(cref));
+			ojzdl_copy_rows_mxu2(cdst + 3, ds, csrc + 5, ss, rb, nr);
+			for (size_t p = 0; p < nr; p++)
+				memcpy(cref + 3 + p * ds, csrc + 5 + p * ss, rb);
+			cases++;
+			if (memcmp(cdst, cref, sizeof(cdst))) {
+				bad++; printf("COPY_ROWS MISMATCH row_bytes %zu\n", rb);
+			}
+		}
+	}
 	printf("%s: %d cases, %d mismatches\n", bad ? "FAIL" : "PASS", cases, bad);
 	if (argc > 1) return bad != 0;
 	{
 		enum { NPX = 2080, CI = 128, CO = 24, R = 50 };
-		static int32_t q[CO]; static float y[NPX * CO], y2[NPX * CO], sc[CO];
+		static int32_t q[CO]; static float y[NPX * CO], y2[NPX * CO], y3[NPX * CO], sc[CO];
 		for (int o = 0; o < CO; o++) q[o] = rand() % 100000 - 50000, sc[o] = 0.001f * (o + 1);
-		double t4 = 1e9, t44 = 1e9, e0 = 1e9, e1 = 1e9, t;
+		double t4 = 1e9, t44 = 1e9, e0 = 1e9, e1 = 1e9, e2 = 1e9, t;
 		for (int k = 0; k < R; k++) {
 			t = now(); ojzdl_head4_mxu2(x, NPX, CI, w, CO, b); t = now() - t; if (t < t4) t4 = t;
 			t = now(); ojzdl_head4x4_mxu2(x, NPX, CI, w, CO, a); t = now() - t; if (t < t44) t44 = t;
@@ -71,9 +110,10 @@ int main(int argc, char **argv)
 				}
 			}
 			t = now() - t; if (t < e1) e1 = t;
+			t = now(); ojzdl_head_scale_mxu2(a, NPX, CO, q, sc, y3); t = now() - t; if (t < e2) e2 = t;
 		}
-		printf("head4 %.3f ms  head4x4 %.3f ms  epilogue %.3f ms  epilogue-unrolled %.3f ms (same: %s)  best of %d\n",
-		       t4, t44, e0, e1, memcmp(y, y2, sizeof(y)) ? "NO" : "yes", R);
+		printf("head4 %.3f ms  head4x4 %.3f ms  epilogue %.3f ms  epilogue-unrolled %.3f ms  head_scale %.3f ms (same: %s)  best of %d\n",
+		       t4, t44, e0, e1, e2, (memcmp(y, y2, sizeof(y)) || memcmp(y, y3, sizeof(y))) ? "NO" : "yes", R);
 	}
 	return bad != 0;
 }

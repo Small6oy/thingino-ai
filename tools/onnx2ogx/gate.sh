@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Copyright (C) 2026 Thingino Project
 # SPDX-License-Identifier: MIT
 #
@@ -263,7 +263,7 @@ RC=0
 for s in "$@"; do
 	echo; echo "######## $s: $(describe "$s")"
 	T0=$(date +%s)
-	if GATE_STAGE=$s CAL="${CAL:-}" EVAL="${EVAL:-}" sh "$0"; then R=PASS; else R=FAIL; RC=1; fi
+	if GATE_STAGE=$s CAL="${CAL:-}" EVAL="${EVAL:-}" bash "$0"; then R=PASS; else R=FAIL; RC=1; fi
 	SUMMARY="$SUMMARY$(printf '\n  %-4s %-12s %4ds' "$R" "$s" $(( $(date +%s) - T0 )))"
 done
 echo; echo "######## summary$SUMMARY"

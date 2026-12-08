@@ -1,6 +1,6 @@
 # Benchmarking our AI detection against the Aqara G100
 
-The G100 is a commercial local-AI camera on the **same SoC family as our v3** (T31), so it's the yardstick: if our v3 can't match it, the design is wrong. This doc is how we measure, so numbers from different runs and cameras are comparable. Live G100 numbers and the method that produced them are in ../nna/aqara-g100-ai.md; the detection design we compare against is in ../nna/aqara-g100-detections.md.
+The G100 is a commercial local-AI camera on the **same SoC family as our v3** (T31), so it's the yardstick: if our v3 can't match it, the design is wrong. This doc is how we measure, so numbers from different runs and cameras are comparable. The detection design we compare against is in [aqara-g100-detections.md](aqara-g100-detections.md).
 
 ## What we compare
 
@@ -14,13 +14,13 @@ The G100 is a commercial local-AI camera on the **same SoC family as our v3** (T
 
 ## The three things we put side by side
 
-1. **G100** — Aqara's shipping stack (T31, JZDL CPU, retrained persondet + package). Measured read-only on the live camera, or via the LD_PRELOAD frame shim for a controlled frame set (../nna/aqara-g100-ai.md). We never decrypt or reuse its models.
+1. **G100** — Aqara's shipping stack (T31, JZDL CPU, retrained persondet + package). Measured read-only on the live camera, or via an LD_PRELOAD frame shim for a controlled frame set. We never decrypt or reuse its models.
 2. **v3 (ours)** — JZDL on the T31 CPU, our own multi-class model.
 3. **v4 (ours)** — venus on the T41 NNA.
 
 ## How to measure (the harness)
 
-`tools/aitest` (../nna/tools/aitest/) is the common harness. A separate process asks `rvd` for one 640×360 NV12 sub frame (`save raw`, no raptor.conf change), runs a backend, and logs per-phase ms, its own CPU %, `rvd` CPU %, system busy %, RSS and free memory. It mirrors the G100's own design (one sub frame per second, CPU only), so the comparison is like-for-like.
+`tools/aitest` ([../tools/aitest/](../tools/aitest/)) is the common harness. A separate process asks `rvd` for one 640×360 NV12 sub frame (`save raw`, no raptor.conf change), runs a backend, and logs per-phase ms, its own CPU %, `rvd` CPU %, system busy %, RSS and free memory. It mirrors the G100's own design (one sub frame per second, CPU only), so the comparison is like-for-like.
 
 Keep these fixed across runs so numbers compare:
 
@@ -48,7 +48,7 @@ For quality, measure every target on the **same frames**, not live scenes:
 | — | v3 | ours (person/pet/pkg) | tbd | | | | | | | |
 | — | v4 | yolov5n (NNA) | 320×192 | | ~80 | (NNA, CPU0) | | 13 MiB nmem | | 2026-11-19 |
 
-Baselines already measured are in ../nna/findings.md ("CPU detection, G100-style"). Each new row cites the aitest log.
+Recorded runs live in [done.md](done.md), [jzdl-runtime.md](jzdl-runtime.md), and [ogx-results.md](ogx-results.md). Each new row cites its aitest log.
 
 ## What "winning" looks like
 

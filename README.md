@@ -17,11 +17,11 @@ the smaller, faster T41 option):
 
 | | T31 (e.g. Wyze Cam v3) | T41 (e.g. Wyze Cam v4, Noorio T110) |
 |---|---|---|
-| Runs on | CPU (MXU2), **ojzdl** (or Ingenic JZDL) | NNA (int8), **onna** (or Ingenic venus) |
-| Time per frame | ~131 ms in `rvd` (~93 ms for `persondet` v2) | ~96 ms in `rvd` on Wyze Cam v4 (`yoloxn3`: ~57 ms; ~67 ms on Noorio T110) |
+| Runs on | CPU (MXU2), **ojzdl** (default; or **ogx** `-e mxu2`, or Ingenic JZDL) | NNA (int8), **onna** or **ogx** `-e nna` (or Ingenic venus) |
+| Time per frame | ~131 ms in `rvd` (~93 ms for `persondet` v2); standalone `ojzdl` `yoloxn3` forward **93.7 min / 94.7 ms avg** (`ogx` `yoloxn`: **95.7–96.9 ms** w/ `--target t31` 6-bit PTQ, **134.1–135.2 ms** 8-bit) | ~96 ms in `rvd` on Wyze Cam v4 (`yoloxn3`: ~57 ms; ~67 ms on Noorio T110); standalone `ogx` **57.3 ms** `yoloxt` / **32.2 ms** `yoloxn` |
 | CPU at 1 fps | ~8.4 % for `persondet` (single core; not yet measured for `yoloxn3`) | ~6.2 % of 2 cores, whole `rvd` (`yoloxn3`: ~4.8–5.1 %) |
-| Model file / memory | 0.86 MB (2.8 MB heap in `ojzdl`) | 5.06 MB (`0 B` `nmem`, ~18.5 MB `rvd` RSS in `onna`; `yoloxn3`: 1.22 MB, ~13.0 MB) |
-| Exactness on the camera | bit-identical to PyTorch and `libjzdl` | bit-identical to Ingenic's PC int8 executor and `venus` |
+| Model file / memory | 0.86 MB (2.5 MB RSS in `ojzdl`; `ogx` 0.88–0.90 MB, 3.9–4.7 MB RSS) | 5.06 MB (`0 B` `nmem`, ~18.5 MB `rvd` RSS in `onna`; `yoloxn3`: 1.22 MB, ~13.0 MB; `ogx` `yoloxt`: 8.6–10 MB RSS) |
+| Exactness on the camera | bit-identical to PyTorch and `libjzdl` (`ogx` bit-identical to `-e cpu` / NumPy golden) | bit-identical to Ingenic's PC int8 executor and `venus` (`ogx` bit-identical to `-e cpu` / NumPy golden) |
 | AP50 person / pet / vehicle | 0.523 / 0.751 / 0.460 (full val, mean 0.578) | 0.649 / 0.824 / 0.607 (int8, mean 0.693; `yoloxn3` on the same 1,500 frames: 0.561 / 0.734 / 0.490, mean 0.595) |
 
 For comparison, Ingenic's stock `persondet` scores 0.250 on person only, and our first 3-class
@@ -51,23 +51,23 @@ vehicle (`models/catalog.json`).
 
 | Part | What it does | T31 (e.g. Wyze Cam v3), CPU | T41 (e.g. Wyze Cam v4), NNA |
 |---|---|---|---|
-| **Converter** | turns a trained PyTorch/ONNX model into the file the camera loads | **ours**, built from scratch ([tools/jzdl/](tools/jzdl/), [train/qat/](train/qat/)) | Ingenic's `magik-transform-tools` 2.0.4 (run in Docker by [train/t41/](train/t41/)) |
-| **Runtime** | the library on the camera that loads the file and runs the network | **ours**, [ojzdl](tools/ojzdl/) (bit-identical, as fast), or Ingenic's `libjzdl.m.so` | **ours**, [onna](tools/onna/) (no `venus` or `nmem`, bit-identical for our default models), or Ingenic's `libvenus.so` |
+| **Converter** | turns a trained PyTorch/ONNX model into the file the camera loads | **ours**, built from scratch ([tools/jzdl/](tools/jzdl/), [train/qat/](train/qat/), or [tools/onnx2ogx/](tools/onnx2ogx/) for `.ogx`) | **ours** ([tools/onnx2ogx/](tools/onnx2ogx/) for `.ogx`, no vendor tools), or Ingenic's `magik-transform-tools` 2.0.4 (Docker: [train/t41/](train/t41/)) |
+| **Runtime** | the library on the camera that loads the file and runs the network | **ours**, [ojzdl](tools/ojzdl/) (bit-identical, faster than `libjzdl`) or [ogx](tools/ogx/) (sharing T31 MXU2 kernels in `tools/ojzdl/`), or Ingenic's `libjzdl.m.so` | **ours**, [onna](tools/onna/) or [ogx](tools/ogx/) (no `venus` or `nmem`, bit-identical / faster on `yoloxn` & `yoloxt`), or Ingenic's `libvenus.so` |
 | **Hardware** | where the arithmetic happens | the CPU's MXU2 vector unit | the NNA chip, driven from CPU0 |
 
 Both cameras now have open, MIT-licensed runtimes with no Ingenic vendor libraries or `libstdc++`:
 - **T31 ([ojzdl](docs/jzdl-runtime.md)):** C99 with MXU2 vector kernels, bit-identical to `libjzdl`
-  and as fast on a Wyze Cam v3 (`persondet` forward 84–90 ms vs `libjzdl`'s 89–96 ms), running
+  and faster on a Wyze Cam v3 (`yoloxn` forward 93.7–94.7 ms, `persondet` 84–90 ms vs `libjzdl`'s 89–96 ms), running
   `persondet`, `yolon`, `yoloxn`, `mnv4n`, and upstream's `yolov5` sample (`raptor-hal` PR `#22`).
 - **T41 ([onna](docs/nna-runtime.md)):** C99 driving the T41 NNA directly via MXU3 NN instructions
   with `0 B` `nmem` and stock 256 KiB L2, bit-identical to `venus` for `persondet`, `yolon`,
-  `yoloxn` and Ingenic's `yolov5n` (the 2026-11-26 `mnv4n` full run does not load in `onnaq` yet)
-  (`raptor-hal` PR `#25`).
+  `yoloxn` and Ingenic's `yolov5n` (`raptor-hal` PR `#25`).
+- **Cross-SoC ONNX ([ogx](docs/ogx.md)):** [tools/onnx2ogx/](tools/onnx2ogx/) converts float ONNX directly to one `.ogx` blob without Ingenic's closed toolchain, running byte-identically on T41 NNA (reusing `tools/onna/`, beating `onnaq` on `yoloxn` and `yoloxt`), T31 MXU2 (sharing `tools/ojzdl/` core kernels, plus SiLU/Resize/Slice support for models like YOLOv9-t), and portable C (`docs/ogx-results.md`).
 
-## The network
+## The starter network (`persondet`)
 
-The detector keeps the topology of Ingenic's public `persondet` model, so it runs on the JZDL runtime
-that already ships for the T31, and starts from its trained weights:
+The original starter detector kept the topology of Ingenic's public `persondet` model, so it runs on the JZDL runtime
+that already ships for the T31, and starts from its trained weights (the current defaults `yoloxn3` on T31 and `yoloxt` on T41 use 3-head YOLOX graphs at strides 8/16/32):
 
 - **Input:** 416x320 RGB. The camera's 640x360 sub stream is stretched to that size (no letterbox).
 - **Backbone:** a 3x3 stride-2 conv, then depthwise 3x3 + pointwise 1x1 blocks with 2x2 max pools,
@@ -173,10 +173,13 @@ per-class decisions.
 
 ```
 train/        build_model.py: dataset, QAT training, T31 + T41 export (qat/, t41/, manifest/)
-tools/        jzdl (T31 .bin parser/writer + bit-exact NumPy reference); more tools are moving in
+tools/        ojzdl/ (T31 JZDL runtime + shared MXU2 kernels), onna/ (T41 NNA runtime),
+              ogx/ (cross-SoC OGX runtime + nn_* API), onnx2ogx/ (ONNX -> OGX converter & gates),
+              jzdl/, nna/, nnaop/, aitest/
 models/       model library layout + catalog (model files live in a private companion repo)
 camera/       thingino integration, MIRRORED from the forks: patches/ + BRANCHES.md
-docs/         design: ai.md, tasks.md, benchmark.md, one-model-two-exports.md, the G100 detection reference
+docs/         design & specs: ai.md, tasks.md, done.md, jzdl-runtime.md, nna-runtime.md, ogx*.md,
+              benchmark.md, one-model-two-exports.md, aqara-g100-detections.md
 data/         benchmark / calibration frame sets
 ```
 
@@ -192,7 +195,8 @@ Changes go through pull requests.
 Done: open-weights default detectors (person / pet / vehicle, distilled from YOLOX-M): `yoloxn3`
 (bit-exact T31 export) and the higher-capacity T41 `yoloxt` (MSE-calibrated int8, T41 default since
 2026-11-30), open MIT runtimes for both SoCs (`ojzdl` for T31,
-`onna` for T41 with `0 B` `nmem`), and live `rvd` integration on both camera generations (upstream
+`onna` for T41 with `0 B` `nmem`, and `ogx` + `onnx2ogx` for open ONNX -> T41/T31 without
+Ingenic's converter), and live `rvd` integration on both camera generations (upstream
 `raptor-hal` PRs `#22`, `#25`, `#26`). Next: upstream merges, `rmd` / HomeKit / WebUI event wiring,
 stronger package and real-camera data. Roadmap and gates:
 [docs/tasks.md](docs/tasks.md).
@@ -201,6 +205,6 @@ stronger package and real-camera data. Roadmap and gates:
 
 Code: MIT ([LICENSE](LICENSE)), Copyright (C) 2026 Thingino Project. A file's own
 `SPDX-License-Identifier` line wins where it says otherwise (`tools/nna/t41l2/t41l2.c`, a Linux
-kernel module, is GPL-2.0). The runtimes raptor-hal vendors (`tools/ojzdl/`, `tools/onna/`) are MIT
+kernel module, is GPL-2.0). The runtimes (`tools/ojzdl/`, `tools/onna/`, `tools/ogx/`) are MIT
 file by file, like raptor-hal's own sources. Models are released separately with their own licence
 (thingino-ai-models); datasets keep theirs (see above).

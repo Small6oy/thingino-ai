@@ -10,9 +10,13 @@
  *   MULQ.h             d = sat16((s*t) >> 15)                     (floor)
  *   SRAR.h             d = s >> n + bit (n-1) of s, n = t & 15     (round half up)
  *   DOTPS.w            d[i] = s.h[2i]*t.h[2i] + s.h[2i+1]*t.h[2i+1] (int32)
+ *   V_MUL              d.w = s.w * t.w (low 32 bits)
  *   MULQ.w             d = sat32((s*t) >> 31)                     (floor)
  *   SRAR.w             as SRAR.h with n = t & 31
- *   ORV                d = s | t
+ *   V_AVEU / V_AVERU   d.u8 = (s.u8 + t.u8 [+ 1]) >> 1
+ *   ORV / V_ANDV / V_NORV   d = s | t, s & t, ~(s | t)
+ *   V_FADD / V_FMUL / V_FMAX / V_FMIN   4 x f32 arithmetic and min/max
+ *   V_CVTS / V_CVTFS / V_TRUNC          4 x int32<->f32 (MCSR round-to-nearest / trunc)
  *   XORIB imm          d.b = s.b ^ imm
  *   SRAI n / SRARI n   arithmetic shift right by n / rounding (as SRAR)
  *   MAXS/MINS          signed max/min
@@ -52,7 +56,10 @@
 /* 3RINT-1 (grp 0x11) */
 #define ADD(vd, vs, vt, df)   MX_3R(0x11, 0x8, vd, vs, vt, df)
 #define SUB(vd, vs, vt, df)   MX_3R(0x11, 0xb, vd, vs, vt, df)
+#define V_AVEU(vd, vs, vt)    MX_3R(0x11, 0xe, vd, vs, vt, DF_B)
+#define V_AVERU(vd, vs, vt)   MX_3R(0x11, 0xf, vd, vs, vt, DF_B)
 /* 3RINT-2 (grp 0x12) */
+#define V_MUL(vd, vs, vt)     MX_3R(0x12, 0x1, vd, vs, vt, DF_W)
 #define DOTPS(vd, vs, vt, df) MX_3R(0x12, 0x8, vd, vs, vt, df)
 #define DADDS(vd, vs, vt, df) MX_3R(0x12, 0x9, vd, vs, vt, df)
 
@@ -62,7 +69,24 @@
 #define MULQ_W(vd, vs, vt) \
 	".word (0x12<<26)|(0x18<<21)|((" MX_S(vt) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|(0x14<<1)|1\n\t"
 
-/* 3RVEC: 010010 10110 vt vs vd 111010 */
+/* 3RFP / 2RFP single-precision vector float (4 x f32; assumes MCSR default round-to-nearest-even) */
+#define MXF3(minor, vd, vs, vt) \
+	".word (0x12<<26)|(0x18<<21)|((" MX_S(vt) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|((" MX_S(minor) ")<<1)|0\n\t"
+#define MXF2(minor, vd, vs) \
+	".word (0x12<<26)|(0x1e<<21)|(1<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|((" MX_S(minor) ")<<1)|0\n\t"
+#define V_FADD(vd, vs, vt)  MXF3(0, vd, vs, vt)
+#define V_FMUL(vd, vs, vt)  MXF3(2, vd, vs, vt)
+#define V_FMAX(vd, vs, vt)  MXF3(12, vd, vs, vt)
+#define V_FMIN(vd, vs, vt)  MXF3(14, vd, vs, vt)
+#define V_CVTS(vd, vs)      MXF2(4, vd, vs)
+#define V_CVTFS(vd, vs)     MXF2(6, vd, vs)
+#define V_TRUNC(vd, vs)     MXF2(10, vd, vs)
+
+/* 3RVEC (grp 0x16): 010010 10110 vt vs vd minor */
+#define V_ANDV(vd, vs, vt) \
+	".word (0x12<<26)|(0x16<<21)|((" MX_S(vt) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|0x38\n\t"
+#define V_NORV(vd, vs, vt) \
+	".word (0x12<<26)|(0x16<<21)|((" MX_S(vt) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|0x39\n\t"
 #define ORV(vd, vs, vt) \
 	".word (0x12<<26)|(0x16<<21)|((" MX_S(vt) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|0x3a\n\t"
 

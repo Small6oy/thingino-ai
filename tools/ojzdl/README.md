@@ -8,10 +8,10 @@ every conv type; a plain C path for everything else. Notes, measurements and tod
 | File | What it does |
 |---|---|
 | `ojzdl.h`, `ojzdl.c` | The runtime: load and validate a `.bin`, plan memory (arena + scratch), forward, read the output or any blob, per-layer timing. C path for every layer. |
-| `ojzdl_mxu2.c`, `ojzdl_mxu2.h` | MXU2 kernels (T31): 1×1, 1×1 + pool, depthwise (stride 1/2), first conv, head, pool, input, resize. Built by `make mips`; a layer outside a kernel's limits uses the C path. |
-| `mxu2.h` | MXU2 instruction encodings as `.word` macros (the toolchain has no MXU2 support), with the semantics the kernels rely on. |
-| `mxu2test.c` | Self-test of every MXU2 form used, against C models. Must print PASS under QEMU and on the camera. |
-| `headtest.c` | The head kernels (`ojzdl_head4x4_mxu2` and the older two) against C over every remainder path, then their timings. Must print PASS under QEMU and on the camera. |
+| `ojzdl_mxu2.c`, `ojzdl_mxu2.h` | Shared T31 MXU2 kernels used by `ojzdl` and `tools/ogx`: 1×1, 1×1 + pool, depthwise (row-buffered stride 1/2), first conv (row-buffered), modular `int16` `DADDS.h` PW/DW QSUM kernels (`ojzdl_pw_dadds_qs_mxu2`, `ojzdl_dw_row_dadds_qs_mxu2`), exact int32 4×4 dot (`ojzdl_head4x4_mxu2`), float head scale, strided row copy, pool, input, resize. Built by `make mips`; a layer outside a kernel's limits uses the C path. |
+| `mxu2.h` | All T31 MXU2 instruction encodings (integer, vector float, load/store, shuffle) as `.word` macros (the toolchain has no MXU2 support), with the semantics the kernels rely on. |
+| `mxu2test.c` | Self-test of every MXU2 form used (integer and float), against C models. Must print PASS under QEMU and on the camera. |
+| `headtest.c` | The head kernels (`ojzdl_head4x4_mxu2` and the older two), `ojzdl_head_scale_mxu2`, and `ojzdl_copy_rows_mxu2` against C over every remainder path, then their timings. Must print PASS under QEMU and on the camera. |
 | `ojzdl_resize.c` | `ojzdl_resize_rgb` / `_rows`: bilinear resize identical to libjzdl's `jzdl::resize` for the camera sizes (640×360 → 416×320 / 320×416). |
 | `haltest.c` | Drives raptor-hal's `hal_jzdl_*` API on NV12 frames and prints every detection exactly, to compare the libjzdl and ojzdl backends (see docs/jzdl-runtime.md "Step 4"). |
 | `ojzdlrun.c` | Same CLI and `.f32` output as [`../jzdl/jzdlrun.cpp`](../jzdl/jzdlrun.cpp), plus `-n RUNS` and `-t` (per-layer times). `OJZDL_SIMD=0` forces the C path. |

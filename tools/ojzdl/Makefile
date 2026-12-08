@@ -35,16 +35,16 @@ nv12test.mips: nv12test.c ojzdl_resize.c ojzdl_mxu2.c $(HDRS)
 	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DOJZDL_MXU2 -static -o $@ nv12test.c ojzdl_resize.c ojzdl_mxu2.c -lm
 
 ojzdlrun.mips: $(SRCS) $(HDRS)
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DOJZDL_MXU2 -o $@ $(SRCS) -lm
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DOJZDL_MXU2 -static -o $@ $(SRCS) -lm
 
 headtest.mips: headtest.c ojzdl_mxu2.c $(HDRS)
 	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DOJZDL_MXU2 -static -o $@ headtest.c ojzdl_mxu2.c -lm
 
 mxu2test.mips: mxu2test.c mxu2.h
-	$(MIPSCC) -O2 $(WARN) -march=mips32r2 -o $@ mxu2test.c
+	$(MIPSCC) -O2 $(WARN) $(FP) -march=mips32r2 -static -o $@ mxu2test.c -lm
 
 clean:
-	rm -f ojzdlrun ojzdlrun.mips mxu2test.mips headtest.mips nv12test nv12test.mips nv12test.t41
+	rm -f ojzdlrun ojzdlrun.mips mxu2test.mips headtest.mips nv12test nv12test.mips nv12test.t41 nv12cvt
 
 .PHONY: all mips t41 clean
 
