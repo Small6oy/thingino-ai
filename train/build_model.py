@@ -556,7 +556,7 @@ def selftest(root, dev, force, init='persondet', arch='persondet'):
             c = net.cpu()(x)
             g = net.to(dev)(x.to(dev))
         dev_diff = max(float((a - b.cpu()).abs().max()) for a, b in zip(c, g))
-        ok = dev_diff < 1e-2
+        ok = dev_diff < 1e-3
         print('  %s forward vs CPU: max logit diff %.2g (%s)' % (dev, dev_diff, 'OK' if ok else 'TOO LARGE'))
         if not ok and not force:
             raise SystemExit('the GPU forward does not match the CPU one; re-run with --device cpu, or --force to train anyway')
@@ -566,15 +566,18 @@ def selftest(root, dev, force, init='persondet', arch='persondet'):
 def selftest_ogx(root, dev, force, init='yolov9', arch='yolov9t'):
     """Verify float ONNX export parity, OGX op coverage (convert.check_ops), and GPU vs CPU forward."""
     import tempfile, numpy as np, torch, yolov9
-    from train import float_start_net, H as TH, W as TW
+    from train import float_start_net, setup_exact_math, H as TH, W as TW
+    setup_exact_math()                              # no TF32 in the GPU vs CPU check below
     net = float_start_net(arch, init, root).eval()
     frames = val_frames(root, 2)
     with tempfile.TemporaryDirectory() as td:
         tmp_onnx = os.path.join(td, 'selftest.onnx')
         rep = yolov9.export_yolov9_onnx(net, TH, TW, tmp_onnx, check_frames=frames)
         d = rep.get('onnx_vs_torch_max_diff')
-        ok_ort = d is not None and d < 1e-2
-        print('  float ONNX vs PyTorch: max diff %s (%s)' % ('%.2e' % d if d is not None else 'n/a', 'OK' if ok_ort else 'TOO LARGE'))
+        dr = rep.get('onnx_vs_torch_rel_diff')
+        ok_ort = dr is not None and dr < yolov9.ONNX_REL_TOL
+        print('  float ONNX vs PyTorch: max diff %s, relative %s (%s)' % (
+            '%.2e' % d if d is not None else 'n/a', '%.2e' % dr if dr is not None else 'n/a', 'OK' if ok_ort else 'TOO LARGE'))
         if not ok_ort and not force:
             raise SystemExit('ONNX export does not match PyTorch; pass --force to ignore')
         ogx_tools = os.path.join(HERE, '..', 'tools', 'onnx2ogx')
@@ -589,12 +592,12 @@ def selftest_ogx(root, dev, force, init='yolov9', arch='yolov9t'):
         with torch.no_grad():
             c = net.cpu()(x)
             g = net.to(dev)(x.to(dev))
-        dev_diff = max(float((a - b.cpu()).abs().max()) for a, b in zip(c, g))
-        ok = dev_diff < 1e-2
-        print('  %s forward vs CPU: max logit diff %.2g (%s)' % (dev, dev_diff, 'OK' if ok else 'TOO LARGE'))
+        dev_diff = max(float((a - b.cpu()).abs().max()) / max(1.0, float(a.abs().max())) for a, b in zip(c, g))
+        ok = dev_diff < 1e-3                        # relative, as for the ONNX check: v9-t outputs reach ~85
+        print('  %s forward vs CPU: max relative logit diff %.2g (%s)' % (dev, dev_diff, 'OK' if ok else 'TOO LARGE'))
         if not ok and not force:
             raise SystemExit('the GPU forward does not match the CPU one; re-run with --device cpu, or --force to train anyway')
-    return dict(onnx_vs_torch_max_diff=d, device_vs_cpu_max_diff=dev_diff, ogx_ops_ok=True)
+    return dict(onnx_vs_torch_max_diff=d, onnx_vs_torch_rel_diff=dr, device_vs_cpu_max_diff=dev_diff, ogx_ops_ok=True)
 
 
 # ------------------------------------------------------------------ 5. training with status
@@ -1104,10 +1107,13 @@ def main(a):
                                              check_frames=val_frames(data_root, 4))
         os.replace(onnx_out + '.tmp', onnx_out)
         d = onnx_rep.get('onnx_vs_torch_max_diff')
-        print('  model.onnx (epoch %d): %.1f MB, ONNX == PyTorch: max diff %s' % (
-            ck['epoch'] + 1, onnx_rep['onnx_bytes'] / 2 ** 20, '%.2e' % d if d is not None else 'n/a'))
-        if (d is None or d >= 1e-2) and '--force' not in a:
-            raise SystemExit('ONNX export verification failed (max diff %s); pass --force to ignore' % d)
+        dr = onnx_rep.get('onnx_vs_torch_rel_diff')
+        print('  model.onnx (epoch %d): %.1f MB, ONNX == PyTorch: max diff %s, relative %s' % (
+            ck['epoch'] + 1, onnx_rep['onnx_bytes'] / 2 ** 20, '%.2e' % d if d is not None else 'n/a',
+            '%.2e' % dr if dr is not None else 'n/a'))
+        if (dr is None or dr >= yolov9.ONNX_REL_TOL) and '--force' not in a:
+            raise SystemExit('ONNX export verification failed (relative diff %s, limit %g); pass --force to ignore'
+                             % (dr, yolov9.ONNX_REL_TOL))
         with open(os.path.join(out, 'model.conf'), 'w') as f:
             f.write(model_conf(net))
         shutil.copy(os.path.join(run_dir, 'log.txt'), os.path.join(out, 'log.txt'))
@@ -1150,6 +1156,9 @@ def main(a):
         q = (ogx_rep.get('int8_eval') or {}).get('ap50', {}).get('ogx_int8')
         if q:
             print('  OGX int8           %s   (%d-frame subset, see report.json)' % (aps_str(q), ogx_rep['int8_eval']['frames']))
+        if not ogx_rep.get('strict', True):
+            print('  WARNING: model.ogx did NOT pass convert.py --strict (act=%s past the 1.05 LSB per-layer bound);'
+                  ' re-run with --ogx-act lut for exact SiLU LUTs' % ogx_rep.get('act'))
         send = ['model.onnx', 'model.ogx', 'model.conf', 'report.json', 'log.txt', 'checkpoint.pt']
         print('Please send us these files from\n  %s\n  %s' % (out, ', '.join(send)))
         if init == 'scratch':
