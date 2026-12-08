@@ -5,6 +5,7 @@
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
  */
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,7 @@ typedef union {
 	int8_t b[16];
 	int16_t h[8];
 	int32_t w[4];
+	float f[4];
 	uint8_t u[16];
 } v128;
 
@@ -205,6 +207,55 @@ int main(void)
 		d = d0; RUN3(LI(1, -16, DF_H), &d, &s, &t, &r);
 		for (i = 0; i < 8; i++) w.h[i] = -16;
 		check("LI.h", &d, &w, it);
+
+		/* V_AVEU / V_AVERU / V_MUL / V_ANDV / V_NORV */
+		d = d0; RUN3(V_AVEU(1, 2, 3), &d, &s, &t, &r);
+		for (i = 0; i < 16; i++) w.u[i] = (uint8_t)(((unsigned)s.u[i] + t.u[i]) >> 1);
+		check("V_AVEU", &d, &w, it);
+		d = d0; RUN3(V_AVERU(1, 2, 3), &d, &s, &t, &r);
+		for (i = 0; i < 16; i++) w.u[i] = (uint8_t)(((unsigned)s.u[i] + t.u[i] + 1u) >> 1);
+		check("V_AVERU", &d, &w, it);
+		d = d0; RUN3(V_MUL(1, 2, 3), &d, &s, &t, &r);
+		for (i = 0; i < 4; i++) w.w[i] = (int32_t)((uint32_t)s.w[i] * (uint32_t)t.w[i]);
+		check("V_MUL", &d, &w, it);
+		d = d0; RUN3(V_ANDV(1, 2, 3), &d, &s, &t, &r);
+		for (i = 0; i < 16; i++) w.u[i] = (uint8_t)(s.u[i] & t.u[i]);
+		check("V_ANDV", &d, &w, it);
+		d = d0; RUN3(V_NORV(1, 2, 3), &d, &s, &t, &r);
+		for (i = 0; i < 16; i++) w.u[i] = (uint8_t)~(s.u[i] | t.u[i]);
+		check("V_NORV", &d, &w, it);
+
+		/* 3RFP / 2RFP single-precision vector float ops */
+		{
+			v128 fs, ft;
+			for (i = 0; i < 4; i++) {
+				fs.f[i] = (float)s.h[i] * 0.25f;
+				ft.f[i] = (float)t.h[i] * 0.25f;
+				if (fs.f[i] == 0.0f) fs.f[i] = 0.0f;
+				if (ft.f[i] == 0.0f) ft.f[i] = 0.0f;
+			}
+			d = d0; RUN3(V_FADD(1, 2, 3), &d, &fs, &ft, &r);
+			for (i = 0; i < 4; i++) w.f[i] = fs.f[i] + ft.f[i];
+			check("V_FADD", &d, &w, it);
+			d = d0; RUN3(V_FMUL(1, 2, 3), &d, &fs, &ft, &r);
+			for (i = 0; i < 4; i++) w.f[i] = fs.f[i] * ft.f[i];
+			check("V_FMUL", &d, &w, it);
+			d = d0; RUN3(V_FMAX(1, 2, 3), &d, &fs, &ft, &r);
+			for (i = 0; i < 4; i++) w.f[i] = fs.f[i] > ft.f[i] ? fs.f[i] : ft.f[i];
+			check("V_FMAX", &d, &w, it);
+			d = d0; RUN3(V_FMIN(1, 2, 3), &d, &fs, &ft, &r);
+			for (i = 0; i < 4; i++) w.f[i] = fs.f[i] < ft.f[i] ? fs.f[i] : ft.f[i];
+			check("V_FMIN", &d, &w, it);
+			d = d0; RUN3(V_CVTS(1, 2), &d, &s, &t, &r);
+			for (i = 0; i < 4; i++) w.f[i] = (float)s.w[i];
+			check("V_CVTS", &d, &w, it);
+			d = d0; RUN3(V_CVTFS(1, 2), &d, &fs, &ft, &r);
+			for (i = 0; i < 4; i++) w.w[i] = (int32_t)rintf(fs.f[i]);
+			check("V_CVTFS", &d, &w, it);
+			d = d0; RUN3(V_TRUNC(1, 2), &d, &fs, &ft, &r);
+			for (i = 0; i < 4; i++) w.w[i] = (int32_t)fs.f[i];
+			check("V_TRUNC", &d, &w, it);
+		}
 	}
 	/* unaligned load/store */
 	{

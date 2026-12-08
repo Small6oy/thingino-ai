@@ -33,14 +33,15 @@ typedef struct {
 } h8;
 
 /* one input pair k (0..7) of the 16-byte chunk, 4 pixels */
-#define PW_STEP(k)                                                   \
+#define PW_STEP_OP(k, OP)                                            \
 	LU1Q(8, (k) * 32, GP4) LU1Q(9, (k) * 32 + 16, GP4)           \
 	REPI(14, 10, k, DF_H) REPI(15, 11, k, DF_H)                  \
 	REPI(16, 12, k, DF_H) REPI(17, 13, k, DF_H)                  \
-	DADDS(0, 8, 14, DF_H) DADDS(1, 9, 14, DF_H)                  \
-	DADDS(2, 8, 15, DF_H) DADDS(3, 9, 15, DF_H)                  \
-	DADDS(4, 8, 16, DF_H) DADDS(5, 9, 16, DF_H)                  \
-	DADDS(6, 8, 17, DF_H) DADDS(7, 9, 17, DF_H)
+	OP(0, 8, 14, DF_H) OP(1, 9, 14, DF_H)                        \
+	OP(2, 8, 15, DF_H) OP(3, 9, 15, DF_H)                        \
+	OP(4, 8, 16, DF_H) OP(5, 9, 16, DF_H)                        \
+	OP(6, 8, 17, DF_H) OP(7, 9, 17, DF_H)
+#define PW_STEP(k) PW_STEP_OP(k, DADDS)
 
 /* requant accumulators (lo, hi) of one pixel and store 16 bytes at GPR base */
 #define PW_OUT(lo, hi, base) REQ_OUT(lo, hi, 14, base)
@@ -145,12 +146,12 @@ static const uint8_t ilv_hi[16] __attribute__((aligned(16))) = {
 	SHUFV(4, 3, 2, 28) SHUFV(5, 3, 2, 29)                           \
 	OP(0, 8 + 2 * (p), 4, DF_H) OP(1, 9 + 2 * (p), 5, DF_H)
 
-void ojzdl_dw_mxu2(const int8_t *xp, int wp_, int ho, int wo, int c, int stride, const int8_t *wt,
-                   const uint8_t *bias, const uint8_t *mult, const uint8_t *shift,
-                   int bits, int8_t *dst)
+void ojzdl_dw_row_mxu2(const int8_t *r0, const int8_t *r1, const int8_t *r2, int wo, int c,
+                       int stride, const int8_t *wt, const uint8_t *bias, const uint8_t *mult,
+                       const uint8_t *shift, int bits, int8_t *dst)
 {
-	int g, oy, ox;
-	size_t rs = (size_t)wp_ * c; /* padded row stride, bytes */
+	int g, ox;
+	size_t c1 = (size_t)c, c2 = 2 * (size_t)c;
 	load_out_consts(bits);
 	{
 		register const void *a __asm__("$8") = ilv_lo;
@@ -166,24 +167,24 @@ void ojzdl_dw_mxu2(const int8_t *xp, int wp_, int ho, int wo, int c, int stride,
 			                 LU1Q(16, 128, GP0) LU1Q(17, 144, GP0)
 			                 : : "r"(w) : "memory");
 		}
-		for (oy = 0; oy < ho; oy++)
-			for (ox = 0; ox < wo; ox++) {
-				register const int8_t *r0 __asm__("$8") = xp + (size_t)oy * stride * rs + (size_t)ox * stride * c + 16 * g;
-				register const int8_t *r1 __asm__("$9") = r0 + rs;
-				register const int8_t *r2 __asm__("$10") = r0 + 2 * rs;
-				register size_t c1 __asm__("$11") = (size_t)c;
-				register size_t c2 __asm__("$12") = 2 * (size_t)c;
-				register int8_t *o __asm__("$13") = dst + ((size_t)oy * wo + ox) * c + 16 * g;
-				__asm__ volatile(
-					TAP0(2, GP0) TAP1(3, GP0) DW_ACC(0, DOTPS)   /* t0 t1 */
-					TAP2(2, GP0) TAP0(3, GP1) DW_ACC(1, DADDS)   /* t2 t3 */
-					TAP1(2, GP1) TAP2(3, GP1) DW_ACC(2, DADDS)   /* t4 t5 */
-					TAP0(2, GP2) TAP1(3, GP2) DW_ACC(3, DADDS)   /* t6 t7 */
-					TAP2(3, GP2) SHUFV(2, 3, 3, 28) SHUFV(4, 3, 3, 29) /* pad t8: pad weight is 0 */
-					DADDS(0, 16, 2, DF_H) DADDS(1, 17, 4, DF_H)
-					REQ_OUT(0, 1, 6, GP5)
-					: : "r"(r0), "r"(r1), "r"(r2), "r"(c1), "r"(c2), "r"(o) : "memory");
-			}
+		for (ox = 0; ox < wo; ox++) {
+			size_t off = (size_t)ox * (size_t)stride * c1 + (size_t)16 * g;
+			register const int8_t *p0 __asm__("$8") = r0 + off;
+			register const int8_t *p1 __asm__("$9") = r1 + off;
+			register const int8_t *p2 __asm__("$10") = r2 + off;
+			register size_t rc1 __asm__("$11") = c1;
+			register size_t rc2 __asm__("$12") = c2;
+			register int8_t *o __asm__("$13") = dst + (size_t)ox * c1 + (size_t)16 * g;
+			__asm__ volatile(
+				TAP0(2, GP0) TAP1(3, GP0) DW_ACC(0, DOTPS)   /* t0 t1 */
+				TAP2(2, GP0) TAP0(3, GP1) DW_ACC(1, DADDS)   /* t2 t3 */
+				TAP1(2, GP1) TAP2(3, GP1) DW_ACC(2, DADDS)   /* t4 t5 */
+				TAP0(2, GP2) TAP1(3, GP2) DW_ACC(3, DADDS)   /* t6 t7 */
+				TAP2(3, GP2) SHUFV(2, 3, 3, 28) SHUFV(4, 3, 3, 29) /* pad t8: pad weight is 0 */
+				DADDS(0, 16, 2, DF_H) DADDS(1, 17, 4, DF_H)
+				REQ_OUT(0, 1, 6, GP5)
+				: : "r"(p0), "r"(p1), "r"(p2), "r"(rc1), "r"(rc2), "r"(o) : "memory");
+		}
 	}
 }
 
@@ -228,6 +229,8 @@ void ojzdl_dw_mxu2(const int8_t *xp, int wp_, int ho, int wo, int c, int stride,
 
 static const int16_t mask_even[8] __attribute__((aligned(16))) = { 1, 0, 1, 0, 1, 0, 1, 0 };
 static const int16_t mask_odd[8] __attribute__((aligned(16))) = { 0, 1, 0, 1, 0, 1, 0, 1 };
+static const int16_t mask_even4[8] __attribute__((aligned(16))) = { 4, 0, 4, 0, 4, 0, 4, 0 };
+static const int16_t mask_odd4[8] __attribute__((aligned(16))) = { 0, 4, 0, 4, 0, 4, 0, 4 };
 static const uint8_t nsel_lo[16] __attribute__((aligned(16))) = {
 	0, 1, 8, 9, 16, 17, 24, 25, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80
 };
@@ -235,11 +238,12 @@ static const uint8_t nsel_hi[16] __attribute__((aligned(16))) = {
 	0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 8, 9, 16, 17, 24, 25
 };
 
-size_t ojzdl_first_mxu2(const int8_t *row0, size_t rs, int wo, int pstride,
+size_t ojzdl_first_mxu2(const int8_t *r0, const int8_t *r1, const int8_t *r2, int wo, int pstride,
                         const int8_t *wt, int per_group, int co, const int32_t *qtab,
                         int bits, int8_t *dst)
 {
 	int og, b, nblk = wo / 4, ky, k;
+	const int8_t *rows[3] = { r0, r1, r2 };
 	int32_t off[4] __attribute__((aligned(16))), hi[4] __attribute__((aligned(16)));
 	for (k = 0; k < 4; k++) {
 		off[k] = 1 << (bits - 1);
@@ -259,11 +263,10 @@ size_t ojzdl_first_mxu2(const int8_t *row0, size_t rs, int wo, int pstride,
 	}
 	for (og = 0; og < co / 16; og++)
 		for (b = 0; b < nblk; b++) {
-			const int8_t *px = row0 + (size_t)b * 4 * pstride;
 			__asm__ volatile(LI(0, 0, DF_H) LI(1, 0, DF_H) LI(2, 0, DF_H) LI(3, 0, DF_H)
 			                 LI(4, 0, DF_H) LI(5, 0, DF_H) LI(6, 0, DF_H) LI(7, 0, DF_H) ::: "memory");
 			for (ky = 0; ky < 3; ky++) {
-				register const int8_t *a0 __asm__("$8") = px + ky * rs;
+				register const int8_t *a0 __asm__("$8") = rows[ky] + (size_t)b * 4 * pstride;
 				register const int8_t *a1 __asm__("$9") = a0 + pstride;
 				register const int8_t *a2 __asm__("$10") = a0 + 2 * pstride;
 				register const int8_t *a3 __asm__("$11") = a0 + 3 * pstride;
@@ -345,8 +348,17 @@ void ojzdl_head_mxu2(const int8_t *x, size_t npx, int ci, const int8_t *w, int c
 /* uint8 rgb - 128 as int8 is rgb ^ 0x80 [fmt: Arithmetic, input]; n % 16 == 0 part */
 size_t ojzdl_input_mxu2(const uint8_t *rgb, size_t n, int8_t *dst)
 {
-	size_t i;
-	for (i = 0; i + 16 <= n; i += 16) {
+	size_t i = 0;
+	for (; i + 64 <= n; i += 64) {
+		register const uint8_t *s __asm__("$8") = rgb + i;
+		register int8_t *d __asm__("$9") = dst + i;
+		__asm__ volatile(
+			LU1Q(0, 0, GP0) LU1Q(1, 16, GP0) LU1Q(2, 32, GP0) LU1Q(3, 48, GP0)
+			XORIB(0, 0, 0x80) XORIB(1, 1, 0x80) XORIB(2, 2, 0x80) XORIB(3, 3, 0x80)
+			SU1Q(0, 0, GP1) SU1Q(1, 16, GP1) SU1Q(2, 32, GP1) SU1Q(3, 48, GP1)
+			: : "r"(s), "r"(d) : "memory");
+	}
+	for (; i + 16 <= n; i += 16) {
 		register const uint8_t *s __asm__("$8") = rgb + i;
 		register int8_t *d __asm__("$9") = dst + i;
 		__asm__ volatile(LU1Q(0, 0, GP0) XORIB(0, 0, 0x80) SU1Q(0, 0, GP1) : : "r"(s), "r"(d) : "memory");
@@ -511,53 +523,119 @@ static const uint8_t hsum_ctl[4][16] __attribute__((aligned(16))) = {
 	{ 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15 },
 	{ 16, 18, 20, 22, 24, 26, 28, 30, 17, 19, 21, 23, 25, 27, 29, 31 },
 };
-/* pixel p: [sum(p,o0) .. sum(p,o3)] into v10 (controls in v4..v7, scratch v8..v11) */
-#define HB_SUM(p)                                                                       \
-	SHUFV(8, 13 + 4 * (p), 12 + 4 * (p), 4) SHUFV(9, 13 + 4 * (p), 12 + 4 * (p), 5)   \
-	ADD(8, 8, 9, DF_W)                                                              \
-	SHUFV(9, 15 + 4 * (p), 14 + 4 * (p), 4) SHUFV(10, 15 + 4 * (p), 14 + 4 * (p), 5) \
-	ADD(9, 9, 10, DF_W)                                                             \
-	SHUFV(10, 9, 8, 6) SHUFV(11, 9, 8, 7) ADD(10, 10, 11, DF_W)
+/* Interleaved 2-pixel horizontal sum: v28..v30 = hsum_ctl[0..2], v7 = hsum_ctl[3],
+ * p0 uses v8..v11 (result in v10), p1 uses v0..v3 (result in v2). */
+#define HB_SUM2(p0, p1)                                                                       \
+	SHUFV(8,  13 + 4 * (p0), 12 + 4 * (p0), 28) SHUFV(0,  13 + 4 * (p1), 12 + 4 * (p1), 28) \
+	SHUFV(9,  13 + 4 * (p0), 12 + 4 * (p0), 29) SHUFV(1,  13 + 4 * (p1), 12 + 4 * (p1), 29) \
+	ADD(8, 8, 9, DF_W)                          ADD(0, 0, 1, DF_W)                          \
+	SHUFV(9,  15 + 4 * (p0), 14 + 4 * (p0), 28) SHUFV(1,  15 + 4 * (p1), 14 + 4 * (p1), 28) \
+	SHUFV(10, 15 + 4 * (p0), 14 + 4 * (p0), 29) SHUFV(2,  15 + 4 * (p1), 14 + 4 * (p1), 29) \
+	ADD(9, 9, 10, DF_W)                         ADD(1, 1, 2, DF_W)                          \
+	SHUFV(10, 9, 8, 30)                         SHUFV(2, 1, 0, 30)                          \
+	SHUFV(11, 9, 8, 7)                          SHUFV(3, 1, 0, 7)                           \
+	ADD(10, 10, 11, DF_W)                       ADD(2, 2, 3, DF_W)
+/* Variant for nc==1 keeping w0..w3 in v4..v7: v3 = hsum_ctl[3], p1 uses v0..v2 + dead acc reg tdead */
+#define HB_SUM2_W(p0, p1, tdead)                                                              \
+	SHUFV(8,  13 + 4 * (p0), 12 + 4 * (p0), 28) SHUFV(0,  13 + 4 * (p1), 12 + 4 * (p1), 28) \
+	SHUFV(9,  13 + 4 * (p0), 12 + 4 * (p0), 29) SHUFV(1,  13 + 4 * (p1), 12 + 4 * (p1), 29) \
+	ADD(8, 8, 9, DF_W)                          ADD(0, 0, 1, DF_W)                          \
+	SHUFV(9,  15 + 4 * (p0), 14 + 4 * (p0), 28) SHUFV(1,  15 + 4 * (p1), 14 + 4 * (p1), 28) \
+	SHUFV(10, 15 + 4 * (p0), 14 + 4 * (p0), 29) SHUFV(2,  15 + 4 * (p1), 14 + 4 * (p1), 29) \
+	ADD(9, 9, 10, DF_W)                         ADD(1, 1, 2, DF_W)                          \
+	SHUFV(10, 9, 8, 30)                         SHUFV(2, 1, 0, 30)                          \
+	SHUFV(11, 9, 8, 3)                          SHUFV(tdead, 1, 0, 3)                       \
+	ADD(10, 10, 11, DF_W)                       ADD(2, 2, tdead, DF_W)
 
 void ojzdl_head4x4_mxu2(const int8_t *x, size_t npx, int ci, const int8_t *w, int co, int32_t *acc)
 {
 	size_t px, n4 = npx & ~(size_t)3;
 	int o, c, k, o4 = co & ~3, nc = ci / 16;
-	__asm__ volatile(LI(31, 1, DF_H) ::: "memory");
+	if (n4 > 0) {
+		register const void *ctl __asm__("$8") = hsum_ctl;
+		__asm__ volatile(LI(31, 1, DF_H) LU1Q(28, 0, GP0) LU1Q(29, 16, GP0) LU1Q(30, 32, GP0)
+		                 : : "r"(ctl), "m"(hsum_ctl) : "memory");
+	}
 	/* o-group outer, pixel quad inner: one group's weights (4 x ci bytes) stay in the L1 data cache across the strip's quads */
-	for (o = 0; o < o4; o += 4)
-		for (px = 0; px < n4; px += 4) {
-			const int8_t *xb = x + px * ci;
-			register const int8_t *x0 __asm__("$8") = xb;
-			register const int8_t *x1 __asm__("$9") = xb + ci;
-			register const int8_t *x2 __asm__("$10") = xb + 2 * ci;
-			register const int8_t *x3 __asm__("$11") = xb + 3 * ci;
-			register const int8_t *w0 __asm__("$12") = w + (size_t)o * ci;
-			register const int8_t *w1 __asm__("$13") = w0 + ci;
-			register const int8_t *w2 __asm__("$14") = w1 + ci;
-			register const int8_t *w3 __asm__("$15") = w2 + ci;
-			__asm__ volatile(HB_CHUNK0(0) : : HB_IN : "memory");
-			x0 += 16, x1 += 16, x2 += 16, x3 += 16, w0 += 16, w1 += 16, w2 += 16, w3 += 16;
-			for (k = 1; k + 4 <= nc; k += 4) {
-				__asm__ volatile(HB_CHUNK(0) HB_CHUNK(1) HB_CHUNK(2) HB_CHUNK(3) : : HB_IN : "memory");
-				x0 += 64, x1 += 64, x2 += 64, x3 += 64, w0 += 64, w1 += 64, w2 += 64, w3 += 64;
-			}
-			for (; k < nc; k++) {
-				__asm__ volatile(HB_CHUNK(0) : : HB_IN : "memory");
-				x0 += 16, x1 += 16, x2 += 16, x3 += 16, w0 += 16, w1 += 16, w2 += 16, w3 += 16;
-			}
+	if (n4 > 0 && nc == 1) {
+		for (o = 0; o < o4; o += 4) {
 			{
-				register const void *ctl __asm__("$8") = hsum_ctl;
-				register int32_t *a0 __asm__("$9") = acc + px * co + o;
-				register int32_t *a1 __asm__("$10") = a0 + co;
-				register int32_t *a2 __asm__("$11") = a1 + co;
-				register int32_t *a3 __asm__("$12") = a2 + co;
-				__asm__ volatile(LU1Q(4, 0, GP0) LU1Q(5, 16, GP0) LU1Q(6, 32, GP0) LU1Q(7, 48, GP0)
-				                 HB_SUM(0) SU1Q(10, 0, GP1) HB_SUM(1) SU1Q(10, 0, GP2)
-				                 HB_SUM(2) SU1Q(10, 0, GP3) HB_SUM(3) SU1Q(10, 0, GP4)
-				                 : : "r"(ctl), "r"(a0), "r"(a1), "r"(a2), "r"(a3), "m"(hsum_ctl) : "memory");
+				register const int8_t *w0 __asm__("$8") = w + (size_t)o * (size_t)ci;
+				register const int8_t *w1 __asm__("$9") = w0 + ci;
+				register const int8_t *w2 __asm__("$10") = w1 + ci;
+				register const int8_t *w3 __asm__("$11") = w2 + ci;
+				__asm__ volatile(LU1Q(4, 0, GP0) LU1Q(5, 0, GP1) LU1Q(6, 0, GP2) LU1Q(7, 0, GP3)
+				                 : : "r"(w0), "r"(w1), "r"(w2), "r"(w3) : "memory");
+			}
+			for (px = 0; px < n4; px += 4) {
+				const int8_t *xb = x + px * (size_t)ci;
+				register const int8_t *x0 __asm__("$8") = xb;
+				register const int8_t *x1 __asm__("$9") = xb + ci;
+				register const int8_t *x2 __asm__("$10") = xb + 2 * ci;
+				register const int8_t *x3 __asm__("$11") = xb + 3 * ci;
+				register const void *ctl3 __asm__("$12") = hsum_ctl[3];
+				register int32_t *a0 __asm__("$13") = acc + px * (size_t)co + o;
+				register int32_t *a1 __asm__("$14") = a0 + co;
+				register int32_t *a2 __asm__("$15") = a1 + co;
+				__asm__ volatile(
+					LU1Q(0, 0, GP0) LU1Q(1, 0, GP1) LU1Q(2, 0, GP2) LU1Q(3, 0, GP3)
+					HB_DOT0(0) HB_DOT0(1) HB_DOT0(2) HB_DOT0(3)
+					LU1Q(3, 0, GP4)
+					HB_SUM2_W(0, 1, 12) SU1Q(10, 0, GP5) SU1Q(2, 0, GP6)
+					HB_SUM2_W(2, 3, 20) SU1Q(10, 0, GP7)
+					: : "r"(x0), "r"(x1), "r"(x2), "r"(x3), "r"(ctl3), "r"(a0), "r"(a1), "r"(a2), "m"(hsum_ctl)
+					: "memory");
+				{
+					register int32_t *a3 __asm__("$8") = a2 + co;
+					__asm__ volatile(SU1Q(2, 0, GP0) : : "r"(a3) : "memory");
+				}
 			}
 		}
+	} else if (n4 > 0) {
+		for (o = 0; o < o4; o += 4)
+			for (px = 0; px < n4; px += 4) {
+				const int8_t *xb = x + px * (size_t)ci;
+				register const int8_t *x0 __asm__("$8") = xb;
+				register const int8_t *x1 __asm__("$9") = xb + ci;
+				register const int8_t *x2 __asm__("$10") = xb + 2 * ci;
+				register const int8_t *x3 __asm__("$11") = xb + 3 * ci;
+				register const int8_t *w0 __asm__("$12") = w + (size_t)o * (size_t)ci;
+				register const int8_t *w1 __asm__("$13") = w0 + ci;
+				register const int8_t *w2 __asm__("$14") = w1 + ci;
+				register const int8_t *w3 __asm__("$15") = w2 + ci;
+				if (nc == 2) {
+					__asm__ volatile(HB_CHUNK0(0) HB_CHUNK(1) : : HB_IN : "memory");
+				} else if (nc == 3) {
+					__asm__ volatile(HB_CHUNK0(0) HB_CHUNK(1) HB_CHUNK(2) : : HB_IN : "memory");
+				} else {
+					__asm__ volatile(HB_CHUNK0(0) HB_CHUNK(1) HB_CHUNK(2) HB_CHUNK(3) : : HB_IN : "memory");
+					x0 += 64, x1 += 64, x2 += 64, x3 += 64;
+					w0 += 64, w1 += 64, w2 += 64, w3 += 64;
+					for (k = 4; k + 4 <= nc; k += 4) {
+						__asm__ volatile(HB_CHUNK(0) HB_CHUNK(1) HB_CHUNK(2) HB_CHUNK(3) : : HB_IN : "memory");
+						x0 += 64, x1 += 64, x2 += 64, x3 += 64;
+						w0 += 64, w1 += 64, w2 += 64, w3 += 64;
+					}
+					for (k = nc & ~3; k < nc; k++) {
+						__asm__ volatile(HB_CHUNK(0) : : HB_IN : "memory");
+						x0 += 16, x1 += 16, x2 += 16, x3 += 16;
+						w0 += 16, w1 += 16, w2 += 16, w3 += 16;
+					}
+				}
+				{
+					register const void *ctl __asm__("$8") = hsum_ctl[3];
+					register int32_t *a0 __asm__("$9") = acc + px * (size_t)co + o;
+					register int32_t *a1 __asm__("$10") = a0 + co;
+					register int32_t *a2 __asm__("$11") = a1 + co;
+					register int32_t *a3 __asm__("$12") = a2 + co;
+					__asm__ volatile(
+						LU1Q(7, 0, GP0)
+						HB_SUM2(0, 1) SU1Q(10, 0, GP1) SU1Q(2, 0, GP2)
+						HB_SUM2(2, 3) SU1Q(10, 0, GP3) SU1Q(2, 0, GP4)
+						: : "r"(ctl), "r"(a0), "r"(a1), "r"(a2), "r"(a3), "m"(hsum_ctl) : "memory");
+				}
+			}
+	}
 	for (px = 0; px < n4; px += 4) {
 		const int8_t *xb = x + px * ci;
 
@@ -575,6 +653,104 @@ void ojzdl_head4x4_mxu2(const int8_t *x, size_t npx, int ci, const int8_t *w, in
 		else
 			ojzdl_head_mxu2(x + n4 * ci, npx - n4, ci, w, co, acc + n4 * co);
 	}
+}
+
+/* ---------------------------------------------------------------- vector head scale & strided row copy */
+void ojzdl_head_scale_mxu2(const int32_t *acc, size_t npx, int co,
+                           const int32_t *bias, const float *scale, float *out)
+{
+	size_t p;
+	int c;
+	for (p = 0; p < npx; p++, acc += co, out += co) {
+		for (c = 0; c + 16 <= co; c += 16) {
+			register const int32_t *ps __asm__("$8") = acc + c;
+			register const int32_t *pb __asm__("$9") = bias + c;
+			register const float *pf __asm__("$10") = scale + c;
+			register float *po __asm__("$11") = out + c;
+			__asm__ volatile(
+				LU1Q(0, 0, GP0) LU1Q(1, 16, GP0) LU1Q(2, 32, GP0) LU1Q(3, 48, GP0)
+				LU1Q(4, 0, GP1) LU1Q(5, 16, GP1) LU1Q(6, 32, GP1) LU1Q(7, 48, GP1)
+				LU1Q(8, 0, GP2) LU1Q(9, 16, GP2) LU1Q(10, 32, GP2) LU1Q(11, 48, GP2)
+				ADD(0, 0, 4, DF_W) ADD(1, 1, 5, DF_W) ADD(2, 2, 6, DF_W) ADD(3, 3, 7, DF_W)
+				V_CVTS(0, 0) V_CVTS(1, 1) V_CVTS(2, 2) V_CVTS(3, 3)
+				V_FMUL(0, 0, 8) V_FMUL(1, 1, 9) V_FMUL(2, 2, 10) V_FMUL(3, 3, 11)
+				SU1Q(0, 0, GP3) SU1Q(1, 16, GP3) SU1Q(2, 32, GP3) SU1Q(3, 48, GP3)
+				: : "r"(ps), "r"(pb), "r"(pf), "r"(po) : "memory");
+		}
+		for (; c + 4 <= co; c += 4) {
+			register const int32_t *ps __asm__("$8") = acc + c;
+			register const int32_t *pb __asm__("$9") = bias + c;
+			register const float *pf __asm__("$10") = scale + c;
+			register float *po __asm__("$11") = out + c;
+			__asm__ volatile(
+				LU1Q(0, 0, GP0) LU1Q(4, 0, GP1) LU1Q(8, 0, GP2)
+				ADD(0, 0, 4, DF_W) V_CVTS(0, 0) V_FMUL(0, 0, 8)
+				SU1Q(0, 0, GP3)
+				: : "r"(ps), "r"(pb), "r"(pf), "r"(po) : "memory");
+		}
+		for (; c < co; c++)
+			out[c] = (float)(acc[c] + bias[c]) * scale[c];
+	}
+}
+
+void ojzdl_copy_rows_mxu2(void *dst, size_t dst_stride, const void *src, size_t src_stride,
+                          size_t row_bytes, size_t nrows)
+{
+	uint8_t *d = (uint8_t *)dst;
+	const uint8_t *s = (const uint8_t *)src;
+	size_t p;
+
+	if (row_bytes == 16) {
+		for (p = 0; p < nrows; p++, d += dst_stride, s += src_stride) {
+			register const uint8_t *ps __asm__("$8") = s;
+			register uint8_t *pd __asm__("$9") = d;
+			__asm__ volatile(LU1Q(0, 0, GP0) SU1Q(0, 0, GP1) : : "r"(ps), "r"(pd) : "memory");
+		}
+		return;
+	}
+	if (row_bytes == 32) {
+		for (p = 0; p < nrows; p++, d += dst_stride, s += src_stride) {
+			register const uint8_t *ps __asm__("$8") = s;
+			register uint8_t *pd __asm__("$9") = d;
+			__asm__ volatile(LU1Q(0, 0, GP0) LU1Q(1, 16, GP0) SU1Q(0, 0, GP1) SU1Q(1, 16, GP1)
+			                 : : "r"(ps), "r"(pd) : "memory");
+		}
+		return;
+	}
+	if (row_bytes == 64) {
+		for (p = 0; p < nrows; p++, d += dst_stride, s += src_stride) {
+			register const uint8_t *ps __asm__("$8") = s;
+			register uint8_t *pd __asm__("$9") = d;
+			__asm__ volatile(
+				LU1Q(0, 0, GP0) LU1Q(1, 16, GP0) LU1Q(2, 32, GP0) LU1Q(3, 48, GP0)
+				SU1Q(0, 0, GP1) SU1Q(1, 16, GP1) SU1Q(2, 32, GP1) SU1Q(3, 48, GP1)
+				: : "r"(ps), "r"(pd) : "memory");
+		}
+		return;
+	}
+	if (row_bytes >= 16) {
+		for (p = 0; p < nrows; p++, d += dst_stride, s += src_stride) {
+			size_t k = 0;
+			for (; k + 64 <= row_bytes; k += 64) {
+				register const uint8_t *ps __asm__("$8") = s + k;
+				register uint8_t *pd __asm__("$9") = d + k;
+				__asm__ volatile(
+					LU1Q(0, 0, GP0) LU1Q(1, 16, GP0) LU1Q(2, 32, GP0) LU1Q(3, 48, GP0)
+					SU1Q(0, 0, GP1) SU1Q(1, 16, GP1) SU1Q(2, 32, GP1) SU1Q(3, 48, GP1)
+					: : "r"(ps), "r"(pd) : "memory");
+			}
+			for (; k + 16 <= row_bytes; k += 16) {
+				register const uint8_t *ps __asm__("$8") = s + k;
+				register uint8_t *pd __asm__("$9") = d + k;
+				__asm__ volatile(LU1Q(0, 0, GP0) SU1Q(0, 0, GP1) : : "r"(ps), "r"(pd) : "memory");
+			}
+			if (k < row_bytes)
+				memcpy(d + k, s + k, row_bytes - k);
+		}
+		return;
+	}
+	for (p = 0; p < nrows; p++, d += dst_stride, s += src_stride)
+		memcpy(d, s, row_bytes);
 }
 
 /* ---------------------------------------------------------------- eltwise (type 78)
@@ -614,6 +790,190 @@ size_t ojzdl_add_mxu2(const int8_t *a, const int8_t *b, size_t n, int bits_in, i
 		                 : : "r"(pa), "r"(pb), "r"(o) : "memory");
 	}
 	return i;
+}
+
+#define PW_QS_FMAX(lo_nonzero) \
+	V_FMAX(12, 12, 29) V_FMAX(13, 13, 29) V_FMAX(14, 14, 29) V_FMAX(15, 15, 29)
+
+#define PW_QS_OUT(acc_lo, acc_hi, base, WITH_FMAX) \
+	SUB(acc_lo, acc_lo, 18, DF_H) SUB(acc_hi, acc_hi, 19, DF_H) \
+	DOTPS(12, acc_lo, 24, DF_W) DOTPS(13, acc_lo, 25, DF_W) \
+	DOTPS(14, acc_hi, 24, DF_W) DOTPS(15, acc_hi, 25, DF_W) \
+	ADD(12, 12, 20, DF_W) ADD(13, 13, 21, DF_W) ADD(14, 14, 22, DF_W) ADD(15, 15, 23, DF_W) \
+	MAXS(12, 12, 28, DF_W) MAXS(13, 13, 28, DF_W) MAXS(14, 14, 28, DF_W) MAXS(15, 15, 28, DF_W) \
+	V_CVTS(12, 12) V_CVTS(13, 13) V_CVTS(14, 14) V_CVTS(15, 15) \
+	V_FMUL(12, 12, 8) V_FMUL(13, 13, 9) V_FMUL(14, 14, 10) V_FMUL(15, 15, 11) \
+	WITH_FMAX \
+	V_FMIN(12, 12, 30) V_FMIN(13, 13, 30) V_FMIN(14, 14, 30) V_FMIN(15, 15, 30) \
+	V_TRUNC(12, 12) V_TRUNC(13, 13) V_TRUNC(14, 14) V_TRUNC(15, 15) \
+	SHUFV(16, 13, 12, 26) SHUFV(17, 15, 14, 27) \
+	ORV(16, 16, 17) SU1Q(16, 0, base)
+
+size_t ojzdl_pw_dadds_qs_mxu2(const uint8_t *x, size_t npx, int ci, const int8_t *wp, int co,
+                              const int16_t *mid16, const int32_t *bfp, const float *rcpp,
+                              int lo, int hi, uint8_t *dst, size_t dst_stride)
+{
+	size_t nblk = npx / 4, b;
+	int og, c0, ncp = ci / 2;
+	float flo[4] __attribute__((aligned(16))) = { (float)lo, (float)lo, (float)lo, (float)lo };
+	float fhi[4] __attribute__((aligned(16))) = { (float)hi, (float)hi, (float)hi, (float)hi };
+
+	{
+		register const void *a0 __asm__("$8") = mask_even4;
+		register const void *a1 __asm__("$9") = mask_odd4;
+		register const void *a2 __asm__("$10") = nsel_lo;
+		register const void *a3 __asm__("$11") = nsel_hi;
+		register const void *a4 __asm__("$12") = flo;
+		register const void *a5 __asm__("$13") = fhi;
+		__asm__ volatile(LU1Q(24, 0, GP0) LU1Q(25, 0, GP1) LU1Q(26, 0, GP2) LU1Q(27, 0, GP3)
+		                 LI(28, 0, DF_W) LU1Q(29, 0, GP4) LU1Q(30, 0, GP5)
+		                 : : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "m"(flo), "m"(fhi) : "memory");
+	}
+	for (og = 0; og < co / 16; og++) {
+		{
+			register const int16_t *pm __asm__("$8") = mid16 + 16 * og;
+			register const int32_t *pb __asm__("$9") = bfp + 16 * og;
+			__asm__ volatile(LU1Q(18, 0, GP0) LU1Q(19, 16, GP0)
+			                 LU1Q(20, 0, GP1) LU1Q(21, 16, GP1) LU1Q(22, 32, GP1) LU1Q(23, 48, GP1)
+			                 : : "r"(pm), "r"(pb) : "memory");
+		}
+		for (b = 0; b < nblk; b++) {
+			const uint8_t *xb = x + b * 4 * (size_t)ci;
+			{
+				register const uint8_t *i0 __asm__("$8") = xb;
+				register const uint8_t *i1 __asm__("$9") = xb + ci;
+				register const uint8_t *i2 __asm__("$10") = xb + 2 * ci;
+				register const uint8_t *i3 __asm__("$11") = xb + 3 * ci;
+				register const int8_t *pw __asm__("$12") = wp + (size_t)og * (size_t)ncp * 32;
+				__asm__ volatile(LU1Q(10, 0, GP0) LU1Q(11, 0, GP1) LU1Q(12, 0, GP2) LU1Q(13, 0, GP3)
+				                 PW_STEP_OP(0, DOTPS) PW_STEP(1) PW_STEP(2) PW_STEP(3)
+				                 PW_STEP(4) PW_STEP(5) PW_STEP(6) PW_STEP(7)
+				                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw) : "memory");
+			}
+			for (c0 = 16; c0 < ci; c0 += 16) {
+				register const uint8_t *i0 __asm__("$8") = xb + c0;
+				register const uint8_t *i1 __asm__("$9") = xb + ci + c0;
+				register const uint8_t *i2 __asm__("$10") = xb + 2 * ci + c0;
+				register const uint8_t *i3 __asm__("$11") = xb + 3 * ci + c0;
+				register const int8_t *pw __asm__("$12") = wp + ((size_t)og * ncp + c0 / 2) * 32;
+				__asm__ volatile(LU1Q(10, 0, GP0) LU1Q(11, 0, GP1) LU1Q(12, 0, GP2) LU1Q(13, 0, GP3)
+				                 PW_STEP(0) PW_STEP(1) PW_STEP(2) PW_STEP(3)
+				                 PW_STEP(4) PW_STEP(5) PW_STEP(6) PW_STEP(7)
+				                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw) : "memory");
+			}
+			{
+				uint8_t *d0 = dst + b * 4 * dst_stride + (size_t)og * 16;
+				register uint8_t *o0 __asm__("$8") = d0;
+				register uint8_t *o1 __asm__("$9") = d0 + dst_stride;
+				register uint8_t *o2 __asm__("$10") = o1 + dst_stride;
+				register uint8_t *o3 __asm__("$11") = o2 + dst_stride;
+				register const float *pr __asm__("$12") = rcpp + 16 * og;
+				if (lo == 0)
+					__asm__ volatile(LU1Q(8, 0, GP4) LU1Q(9, 16, GP4) LU1Q(10, 32, GP4) LU1Q(11, 48, GP4)
+					                 PW_QS_OUT(0, 1, GP0, ) PW_QS_OUT(2, 3, GP1, )
+					                 PW_QS_OUT(4, 5, GP2, ) PW_QS_OUT(6, 7, GP3, )
+					                 : : "r"(o0), "r"(o1), "r"(o2), "r"(o3), "r"(pr) : "memory");
+				else
+					__asm__ volatile(LU1Q(8, 0, GP4) LU1Q(9, 16, GP4) LU1Q(10, 32, GP4) LU1Q(11, 48, GP4)
+					                 PW_QS_OUT(0, 1, GP0, PW_QS_FMAX(1)) PW_QS_OUT(2, 3, GP1, PW_QS_FMAX(1))
+					                 PW_QS_OUT(4, 5, GP2, PW_QS_FMAX(1)) PW_QS_OUT(6, 7, GP3, PW_QS_FMAX(1))
+					                 : : "r"(o0), "r"(o1), "r"(o2), "r"(o3), "r"(pr) : "memory");
+			}
+		}
+	}
+	return nblk * 4;
+}
+
+void ojzdl_dw_row_dadds_qs_mxu2(const uint8_t *r0, const uint8_t *r1, const uint8_t *r2, int wo, int c,
+                                int stride, const int8_t *wt, const int16_t *mid16, const int32_t *bfp,
+                                const float *rcpp, int lo, int hi, uint8_t *dst, size_t dst_stride)
+{
+	int g, ox;
+	size_t c1 = (size_t)c, c2 = 2 * (size_t)c;
+	float flo[4] __attribute__((aligned(16))) = { (float)lo, (float)lo, (float)lo, (float)lo };
+	float fhi[4] __attribute__((aligned(16))) = { (float)hi, (float)hi, (float)hi, (float)hi };
+
+	{
+		register const void *a0 __asm__("$8") = mask_even4;
+		register const void *a1 __asm__("$9") = mask_odd4;
+		register const void *a2 __asm__("$10") = nsel_lo;
+		register const void *a3 __asm__("$11") = nsel_hi;
+		register const void *a4 __asm__("$12") = ilv_lo;
+		register const void *a5 __asm__("$13") = ilv_hi;
+		register const void *a6 __asm__("$14") = fhi;
+		__asm__ volatile(LU1Q(24, 0, GP0) LU1Q(25, 0, GP1) LU1Q(26, 0, GP2) LU1Q(27, 0, GP3)
+		                 LU1Q(28, 0, GP4) LU1Q(29, 0, GP5) LI(30, 0, DF_W) LU1Q(31, 0, GP6)
+		                 : : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "m"(fhi) : "memory");
+	}
+	for (g = 0; g < c / 16; g++) {
+		{
+			register const int8_t *w __asm__("$8") = wt + 160 * g;
+			register const int16_t *pm __asm__("$9") = mid16 + 16 * g;
+			register const float *pr __asm__("$10") = rcpp + 16 * g;
+			__asm__ volatile(LU1Q(8, 0, GP0) LU1Q(9, 16, GP0) LU1Q(10, 32, GP0) LU1Q(11, 48, GP0)
+			                 LU1Q(12, 64, GP0) LU1Q(13, 80, GP0) LU1Q(14, 96, GP0) LU1Q(15, 112, GP0)
+			                 LU1Q(16, 128, GP0) LU1Q(17, 144, GP0)
+			                 LU1Q(18, 0, GP1) LU1Q(19, 16, GP1)
+			                 LU1Q(20, 0, GP2) LU1Q(21, 16, GP2) LU1Q(22, 32, GP2) LU1Q(23, 48, GP2)
+			                 : : "r"(w), "r"(pm), "r"(pr) : "memory");
+		}
+		for (ox = 0; ox < wo; ox++) {
+			size_t off = (size_t)ox * (size_t)stride * c1 + (size_t)16 * g;
+			register const uint8_t *p0 __asm__("$8") = r0 + off;
+			register const uint8_t *p1 __asm__("$9") = r1 + off;
+			register const uint8_t *p2 __asm__("$10") = r2 + off;
+			register size_t rc1 __asm__("$11") = c1;
+			register size_t rc2 __asm__("$12") = c2;
+			register const int32_t *pb __asm__("$13") = bfp + 16 * g;
+			register uint8_t *po __asm__("$14") = dst + (size_t)ox * dst_stride + (size_t)16 * g;
+			if (lo == 0)
+				__asm__ volatile(
+					TAP0(2, GP0) TAP1(3, GP0) DW_ACC(0, DOTPS)
+					TAP2(2, GP0) TAP0(3, GP1) DW_ACC(1, DADDS)
+					TAP1(2, GP1) TAP2(3, GP1) DW_ACC(2, DADDS)
+					TAP0(2, GP2) TAP1(3, GP2) DW_ACC(3, DADDS)
+					TAP2(3, GP2) SHUFV(2, 3, 3, 28) SHUFV(4, 3, 3, 29)
+					DADDS(0, 16, 2, DF_H) DADDS(1, 17, 4, DF_H)
+					SUB(0, 0, 18, DF_H) SUB(1, 1, 19, DF_H)
+					DOTPS(2, 0, 24, DF_W) DOTPS(3, 0, 25, DF_W)
+					DOTPS(4, 1, 24, DF_W) DOTPS(5, 1, 25, DF_W)
+					LU1Q(6, 0, GP5) LU1Q(7, 16, GP5) ADD(2, 2, 6, DF_W) ADD(3, 3, 7, DF_W)
+					LU1Q(6, 32, GP5) LU1Q(7, 48, GP5) ADD(4, 4, 6, DF_W) ADD(5, 5, 7, DF_W)
+					MAXS(2, 2, 30, DF_W) MAXS(3, 3, 30, DF_W) MAXS(4, 4, 30, DF_W) MAXS(5, 5, 30, DF_W)
+					V_CVTS(2, 2) V_CVTS(3, 3) V_CVTS(4, 4) V_CVTS(5, 5)
+					V_FMUL(2, 2, 20) V_FMUL(3, 3, 21) V_FMUL(4, 4, 22) V_FMUL(5, 5, 23)
+					V_FMIN(2, 2, 31) V_FMIN(3, 3, 31) V_FMIN(4, 4, 31) V_FMIN(5, 5, 31)
+					V_TRUNC(2, 2) V_TRUNC(3, 3) V_TRUNC(4, 4) V_TRUNC(5, 5)
+					SHUFV(6, 3, 2, 26) SHUFV(7, 5, 4, 27)
+					ORV(6, 6, 7) SU1Q(6, 0, GP6)
+					: : "r"(p0), "r"(p1), "r"(p2), "r"(rc1), "r"(rc2), "r"(pb), "r"(po) : "memory");
+			else {
+				register const void *pflo __asm__("$15") = flo;
+				__asm__ volatile(
+					TAP0(2, GP0) TAP1(3, GP0) DW_ACC(0, DOTPS)
+					TAP2(2, GP0) TAP0(3, GP1) DW_ACC(1, DADDS)
+					TAP1(2, GP1) TAP2(3, GP1) DW_ACC(2, DADDS)
+					TAP0(2, GP2) TAP1(3, GP2) DW_ACC(3, DADDS)
+					TAP2(3, GP2) SHUFV(2, 3, 3, 28) SHUFV(4, 3, 3, 29)
+					DADDS(0, 16, 2, DF_H) DADDS(1, 17, 4, DF_H)
+					SUB(0, 0, 18, DF_H) SUB(1, 1, 19, DF_H)
+					DOTPS(2, 0, 24, DF_W) DOTPS(3, 0, 25, DF_W)
+					DOTPS(4, 1, 24, DF_W) DOTPS(5, 1, 25, DF_W)
+					LU1Q(6, 0, GP5) LU1Q(7, 16, GP5) ADD(2, 2, 6, DF_W) ADD(3, 3, 7, DF_W)
+					LU1Q(6, 32, GP5) LU1Q(7, 48, GP5) ADD(4, 4, 6, DF_W) ADD(5, 5, 7, DF_W)
+					MAXS(2, 2, 30, DF_W) MAXS(3, 3, 30, DF_W) MAXS(4, 4, 30, DF_W) MAXS(5, 5, 30, DF_W)
+					V_CVTS(2, 2) V_CVTS(3, 3) V_CVTS(4, 4) V_CVTS(5, 5)
+					V_FMUL(2, 2, 20) V_FMUL(3, 3, 21) V_FMUL(4, 4, 22) V_FMUL(5, 5, 23)
+					LU1Q(6, 0, GP7)
+					V_FMAX(2, 2, 6) V_FMAX(3, 3, 6) V_FMAX(4, 4, 6) V_FMAX(5, 5, 6)
+					V_FMIN(2, 2, 31) V_FMIN(3, 3, 31) V_FMIN(4, 4, 31) V_FMIN(5, 5, 31)
+					V_TRUNC(2, 2) V_TRUNC(3, 3) V_TRUNC(4, 4) V_TRUNC(5, 5)
+					SHUFV(6, 3, 2, 26) SHUFV(7, 5, 4, 27)
+					ORV(6, 6, 7) SU1Q(6, 0, GP6)
+					: : "r"(p0), "r"(p1), "r"(p2), "r"(rc1), "r"(rc2), "r"(pb), "r"(po), "r"(pflo), "m"(flo) : "memory");
+			}
+		}
+	}
 }
 
 #endif

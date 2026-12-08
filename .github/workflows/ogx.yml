@@ -22,7 +22,8 @@ concurrency:
 jobs:
   quick:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    # ubuntu-24.04: ubuntu-latest (26.04 resolute) dropped gcc-mipsel-linux-gnu and libc6-dev-mipsel-cross
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -39,12 +40,13 @@ jobs:
         run: tools/onnx2ogx/gate.sh quick
       - name: every camera target cross-builds (T41 NNA, T31 MXU2, plain mips)
         run: make -C tools/ogx MIPSCC=mipsel-linux-gnu-gcc ogx.mips ogx-nna.mips ogx-t31.mips nntest-t31.mips mx2test-t31.mips pipeline-t31.mips
-      - name: ojzdl cross-builds (ojzdl_mxu2.h encodings and pipeline-t31 resize)
-        run: make -C tools/ojzdl MIPSCC=mipsel-linux-gnu-gcc mxu2test.mips headtest.mips nv12test.mips
+      - name: ojzdl cross-builds (ojzdl_mxu2.h shared T31 kernels, encodings and resize)
+        run: make -C tools/ojzdl MIPSCC=mipsel-linux-gnu-gcc mxu2test.mips headtest.mips nv12test.mips ojzdlrun.mips
 
   full:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    # ubuntu-24.04: match quick runner
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4

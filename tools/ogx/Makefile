@@ -11,8 +11,9 @@ FP = -ffp-contract=off
 XB ?= $(HOME)/xb/tf-v4/output/xb
 MIPSCC ?= $(XB)/host/bin/mipsel-linux-gcc
 ONNA = ../onna
+OJZDL = ../ojzdl
 QEMU_NNA_C ?= $(HOME)/jzdl-qemu/fork/hw/misc/ingenic-nna.c
-INC = -I$(ONNA) -I../ojzdl
+INC = -I$(ONNA) -I$(OJZDL)
 ifeq ($(ORACLE),1)
 CFLAGS += -DONNA_ORACLE
 endif
@@ -63,7 +64,7 @@ nntest.mips: nntest.c ogx.c conv_mxu2.c nn.c nn.h $(ONNA)/nnaeng.c $(ONNA)/nnacp
 	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ nntest.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c $(ONNA)/be_mxu3.c -pthread -lm
 
 # pipeline: preprocess (ojzdl_resize_nv12) + nn_run + decode in one process, timed per stage (host or MIPS)
-PLSRC = pipeline.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c ogxdec5.c ../ojzdl/ojzdl_resize.c
+PLSRC = pipeline.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c ogxdec5.c $(OJZDL)/ojzdl_resize.c
 pipeline: $(PLSRC) nn.h ogx.h ogxdec5.h
 	$(CC) $(INC) $(CFLAGS) $(WARN) $(FP) -o $@ $(PLSRC) -pthread -lm
 
@@ -93,18 +94,20 @@ ogx-nna.mips: ogxmain.c ogx.c conv_mxu2.c nn.c nn.h $(ONNA)/nnaeng.c $(ONNA)/nna
 	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ ogxmain.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c $(ONNA)/be_mxu3.c -pthread -lm
 
 # T31 (Wyze v3, MXU2): the OGX executor with `-e mxu2` (dense/dw convs, SiLU requant, Add, AvgPool on MXU2), static mips32r2.
-# MIPSCC=mipsel-linux-gnu-gcc works; the MXU2 instructions are .word encodings (mxu2.h)
-T31FLAGS = -march=mips32r2 -DOGX_MXU2 -static
-ogx-t31.mips: ogxmain.c ogx.c conv_mxu2.c conv_mxu2.h nn.c nn.h $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c ogx.h $(ONNA)/nnacpu.h $(ONNA)/nnaeng.h
-	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ ogxmain.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c -pthread -lm
+# MIPSCC=mipsel-linux-gnu-gcc works; MXU2 encodings and shared T31 primitives stay in ../ojzdl
+T31FLAGS = -march=mips32r2 -DOGX_MXU2 -DOJZDL_MXU2 -static
+T31SRC = $(OJZDL)/ojzdl_mxu2.c
+T31HDR = $(OJZDL)/ojzdl_mxu2.h $(OJZDL)/mxu2.h
+ogx-t31.mips: ogxmain.c ogx.c conv_mxu2.c conv_mxu2.h nn.c nn.h $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c $(T31SRC) $(T31HDR) ogx.h $(ONNA)/nnacpu.h $(ONNA)/nnaeng.h
+	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ ogxmain.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c $(T31SRC) -pthread -lm
 
-nntest-t31.mips: nntest.c ogx.c conv_mxu2.c conv_mxu2.h nn.c nn.h $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c ogx.h $(ONNA)/nnacpu.h $(ONNA)/nnaeng.h
-	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ nntest.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c -pthread -lm
+nntest-t31.mips: nntest.c ogx.c conv_mxu2.c conv_mxu2.h nn.c nn.h $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c $(T31SRC) $(T31HDR) ogx.h $(ONNA)/nnacpu.h $(ONNA)/nnaeng.h
+	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ nntest.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c $(T31SRC) -pthread -lm
 
-pipeline-t31.mips: $(PLSRC) ../ojzdl/ojzdl_mxu2.c conv_mxu2.c nn.h ogx.h ogxdec5.h
-	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -DOJZDL_MXU2 -o $@ $(PLSRC) ../ojzdl/ojzdl_mxu2.c -pthread -lm
+pipeline-t31.mips: $(PLSRC) $(T31SRC) $(T31HDR) conv_mxu2.c conv_mxu2.h nn.h ogx.h ogxdec5.h
+	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ $(PLSRC) $(T31SRC) -pthread -lm
 
 mx2test: mx2test.c conv_mxu2.c conv_mxu2.h $(ONNA)/nnacpu.c
 	$(CC) $(INC) $(CFLAGS) $(WARN) $(FP) -o $@ mx2test.c conv_mxu2.c $(ONNA)/nnacpu.c -lm
-mx2test-t31.mips: mx2test.c conv_mxu2.c conv_mxu2.h $(ONNA)/nnacpu.c
-	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ mx2test.c conv_mxu2.c $(ONNA)/nnacpu.c -lm
+mx2test-t31.mips: mx2test.c conv_mxu2.c conv_mxu2.h $(ONNA)/nnacpu.c $(T31SRC) $(T31HDR)
+	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) $(T31FLAGS) -o $@ mx2test.c conv_mxu2.c $(ONNA)/nnacpu.c $(T31SRC) -lm

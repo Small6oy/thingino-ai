@@ -41,6 +41,7 @@ struct otensor {
 	int32_t zp;
 	int32_t view_parent;
 	uint32_t view_ch_off, view_ps;
+	uint8_t vmin, vmax;	/* worst-case [vmin, vmax] value bounds inferred at load time */
 	uint32_t ps;		/* bytes per pixel when not dense (32 for a 16-channel tensor: see pix32_select) */
 	uint8_t *data;		/* inside the arena */
 	long bytes, off;
@@ -118,6 +119,7 @@ struct ogx {
 
 static double now_ms(void);
 static int g_pix32;
+static int g_mxu2;
 static void mx_eager(struct ogx *m);
 
 static long tpx(const struct otensor *t) { return (long)t->dims[t->rank - 3] * (long)t->dims[t->rank - 2]; }
@@ -177,7 +179,14 @@ static int plan_arena(struct ogx *m)
 			t->def = 0;
 		if (t->last < t->def)
 			t->last = t->def;	/* written, never read */
-		m->sum_bytes += RND64(t->bytes);
+	}
+	for (int i = 0; i < m->nt; i++) {
+		struct otensor *t = &m->t[i];
+
+		if (t->view_parent >= 0 && t->def < m->t[t->view_parent].def)
+			m->t[t->view_parent].def = t->def;
+		if (t->view_parent < 0)
+			m->sum_bytes += RND64(t->bytes);
 	}
 	for (int a = 1; a < m->nt; a++) {	/* insertion sort, bytes descending (stable) */
 		int v = ord[a], b = a;
@@ -191,12 +200,14 @@ static int plan_arena(struct ogx *m)
 		long off = 0;
 		int again = 1;
 
+		if (t->view_parent >= 0)
+			continue;
 		while (again) {		/* bump past every time-overlapping placed tensor that collides in space */
 			again = 0;
 			for (int b = 0; b < a; b++) {
 				const struct otensor *u = &m->t[ord[b]];
 
-				if (u->def > t->last || t->def > u->last)
+				if (u->view_parent >= 0 || u->def > t->last || t->def > u->last)
 					continue;
 				if (off < u->off + RND64(u->bytes) && u->off < off + RND64(t->bytes))
 					off = u->off + RND64(u->bytes), again = 1;
@@ -212,7 +223,11 @@ static int plan_arena(struct ogx *m)
 		return -1;
 	memset(m->arena, 0, (size_t)top);
 	for (int i = 0; i < m->nt; i++)
-		m->t[i].data = m->arena + m->t[i].off;
+		if (m->t[i].view_parent < 0)
+			m->t[i].data = m->arena + m->t[i].off;
+	for (int i = 0; i < m->nt; i++)
+		if (m->t[i].view_parent >= 0)
+			m->t[i].data = m->t[m->t[i].view_parent].data + m->t[i].view_ch_off;
 	return 0;
 }
 
@@ -330,6 +345,130 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 	}
 	memcpy(b, f, (size_t)size);
 	return ogx_load_owned(b, size);
+}
+
+static int add_bound(int32_t wa, int32_t wb, int32_t B, int32_t T, int a, int b)
+{
+	int64_t num = 64LL * ((int64_t)wa * a + (int64_t)wb * b) + B;
+	int64_t q = num / T - (num < 0 && num % T != 0);
+	int64_t r = q + 128;
+
+	return r < 0 ? 0 : r > 255 ? 255 : (int)r;
+}
+
+static void compute_tensor_ranges(struct ogx *m)
+{
+	for (int t = 0; t < m->nt; t++)
+		m->t[t].vmin = 0, m->t[t].vmax = 255;
+	for (int i = 0; i < m->no; i++) {
+		const struct oop *o = &m->op[i];
+		struct otensor *y = &m->t[o->out[0]];
+
+		if (o->type == T_CONV) {
+			if (o->act == A_QSUM && o->post) {
+				uint8_t vlo = 255, vhi = 0;
+
+				for (int u = 0; u < 256; u++) {
+					if (o->post[u] < vlo)
+						vlo = o->post[u];
+					if (o->post[u] > vhi)
+						vhi = o->post[u];
+				}
+				y->vmin = vlo, y->vmax = vhi;
+			}
+		} else if (o->type == T_ADD) {
+			if (o->attr[0] >= 0 && o->attr[1] >= 0 && o->attr[3] > 0) {
+				const struct otensor *a = &m->t[o->in[0]], *b = &m->t[o->in[1]];
+
+				y->vmin = (uint8_t)add_bound(o->attr[0], o->attr[1], o->attr[2], o->attr[3], a->vmin, b->vmin);
+				y->vmax = (uint8_t)add_bound(o->attr[0], o->attr[1], o->attr[2], o->attr[3], a->vmax, b->vmax);
+			}
+		} else if (o->type == T_SLICE || o->type == T_MAXPOOL || o->type == T_AVGPOOL || o->type == T_RESIZE) {
+			const struct otensor *x = &m->t[o->in[0]];
+
+			y->vmin = x->vmin, y->vmax = x->vmax;
+		} else if (o->type == T_CONCAT) {
+			uint8_t vlo = 255, vhi = 0;
+
+			for (uint32_t k = 0; k < o->nin; k++) {
+				const struct otensor *x = &m->t[o->in[k]];
+
+				if (x->vmin < vlo)
+					vlo = x->vmin;
+				if (x->vmax > vhi)
+					vhi = x->vmax;
+			}
+			y->vmin = vlo, y->vmax = vhi;
+		}
+	}
+}
+
+static void conv_xrange(const struct ogx *m, const struct oop *o, int *xlo, int *xhi)
+{
+	const struct otensor *x = &m->t[o->in[0]];
+	int vlo = x->vmin, vhi = x->vmax;
+
+	if (o->pad > 0 || o->attr[0] > 0) {
+		if (o->padval < vlo)
+			vlo = o->padval;
+		if (o->padval > vhi)
+			vhi = o->padval;
+	}
+	*xlo = vlo, *xhi = vhi;
+}
+
+static void plan_concat_alias(struct ogx *m)
+{
+	if (!g_mxu2 || g_pix32 || getenv("OGX_NOCONCAT_ALIAS") || getenv("OGX_NOFUSE"))
+		return;
+	int *consumers = calloc((size_t)m->nt, sizeof(int));
+	int *prod = malloc(sizeof(int) * (size_t)m->nt);
+
+	if (!consumers || !prod) {
+		free(consumers), free(prod);
+		return;
+	}
+	for (int t = 0; t < m->nt; t++)
+		prod[t] = -1;
+	for (int i = 0; i < m->no; i++) {
+		const struct oop *o = &m->op[i];
+
+		for (uint32_t k = 0; k < o->nin; k++)
+			consumers[o->in[k]]++;
+		for (uint32_t k = 0; k < o->nout; k++)
+			if (prod[o->out[k]] < 0)
+				prod[o->out[k]] = i;
+	}
+	for (int i = 0; i < m->no; i++) {
+		const struct oop *o = &m->op[i];
+
+		if (o->type != T_CONCAT)
+			continue;
+		const struct otensor *y = &m->t[o->out[0]];
+
+		if (y->view_parent >= 0 || y->ps || (y->flags & 1) || y->dtype != 0)
+			continue;
+		int yc = (int)y->dims[y->rank - 1];
+		long ypx = tpx(y);
+		uint32_t coff = 0;
+
+		for (uint32_t k = 0; k < o->nin; k++) {
+			int tid = o->in[k];
+			struct otensor *x = &m->t[tid];
+			int xc = (int)x->dims[x->rank - 1];
+			int pid = prod[tid];
+
+			if (consumers[tid] == 1 && !(x->flags & 3) && x->view_parent < 0 && x->ps == 0 && x->dtype == 0 &&
+			    pid >= 0 && m->op[pid].type == T_CONV && m->op[pid].act != A_HEAD &&
+			    tpx(x) == ypx && coff + (uint32_t)xc <= (uint32_t)yc) {
+				x->view_parent = (int)o->out[0];
+				x->view_ch_off = coff;
+				x->view_ps = (uint32_t)yc;
+			}
+			coff += (uint32_t)xc;
+		}
+	}
+	free(consumers), free(prod);
 }
 
 struct ogx *ogx_load_owned(uint8_t *f, long size)
@@ -480,8 +619,10 @@ struct ogx *ogx_load_owned(uint8_t *f, long size)
 	}
 	if (!(m->lut = malloc(NNA_SILU_LUT)))
 		ERR("out of memory");
+	compute_tensor_ranges(m);
 	mx_eager(m);
 	pix32_select(m);
+	plan_concat_alias(m);
 	if (plan_arena(m))
 		ERR("out of memory");
 	if (m->cols_max && !(m->cols = calloc(1, (size_t)m->cols_max)))
@@ -504,7 +645,6 @@ long ogx_tensor_bytes(const struct ogx *m, int t) { return m->t[t].bytes; }
 const uint8_t *ogx_tensor(const struct ogx *m, int t) { return m->t[t].data; }
 
 /* the CPU reference: sums of int8 w * uint8 raw code, padding = padval, S[oy][ox][oc] */
-static int g_mxu2;
 
 /* the mxu2 engine's tables, built at load so the first frame does not pay for them (no effect on any byte) */
 static int mx_silu_tables(struct ogx *m, struct oop *o)
@@ -565,9 +705,13 @@ static void mx_eager(struct ogx *m)
 
 		if (o->type == T_CONV && o->act == A_SILU)
 			mx_silu_tables(m, o);
-		if (o->type == T_CONV && o->act == A_QSUM && o->groups == 1 && !o->qs_v_ok)
-			if (!mx2_qsum_prepare(&o->qs_v, (const int8_t *)o->w, (int)(o->kh * o->kw), (int)o->oc, (int)o->ic, o->B, o->T, o->post))
+		if (o->type == T_CONV && o->act == A_QSUM && o->groups == 1 && !o->qs_v_ok) {
+			int xlo, xhi;
+
+			conv_xrange(m, o, &xlo, &xhi);
+			if (!mx2_qsum_prepare(&o->qs_v, (const int8_t *)o->w, (int)(o->kh * o->kw), (int)o->oc, (int)o->ic, o->B, o->T, o->post, xlo, xhi))
 				o->qs_v_ok = 1;
+		}
 		if (o->type == T_CONV && o->groups == 1 && !o->mx_state)
 			o->mx_state = mx2_prepare(&o->mx, (const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->oc, (int)o->ic) ? -1 : 1;
 		else if (o->type == T_ADD && o->attr[3] > 0) {
@@ -582,17 +726,22 @@ static void mx_eager(struct ogx *m)
 void ogx_use_mxu2(int on) { g_mxu2 = on; }
 
 /* conv_mxu2 for a dense conv on the CPU engine: 0 done (sums in m->S), -1 not possible (use conv_cpu) */
-static int conv_mx(struct ogx *m, struct oop *o, const uint8_t *in, int H, int W, int ps, uint8_t *fused_q, const uint8_t *flut, int qsum)
+static int conv_mx(struct ogx *m, struct oop *o, const uint8_t *in, int H, int W, int ps, uint8_t *fused_q, int yqps, const uint8_t *flut, int qsum)
 {
 	if (!g_mxu2)
 		return -1;
-	if (o->groups != 1 && fused_q && (flut || (o->act == A_SILU && o->lutc_amul != 0.0f) || qsum) && !o->dw_state)
+	if (o->groups != 1 && fused_q && (flut || (o->act == A_SILU && o->lutc_amul != 0.0f) || qsum) && !o->dw_state) {
+		int xlo = 0, xhi = 255;
+
+		if (qsum)
+			conv_xrange(m, o, &xlo, &xhi);
 		o->dw_state = o->groups == o->oc && o->ic == 1 &&
-			      !(qsum ? mx2_dw_prepare_qsum(&o->dw, (const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->oc, o->B, o->T, o->post) :
+			      !(qsum ? mx2_dw_prepare_qsum(&o->dw, (const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->oc, o->B, o->T, o->post, xlo, xhi) :
 				       mx2_dw_prepare(&o->dw, (const int8_t *)o->w, (int)o->kh, (int)o->kw, (int)o->oc, o->B, o->Fl)) ? 1 : -1;
+	}
 	if (o->groups != 1 && fused_q && (flut || (o->act == A_SILU && o->lutc_amul != 0.0f) || qsum) && o->dw_state > 0) {
 		o->dw.amul = !qsum && o->act == A_SILU ? o->lutc_amul : 0.0f, o->dw.anc = o->lutc_anc;
-		mx2_dw_lut(&o->dw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, in, H, W, ps, qsum ? o->post : flut, fused_q);
+		mx2_dw_lut(&o->dw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, in, H, W, ps, qsum ? o->post : flut, fused_q, yqps);
 		return 1;
 	}
 	if (o->groups != 1) {
@@ -613,9 +762,13 @@ static int conv_mx(struct ogx *m, struct oop *o, const uint8_t *in, int H, int W
 		m->mx_scratch = p, m->mx_bytes = need;
 	}
 	if (fused_q) {		/* the table requant fused into the strip loop: no S through memory */
-		if (qsum && !o->qs_v_ok &&
-		    !mx2_qsum_prepare(&o->qs_v, (const int8_t *)o->w, (int)(o->kh * o->kw), (int)o->oc, (int)o->ic, o->B, o->T, o->post))
-			o->qs_v_ok = 1;
+		if (qsum && !o->qs_v_ok) {
+			int xlo, xhi;
+
+			conv_xrange(m, o, &xlo, &xhi);
+			if (!mx2_qsum_prepare(&o->qs_v, (const int8_t *)o->w, (int)(o->kh * o->kw), (int)o->oc, (int)o->ic, o->B, o->T, o->post, xlo, xhi))
+				o->qs_v_ok = 1;
+		}
 		struct mx2rq rq = {
 			o->B, o->Fl, flut, qsum, o->T, o->post,
 			o->act == A_SILU ? o->lutc_amul : 0.0f, o->lutc_anc,
@@ -624,7 +777,7 @@ static int conv_mx(struct ogx *m, struct oop *o, const uint8_t *in, int H, int W
 		};
 
 		mx2_conv_lut(&o->mx, (int)o->kh, (int)o->kw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, (int)o->oc, (int)o->ic, in, H,
-			     W, ps, &rq, fused_q, m->mx_scratch);
+			     W, ps, &rq, fused_q, yqps, m->mx_scratch);
 		return 1;
 	}
 	mx2_conv(&o->mx, (int)o->kh, (int)o->kw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, (int)o->oc, (int)o->ic, in, H, W, ps,
@@ -842,6 +995,7 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 	const uint8_t *flut = NULL;
 	uint8_t *fq = NULL;
 	int qsum = 0;
+	int yqps = y->view_parent >= 0 ? (int)y->view_ps : 0;
 
 	if (!be && g_mxu2 && !getenv("OGX_NOFUSE")) {	/* conv + table requant in one strip loop */
 		int fuse_ok = 0;
@@ -890,13 +1044,14 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 			if (bad)
 				return -1;
 		}
-	} else if ((mxr = conv_mx(m, o, x->data, H, W, xps, fq, flut, qsum)) >= 0) {
+	} else if ((mxr = conv_mx(m, o, x->data, H, W, xps, fq, yqps, flut, qsum)) >= 0) {
 		if (mxr == 1) {		/* fused: -c recomputes sums with conv_cpu, requantizes with the portable function and compares bytes */
 			if (!check)
 				return 0;
 			int32_t *ref = malloc(sizeof(int32_t) * (size_t)(npx * o->oc));
 			uint8_t *rq8 = malloc((size_t)(npx * o->oc));
 			long bad = 0;
+			int qs = yqps ? yqps : (int)o->oc;
 
 			if (!ref || !rq8)
 				return free(ref), free(rq8), -1;
@@ -907,8 +1062,9 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 				nna_requant_lut(ref, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, rq8);
 			else
 				nna_requant_silu(ref, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, rq8);
-			for (long k = 0; k < npx * (long)o->oc; k++)
-				bad += rq8[k] != y->data[k];
+			for (long p = 0; p < npx; p++)
+				for (uint32_t c = 0; c < o->oc; c++)
+					bad += rq8[p * (long)o->oc + c] != y->data[p * qs + c];
 			free(ref), free(rq8);
 			fprintf(stderr, "ogx: op %d: conv %dx%d/%u %d->%u (%dx%d): mxu2 fused conv+requant vs CPU: %ld of %ld bytes differ\n", i,
 				o->kh, o->kw, o->stride, C, o->oc, H, W, bad, npx * (long)o->oc);
@@ -933,21 +1089,28 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 		conv_cpu(o, x->data, H, W, xps, m->S);
 	}
 	double tq = m->ms ? now_ms() : 0;
+	uint8_t *dst = y->data;
 
+	if (yqps > 0 && !(dst = malloc((size_t)(npx * o->oc))))
+		return -1;
 	if (o->act == A_QSUM)
-		nna_requant_qsum(m->S, (int)npx, (int)o->oc, o->B, o->T, o->post, y->data);
+		nna_requant_qsum(m->S, (int)npx, (int)o->oc, o->B, o->T, o->post, dst);
 	else if (o->act == A_SILU_LUT && g_mxu2)
-		mx2_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, y->data);
+		mx2_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, dst);
 	else if (o->act == A_SILU_LUT)
-		nna_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, y->data);
+		nna_requant_lut(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, dst);
 	else if (o->act == A_SILU && g_mxu2 && !mx_silu_tables(m, o) && o->lutc) {
-		mx2_requant_fit(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lutc, o->lutc_amul, o->lutc_anc, y->data);
+		mx2_requant_fit(m->S, (int)npx, (int)o->oc, o->B, o->Fl, o->lutc, o->lutc_amul, o->lutc_anc, dst);
 	} else if (o->act == A_SILU)
-		nna_requant_silu(m->S, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, y->data);
+		nna_requant_silu(m->S, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, dst);
 	else if (g_mxu2)
-		mx2_head(m->S, (int)npx, (int)o->oc, o->B, o->Fl, (float *)(void *)y->data);
+		mx2_head(m->S, (int)npx, (int)o->oc, o->B, o->Fl, (float *)(void *)dst);
 	else
-		nna_head(m->S, (int)npx, (int)o->oc, o->B, o->Fl, (float *)(void *)y->data);
+		nna_head(m->S, (int)npx, (int)o->oc, o->B, o->Fl, (float *)(void *)dst);
+	if (yqps > 0) {
+		mx2_copy_rows(y->data, yqps, dst, (int)o->oc, (int)o->oc, npx);
+		free(dst);
+	}
 	if (m->ms)
 		m->rq_ms += now_ms() - tq;
 	return 0;
@@ -982,6 +1145,10 @@ static int run_copy(struct ogx *m, int i, const struct nna_be *be, int check)
 
 			if (tpx(x) != npx || off + XC > YC)
 				BAD("concat input %u (%d channels at %d of %d)", k, XC, off, YC);
+			if (x->view_parent == (int)o->out[0] && x->view_ch_off == (uint32_t)off) {
+				off += XC;
+				continue;
+			}
 			if (g_mxu2 && !be)
 				mx2_copy_rows(y->data + off, YC, x->data, tps(x), XC, npx);
 			else

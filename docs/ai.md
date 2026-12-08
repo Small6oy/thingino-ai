@@ -8,8 +8,9 @@ Goal: run local detection on our cameras and turn it into HomeKit events, OSD bo
 
 This folder is the umbrella for the whole thing. The deep technical sub-areas keep their own folders and this links to them:
 
-- **[nna-runtime.md](nna-runtime.md)** — T41 NNA runtime (venus and our open replacement), model conversion, the `rvd` NNA backend. Already works on the v4 (yolov5n ~80 ms).
-- **[jzdl-format.md](jzdl-format.md)** — our own JZDL model writer for the T31 CPU path. The v3 has no NNA, so JZDL on the CPU is the only runtime fast enough.
+- **[nna-runtime.md](nna-runtime.md)** — T41 NNA runtime (`onna`, our open `venus` replacement with `0 B` `nmem`), model conversion, and the `rvd` NNA backend.
+- **[jzdl-runtime.md](jzdl-runtime.md)** & **[jzdl-format.md](jzdl-format.md)** — our open T31 JZDL runtime (`ojzdl`) and binary format/arithmetic spec.
+- **[ogx.md](ogx.md)** — OGX (Open General ONNX): direct ONNX conversion and open execution across T41 NNA and T31 MXU2 without Ingenic's converter.
 - **[aqara-g100-detections.md](aqara-g100-detections.md)** — the full catalog of what the G100 detects and how (the design we borrow from).
 - **[tasks.md](tasks.md)** — the task breakdown, by phase, v3 first. Each step has a gate.
 - **[benchmark.md](benchmark.md)** — how we benchmark against the G100, and against each other.
@@ -19,11 +20,11 @@ This folder is the umbrella for the whole thing. The deep technical sub-areas ke
 | | **v3 — Wyze Cam v3** | **v4 — Wyze Cam v4** |
 |---|---|---|
 | SoC | T31X, single core, MXU2 SIMD (COP2) | T41, MXU3 + **NNA** |
-| Runtime | **JZDL on the CPU** (`libjzdl.m.so`) | **venus on the NNA** (`libvenus.so`) |
-| Model | our own JZDL `.bin` from the converter (person/pet/package) | yolov5n converted with magik-transform-tools |
-| Status | persondet proven (~100 ms, 8.5 % CPU @1 fps, ~2 % motion-gated); **converter cracked bit-exact offline (steps 1–3 done 2026-11-23, [jzdl-format.md](jzdl-format.md)); multi-class head confirmed (any width); QAT training is the open work** | NNA proven (yolov5n ~80 ms, CPU0 only); nmem/L2 fix needed in the image |
-| Memory | ~29 MB rmem, tight | ~28 MB free; NNA needs nmem ≥ 16 MB carved |
-| We start here | **yes** | after the v3 path is end-to-end |
+| Runtime | **ojzdl** (open JZDL replacement, MXU2) or **ogx** (`-e mxu2`) | **onna** (open NNA driver, `0 B` `nmem`) or **ogx** (`-e nna`) |
+| Model | `yoloxn3` JZDL `.bin` (`train/qat/`) or `.ogx` (`tools/onnx2ogx/`) | `yoloxt` (default) / `yoloxn3` via `tools/onnx2ogx/` (`.ogx`) or `magik-transform-tools` (`.bin`) |
+| Status | Shipped in `raptor-hal` (`OJZDL=1`): `yoloxn3` standalone forward ~94 ms in `ojzdl` (~131 ms in `rvd`), bit-identical to `libjzdl` | Shipped in `raptor-hal` (`ONNA=1`): `yoloxt` ~96 ms in `rvd` (`yoloxn3` ~57 ms), `0 B` `nmem`, stock 256 KiB L2 |
+| Memory | ~29 MB rmem, tight (`ojzdl` RSS ~2.5 MB) | ~28 MB free; `onna` / `ogx` need `0 B` `nmem` (`venus` needs nmem >= 16 MB carved) |
+| We start here | **done** | **done** |
 
 Same chip family as the G100 (also a T31) on the v3 side, so the G100 is a direct reference for what's achievable.
 
@@ -64,12 +65,12 @@ The two design rules we take from the G100 (aqara-g100-detections.md):
 
 | Piece | Repo / place | Skill to load first |
 |---|---|---|
-| Detection backend (JZDL multi-class, NNA) | raptor-hal `hal_ivs_*.cpp`, raptor `rvd` | `thingino-dev-persona` |
+| Detection backend (`ojzdl`, `onna`, `ogx`) | raptor-hal `hal_ivs_*.c` / `libraptor_hal_nn`, raptor `rvd` | `thingino-dev-persona` |
 | Class filter, region/mask/cooldown, split push/record | raptor `rmd` + raptor.conf | `thingino-dev-persona` |
 | OSD boxes | raptor OSD / `rvd` | `thingino-dev-persona` |
 | HomeKit Motion Sensor + HKSV from classes | rhkd | `thingino-dev-persona` |
 | Web UI page (enable/disable, per-class settings) | thingino-firmware webui plugin | `webui-plugin`, `thingino-product-styling` |
-| Model converter (v3) | [tools/jzdl/](../tools/jzdl/) | — |
+| Model converters & open runtimes | [tools/jzdl/](../tools/jzdl/), [tools/ojzdl/](../tools/ojzdl/), [tools/onna/](../tools/onna/), [tools/ogx/](../tools/ogx/), [tools/onnx2ogx/](../tools/onnx2ogx/) | — |
 | Benchmark harness | [tools/aitest/](../tools/aitest/) + [benchmark.md](benchmark.md) | — |
 
 See [tasks.md](tasks.md) for the ordered, gated breakdown.

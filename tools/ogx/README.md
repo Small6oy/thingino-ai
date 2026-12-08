@@ -5,7 +5,7 @@ Engines: `cpu` (portable C), `oracle` (host model of the NNA, local builds only)
 Overview: [docs/ogx.md](../../docs/ogx.md); measurements: [docs/ogx-results.md](../../docs/ogx-results.md); converter and gates: [../onnx2ogx](../onnx2ogx/README.md).
 
 The NNA engine, the CPU requant kernels and the camera backends (`nnaeng`, `nnacpu`, `be_*`) are shared with onnaq and live in `../onna`;
-OGX's T31 MXU2 kernels (dense/depthwise convs, SiLU and fitted QSUM requant, head float requant, Slice/Concat row copies, Add, AvgPool) live in `conv_mxu2.c`, sharing only the instruction encodings in `../ojzdl/mxu2.h` (`pipeline-t31.mips` also links `../ojzdl/ojzdl_mxu2.c` for `ojzdl_vresize_mxu2`).
+on the T31, OGX's `conv_mxu2.c` shares the MXU2 instruction encodings (`../ojzdl/mxu2.h`) and core T31 MXU2 primitives (`../ojzdl/ojzdl_mxu2.c`, including `ojzdl_pw_dadds_qs_mxu2`, `ojzdl_dw_row_dadds_qs_mxu2`, `ojzdl_head4x4_mxu2`, `ojzdl_head_scale_mxu2`, `ojzdl_copy_rows_mxu2`, `ojzdl_input_mxu2`, and `ojzdl_vresize_mxu2` for `pipeline-t31.mips`), while keeping OGX-specific 3x3/depthwise/small-ic kernels, SiLU/QSUM requant, Add, and AvgPool in `conv_mxu2.c`.
 
 | File | What |
 |---|---|

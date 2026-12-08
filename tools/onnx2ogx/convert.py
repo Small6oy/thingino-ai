@@ -302,12 +302,14 @@ def float_run(m, names, imgs):
 
 
 QREPORT = []
+I16REPORT = []
 
 
-def convert(path, until, size, scales, act='pwl'):
+def convert(path, until, size, scales, act='pwl', qmax=255, i16_budget=False):
     """ONNX -> OGX. Scales/zero points come from quant.scale_table over the WHOLE network body (the
     same table evalsim.py uses), whatever the cut."""
     QREPORT.clear()
+    I16REPORT.clear()
     m = shape_inference.infer_shapes(load_model(path))
     nodes = build(m, until)
     img = m.graph.input[0].name
@@ -316,7 +318,9 @@ def convert(path, until, size, scales, act='pwl'):
     table, info = dict(scales[0]), scales[1]
     table[img] = (1 / 255, 0)
     model = ogx.Model()
+    model.qmax = qmax
     idx, lutcache = {}, {}
+    vrange = {img: (0, 255)}
     head_outs = {n.out for n in nodes if n.kind == 'head'}
     made = {n.out for n in nodes}
     model_outs = (until if isinstance(until, list) else [until]) if until else \
@@ -343,9 +347,22 @@ def convert(path, until, size, scales, act='pwl'):
             s_in, zp_in = table[n.ins[0]]
             s_out, zp_out = table[n.out]
             sw = wscale(W)
+            x_lo, x_hi = vrange.get(n.ins[0], (0, 255))
+            x_span = x_hi - x_lo
             if n.act in ('relu', 'lin'):
                 # QSUM: integer T per channel with 4 s_acc / T = s_out / ... : pick T = floor(4 s_out / (s_in sw)), widen sw to match
                 T = np.maximum(np.floor(4 * s_out / (s_in * sw)), 1).astype(np.int64)
+                if i16_budget and x_span <= 127:
+                    w_budget = 65535 // max(x_span, 1)
+                    for ch in range(oc):
+                        while T[ch] > 1:
+                            sw_c = 4.0 * s_out / (s_in * T[ch])
+                            wq_c = np.clip(np.rint(W[ch] / sw_c), -127, 127).astype(np.int64)
+                            s_abs = int(np.abs(wq_c).sum())
+                            if s_abs <= w_budget:
+                                break
+                            need = max(1, int(np.floor(T[ch] * w_budget / s_abs)))
+                            T[ch] = min(T[ch] - 1, need)
                 sw = 4 * s_out / (s_in * T)
                 n.sw_used = sw          # check() compares against the weights the blob really has
                 wq = np.clip(np.rint(W / sw[:, None, None, None]), -127, 127).astype(np.int8)
@@ -359,7 +376,16 @@ def convert(path, until, size, scales, act='pwl'):
                     post = np.maximum(post, zp_out)
                     if n.t is not None:
                         post = np.minimum(post, int(np.rint(zp_out + n.t / s_out)))
+                if qmax < 255:
+                    post = np.minimum(post, qmax)
                 post = None if (post == np.arange(256)).all() else post.astype(np.uint8)
+                vrange[n.out] = (int(post[0]), int(post[255])) if post is not None else (0, 255)
+                if i16_budget:
+                    _, oh_w = shp[n.out][2], shp[n.out][3]
+                    macs = int(oh_w * shp[n.out][2] * oc * (ic // (oc if n.dw else 1)) * kh * kw)
+                    max_sabs = int(np.abs(wq.astype(np.int64)).reshape(oc, -1).sum(1).max())
+                    fits_i16 = (x_hi <= 127) and (x_span * max_sabs <= 65535)
+                    I16REPORT.append((n.name, macs, fits_i16, x_hi, x_span * max_sabs))
                 QREPORT.append((n.name, int(T.min()), int(T.max()), zp_out, post is not None))
                 if n.dw:
                     wo, ic_, grp_ = wq[np.arange(oc), np.arange(oc)].transpose(1, 2, 0).reshape(-1), 1, oc
@@ -398,6 +424,7 @@ def convert(path, until, size, scales, act='pwl'):
                 wo, ic_, grp_ = wq[np.arange(oc), np.arange(oc)].transpose(1, 2, 0).reshape(-1), 1, oc
             else:
                 wo, ic_, grp_ = wq.transpose(2, 3, 0, 1).reshape(-1), ic, 1
+            vrange[n.out] = (0, qmax)
             model.ops.append(ogx.Op(act=a_, inp=ii, out=[o], kh=kh, kw=kw, stride=n.s, pad=n.p, attr=[n.px, 0, 0, 0],
                                     padval=zp_in, oc=oc, ic=ic_, groups=grp_, w=wo,
                                     B=B.astype('<i4'), Fl=Fl.astype('<f4'), table=tab))
@@ -422,16 +449,26 @@ def convert(path, until, size, scales, act='pwl'):
             wa, wb = (int(np.rint(255 * x / max(sa, sb))) for x in (sa, sb))
             T = int(np.rint(64 * 255 * so / max(sa, sb)))
             B = T * (zo - 128) + T // 2 - 64 * (wa * za + wb * zb)
+            alo, ahi = vrange.get(n.ins[0], (0, 255))
+            blo, bhi = vrange.get(n.ins[1], (0, 255))
+            ylo = int(np.clip((64 * (wa * alo + wb * blo) + B) // T + 128, 0, 255))
+            yhi = int(np.clip((64 * (wa * ahi + wb * bhi) + B) // T + 128, 0, 255))
+            vrange[n.out] = (ylo, yhi)
             model.ops.append(ogx.Op(type=ogx.T_ADD, inp=ii, out=[o], attr=[wa, wb, B, T]))
         elif n.kind == 'slice':
+            vrange[n.out] = vrange.get(n.ins[0], (0, 255))
             model.ops.append(ogx.Op(type=ogx.T_SLICE, inp=ii, out=[o], attr=[n.c0, n.c1 - n.c0, 0, 0]))
         elif n.kind == 'concat':
+            vrange[n.out] = (min(vrange.get(i, (0, 255))[0] for i in n.ins), max(vrange.get(i, (0, 255))[1] for i in n.ins))
             model.ops.append(ogx.Op(type=ogx.T_CONCAT, inp=ii, out=[o]))
         elif n.kind == 'avgpool':
+            vrange[n.out] = vrange.get(n.ins[0], (0, 255))
             model.ops.append(ogx.Op(type=ogx.T_AVGPOOL, inp=ii, out=[o], kh=n.k, kw=n.k, stride=n.s))
         elif n.kind == 'maxpool':
+            vrange[n.out] = vrange.get(n.ins[0], (0, 255))
             model.ops.append(ogx.Op(type=ogx.T_MAXPOOL, inp=ii, out=[o], kh=n.k, kw=n.k, stride=n.s, pad=n.p))
         elif n.kind == 'resize':
+            vrange[n.out] = vrange.get(n.ins[0], (0, 255))
             model.ops.append(ogx.Op(type=ogx.T_RESIZE, inp=ii, out=[o], attr=[2, 0, 0, 0]))
     model.classes = {c: [(h, t) for h, t in v if t in idx] for c, v in info.get('members', {}).items()}
     model.classes = {c: v for c, v in model.classes.items() if v}
@@ -491,7 +528,7 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
                 f = ref[nd.out][i].transpose(1, 2, 0)
                 head_sq.append(10 * np.log10((f ** 2).sum() / max(((f - v[idx[nd.out]]) ** 2).sum(), 1e-12)))
                 continue
-            lo, hi = (0 - t.zp) * t.scale, (255 - t.zp) * t.scale
+            lo, hi = (0 - t.zp) * t.scale, (getattr(model, 'qmax', 255) - t.zp) * t.scale
             if nd.kind in ('conv', 'add'):
                 if nd.kind == 'conv':
                     W = nd.w
@@ -548,9 +585,10 @@ def check(model, nodes, idx, m, size, n, strict=False, test_imgs=None):
         print(f'model output vs float: SQNR {min(sq):.1f} dB, cosine {min(cs):.5f} (worst over images)')
     print(f'end to end, worst over tensors: {e2e:.2f} LSB (accuracy; drifts with depth)')
     shared = [(c, ms) for c, ms in model.classes.items() if len(ms) > 1 and c in model.cls_hi]
+    qmax = getattr(model, 'qmax', 255)
     print(f'scale classes with >1 producer: {len(shared)}; worst effective positive bits of a member '
-          f'(log2((255 - zp) * member_hi / class_hi)):')
-    rows = sorted(((np.log2(max(1.0, (255 - model.table[nme][1]) * y / max(model.cls_hi[c], 1e-9))), nme)
+          f'(log2(({qmax} - zp) * member_hi / class_hi)):')
+    rows = sorted(((np.log2(max(1.0, (qmax - model.table[nme][1]) * y / max(model.cls_hi[c], 1e-9))), nme)
                    for c, ms in shared for y, nme in ms))
     for bits, nme in rows[:4]:
         print(f'   {bits:4.1f} bits  {nme}')
@@ -576,21 +614,32 @@ if __name__ == '__main__':
     ap.add_argument('--strict', action='store_true')
     ap.add_argument('--wclip', action='store_true', help='MSE-optimal per-channel weight clipping')
     ap.add_argument('--no-dw', action='store_true', help='densify depthwise convs to block-diagonal (the old behaviour)')
+    ap.add_argument('--target', default='default', choices=['default', 't31'],
+                    help='default: universal 8-bit; t31: 6-bit activations + per-channel int16 weight budget')
+    ap.add_argument('--abits', type=int, help='activation bitwidth (default: 6 for --target t31, 8 otherwise)')
     a = ap.parse_args()
     if a.check and not a.eval:
         ap.error('--eval is needed for the per-layer check (or pass --check 0)')
     WCLIP = a.wclip
     DW = not a.no_dw
+    abits = a.abits if a.abits is not None else (6 if a.target == 't31' else 8)
+    qmax = (1 << abits) - 1
     m0 = load_model(a.onnx)
     check_ops(m0, a.until)
     quant.set_input(m0)
-    scales = quant.get_scales(m0, a.cal, a.kmax, a.zp, a.scales)
-    mdl, nodes, idx, m = convert(a.onnx, a.until, quant.SIZE, scales, a.act)
+    scales = quant.get_scales(m0, a.cal, a.kmax, a.zp, a.scales, qmax=qmax)
+    mdl, nodes, idx, m = convert(a.onnx, a.until, quant.SIZE, scales, a.act, qmax=qmax, i16_budget=(a.target == 't31'))
     ogx.write(mdl, a.out)
     if QREPORT:
         print(f'qsum: {len(QREPORT)} convs, T min {min(r[1] for r in QREPORT)} max {max(r[2] for r in QREPORT)}, '
               f'zp_out != 0: {sum(r[3] != 0 for r in QREPORT)}, post tables: {sum(r[4] for r in QREPORT)}')
-    print(f'{a.out}: {len(mdl.ops)} ops, {len(mdl.tensors)} tensors; kmax {a.kmax}, zp {a.zp}, act {a.act}')
+    if I16REPORT:
+        tot_macs = sum(r[1] for r in I16REPORT)
+        fit_convs = sum(1 for r in I16REPORT if r[2])
+        fit_macs = sum(r[1] for r in I16REPORT if r[2])
+        print(f'i16_budget ({abits}-bit, qmax {qmax}): {fit_convs}/{len(I16REPORT)} qsum convs fit int16 '
+              f'({100.0 * fit_macs / max(tot_macs, 1):.1f}% of qsum MACs)')
+    print(f'{a.out}: {len(mdl.ops)} ops, {len(mdl.tensors)} tensors; kmax {a.kmax}, zp {a.zp}, act {a.act}, abits {abits}')
     if a.check:
         ev = quant.load_dir(a.eval)[:a.check]
         check(mdl, nodes, idx, m, quant.SIZE, a.check, a.strict, ev)

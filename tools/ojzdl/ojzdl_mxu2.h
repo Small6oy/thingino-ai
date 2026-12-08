@@ -1,4 +1,4 @@
-/* ojzdl MXU2 kernels: internal interface between ojzdl.c and ojzdl_mxu2.c.
+/* ojzdl MXU2 kernels: shared T31 MXU2 kernel interface used by ojzdl.c and tools/ogx.
  *
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
@@ -23,20 +23,19 @@ size_t ojzdl_pw_mxu2(const int8_t *x, size_t npx, int ci, const int8_t *wp, int 
                      const uint8_t *bias, const uint8_t *mult, const uint8_t *shift,
                      int bits, int8_t *dst);
 
-/* Depthwise 3x3, stride 1 or 2 (both axes), on a padded input (rows of wp x c
- * bytes, the pads already in place). Needs c % 16 == 0, shifts 0..15, pad-slot
- * weight 0. wt: v5 block layout. */
-void ojzdl_dw_mxu2(const int8_t *xp, int wp, int ho, int wo, int c, int stride, const int8_t *wt,
-                   const uint8_t *bias, const uint8_t *mult, const uint8_t *shift,
-                   int bits, int8_t *dst);
+/* Depthwise 3x3, one output row from three pre-padded row pointers r0..r2
+ * (stride 1 or 2). Needs c % 16 == 0, shifts 0..15, pad-slot weight 0.
+ * wt: v5 block layout. */
+void ojzdl_dw_row_mxu2(const int8_t *r0, const int8_t *r1, const int8_t *r2, int wo, int c,
+                       int stride, const int8_t *wt, const uint8_t *bias, const uint8_t *mult,
+                       const uint8_t *shift, int bits, int8_t *dst);
 
-/* First conv (3x3, cin 3), one output row, whole blocks of 4 pixels; returns
- * pixels done. row0: padded image at the row's top-left tap; rs: padded row
- * stride; pstride: bytes between output pixels (sw * cin); qtab: per output
- * group 12 x int32[4] = bias, mult, shift for outputs {0,2,4,6}, {1,3,5,7},
- * {8,..,14}, {9,..,15}; dst: the output row. Needs slot-9 weights 0,
+/* First conv (3x3, cin 3), one output row from three pre-padded row pointers r0..r2,
+ * whole blocks of 4 pixels; returns pixels done. pstride: bytes between output pixels
+ * (sw * cin); qtab: per output group 12 x int32[4] = bias, mult, shift for outputs
+ * {0,2,4,6}, {1,3,5,7}, {8,..,14}, {9,..,15}; dst: the output row. Needs slot-9 weights 0,
  * |acc| <= 32767, |bias| < 2^31 - 2^15 and shifts 0..31 (checked by caller). */
-size_t ojzdl_first_mxu2(const int8_t *row0, size_t rs, int wo, int pstride,
+size_t ojzdl_first_mxu2(const int8_t *r0, const int8_t *r1, const int8_t *r2, int wo, int pstride,
                         const int8_t *wt, int per_group, int co, const int32_t *qtab,
                         int bits, int8_t *dst);
 
@@ -58,8 +57,30 @@ size_t ojzdl_add_mxu2(const int8_t *a, const int8_t *b, size_t n, int bits_in, i
 /* dst = rgb - 128 for the first n & ~15 bytes; returns bytes done. */
 size_t ojzdl_input_mxu2(const uint8_t *rgb, size_t n, int8_t *dst);
 
+/* Vector float head epilogue: out[p][c] = (float)(acc[p][c] + bias[c]) * scale[c]. */
+void ojzdl_head_scale_mxu2(const int32_t *acc, size_t npx, int co,
+                           const int32_t *bias, const float *scale, float *out);
+
+/* Fast MXU2 strided row copy (Concat / Slice): copies nrows of row_bytes each. */
+void ojzdl_copy_rows_mxu2(void *dst, size_t dst_stride, const void *src, size_t src_stride,
+                          size_t row_bytes, size_t nrows);
+
 /* resize vertical pass, 16 bytes at a time; returns bytes done (n & ~15) */
 size_t ojzdl_vresize_mxu2(const int16_t *r0, const int16_t *r1, int b0, int b1, uint8_t *dst, size_t n);
+
+/* Modular int16 DADDS.h 1x1 conv + exact qs_fit epilogue (4 px x 16 oc).
+ * Needs ci % 16 == 0, co % 16 == 0, raw u8 inputs in [x_lo, x_hi] <= 127,
+ * S_max - S_min <= 65535 per channel. Returns pixels done (npx & ~3). */
+size_t ojzdl_pw_dadds_qs_mxu2(const uint8_t *x, size_t npx, int ci, const int8_t *wp, int co,
+                              const int16_t *mid16, const int32_t *bfp, const float *rcpp,
+                              int lo, int hi, uint8_t *dst, size_t dst_stride);
+
+/* Modular int16 DADDS.h 3x3 depthwise row + exact qs_fit epilogue (stride 1 or 2).
+ * Needs c % 16 == 0, pad-slot weight 0, raw u8 rows in [x_lo, x_hi] <= 127,
+ * S_max - S_min <= 65535 per channel. */
+void ojzdl_dw_row_dadds_qs_mxu2(const uint8_t *r0, const uint8_t *r1, const uint8_t *r2, int wo, int c,
+                                int stride, const int8_t *wt, const int16_t *mid16, const int32_t *bfp,
+                                const float *rcpp, int lo, int hi, uint8_t *dst, size_t dst_stride);
 #endif
 
 #endif

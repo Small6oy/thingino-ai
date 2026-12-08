@@ -41,6 +41,7 @@ tools/ogx/mx2test
 tools/ogx/pipeline
 tools/ojzdl/nv12test
 tools/ojzdl/nv12cvt
+tools/ojzdl/ojzdlrun
 tools/onna/onnaq
 tools/onna/test_cpu
 # the NNA oracle is generated from GPL-licensed QEMU source and is never committed
