@@ -26,10 +26,10 @@ for about 7 % CPU. T41 int8 figures: Ingenic's PC executor on 400 (v2) or 600 (v
 
 ```
 catalog.json                                  index of every model
-<soc>-<runtime>/                              one folder per chip family + inference runtime
+<soc>-<runtime>/                              one folder per chip family + inference runtime (or ogx/ for universal 8-bit OGX)
   <task>-<classes>-<input>/                   one model family: same task, classes and input size
     v<N>/                                     a version; a new version = a new recipe or dataset
-      model.bin                               the file the camera loads
+      model.bin | model.ogx                   the file the camera loads
       model.json                              the card: classes, input, outputs, decode, training,
                                               metrics, verification, measured performance, md5
       train-report.json, train-log.txt        what the training run wrote
@@ -38,8 +38,9 @@ catalog.json                                  index of every model
 
 | Folder | Chips | Runtime |
 |---|---|---|
-| `t31-jzdl/` | T31 (e.g. Wyze Cam v3) | JZDL, `libjzdl.m.so`, on the CPU |
-| `t41-venus/` | T41 (e.g. Wyze Cam v4) | venus, `libvenus.so`, on the NNA |
+| `t31-jzdl/` | T31 (e.g. Wyze Cam v3) | JZDL, `libjzdl.m.so` or `ojzdl`, on the CPU |
+| `t41-venus/` | T41 (e.g. Wyze Cam v4) | venus, `libvenus.so` or `onna`, on the NNA |
+| `ogx/` | T41 & T31 (universal 8-bit) | OGX (`tools/ogx/`), e.g. YOLOv9-t (SiLU / DFL) |
 
 New chip/runtime pairs get their own folder (`t23-jzdl/`, `t40-venus/`, ...).
 
@@ -55,5 +56,5 @@ Naming:
 Card `status`: `default` (what a camera should load), `candidate` (verified, not yet run live),
 `experimental`, `deprecated`.
 
-Model files (`.bin`, `.onnx`, `.mgk`, `.pt`) must not be committed here; `.gitignore` and
+Model files (`.bin`, `.ogx`, `.onnx`, `.mgk`, `.pt`) must not be committed here; `.gitignore` and
 `scripts/check-public-safe.sh` refuse them.

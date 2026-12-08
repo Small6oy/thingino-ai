@@ -24,6 +24,7 @@ preprocess = stretch
 | `num_classes`, `class_names` | the model's classes, in output order |
 | `class_thresholds` | suggested per-class score thresholds in % (person and vehicle 40, others 30, from the live tests) |
 | `anchors_<stride>` | (w, h) x 3 in model-input pixels, one line per head stride (persondet-type: 16 and 32; YOLO-type: 8, 16 and 32). A venus `.bin` carries no anchors, so they must come from here |
+| `decode`, `reg_max`, `strides` | for anchor-free DFL models (`--arch yolov9t`): `decode = dfl`, `reg_max = 16`, `strides = 8,16,32` (replaces `anchors_<stride>`) |
 | `input` | the model's input size, W x H |
 | `preprocess` | how a frame becomes the input: `stretch` (the 16:9 frame resized to the input, as in training) |
 

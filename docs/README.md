@@ -14,7 +14,7 @@ Design and roadmap for Thingino on-camera AI detection.
 - [pretrained.md](pretrained.md) — open pretrained starting checkpoints and evaluations.
 - [model-types.md](model-types.md) — supported architectures and graph layouts.
 - [model-conf.md](model-conf.md) — model config / sidecar format.
-- [distillation.md](distillation.md) — training the camera model from a bigger teacher (YOLOX-S/M/L) or from its own float net; GPU guidance.
+- [distillation.md](distillation.md) — training the camera model from a bigger teacher (YOLOX-S/M/L, YOLOv9-S/M/C) or from its own float net; GPU guidance.
 - [aqara-g100-detections.md](aqara-g100-detections.md) — the G100 detection/event catalog (the commercial reference we borrow from).
 
 Household/LAN operational detail (camera addresses, build host) is kept in private notes, not here.

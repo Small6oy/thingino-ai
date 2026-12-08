@@ -109,7 +109,10 @@ Options: `--epochs N`, `--bs N`, `--lr X`, `--workers N` (data-loading processes
 `--device cuda|xpu|mps|cpu`, `--jobs N` (parallel downloads), `--name NAME` (separate run),
 `--work DIR` (put the ~5.5 GB dataset elsewhere), `--calib DIR` (T41 calibration frames from
 your camera), `--coco-root DIR` (local COCO 2017 store, or set `COCO_ROOT`; otherwise images
-are fetched per URL), `--t41-convert` (try the converter on a non-x86-64 machine). Defaults on CUDA and
+are fetched per URL), `--t41-convert` (try the converter on a non-x86-64 machine), `--ogx-act pwl|lut` (SiLU
+activation mode for `yolov9t` OGX export; default `pwl`), `--ogx-eval N` (number of
+val frames for host int8 OGX AP50 evaluation when `--arch yolov9t`; default `600`,
+`0` to skip), `--no-ema` (disable `ModelEMA` for `yolov9t`). Defaults on CUDA and
 XPU: batch 64, lr 1e-3. `--bs 16 --lr 5e-4` reproduces the original Mac run. On an Arc Pro B70
 the full build is CPU-bound on image decode, so raise `--workers` before changing the batch size.
 
@@ -144,11 +147,13 @@ persondet's file to write the `.bin`: the graph is built from the network defini
 `--arch yolon` uses `qat/graphnet.py`, a trainable twin of any JZDL graph. It is bit-exact against
 the integer reference, and Ingenic's own libjzdl runs its exports bit-identically.
 
-For **publishable Apache-2.0 models** (no Ingenic weights), use `--arch yoloxn` (YOLOX-Nano) or
-`--arch mnv4n` (MobileNetV4-small-0.5 + YOLOX-Nano neck/heads) — see
-[docs/pretrained.md](../docs/pretrained.md) and `scripts/train-open-3class.sh`. For knowledge
-distillation from a larger YOLOX teacher (`--distill yolox_s|yolox_m|float`), see
-[docs/distillation.md](../docs/distillation.md).
+For **publishable open models** (no Ingenic weights), use `--arch yoloxn` (YOLOX-Nano, Apache-2.0),
+`--arch yoloxt` (YOLOX-Tiny, Apache-2.0), `--arch mnv4n` (MobileNetV4-small-0.5 + YOLOX-Nano neck/heads,
+Apache-2.0), or `--arch yolov9t` (YOLOv9-T, MIT, float ONNX -> `.ogx` via `tools/onnx2ogx/convert.py`
+instead of JZDL/magik QAT) — see [docs/pretrained.md](../docs/pretrained.md) and
+`scripts/train-open-3class.sh`. For knowledge distillation from a larger YOLOX teacher
+(`--distill yolox_s|yolox_m|float`, anchor architectures) or YOLOv9 teacher
+(`--distill yolov9_s|yolov9_m|yolov9_c` for `yolov9t`), see [docs/distillation.md](../docs/distillation.md).
 
 ## When it finishes
 
@@ -163,6 +168,11 @@ It prints the folder with the results, `out/full/`:
 | `log.txt` | the training log |
 | `checkpoint.pt` | the trained PyTorch weights (best epoch). Both exports are made from it, so with it we can re-export later (e.g. the T41 model if your machine couldn't convert) |
 | `t41/` | converter input (`magik_t41.cfg`, `calib/`), `convert.log`, and `model_t41_quant.mgk` (the int8 model for Ingenic's PC executor) |
+
+When running `--arch yolov9t`, `out/full/` produces `model.onnx` (float export),
+`model.ogx` (quantized OGX model via `tools/onnx2ogx/convert.py`), `model.conf`
+(`decode = dfl`), `report.json`, `log.txt`, `checkpoint.pt`, and `ogx/`
+(calibration/eval frames in `calib/` and `eval/`, plus `scales.json`).
 
 Send `model_t31.bin`, `model_t41.onnx`, `model_t41.bin` (if present), `report.json`, `log.txt` and
 `checkpoint.pt` back to the person who asked you to run this (about 9 MB).
@@ -194,6 +204,7 @@ persondet weights.
 | `qat/train.py` | data loading, YOLO loss, AP50 evaluation, the training loop |
 | `qat/export.py` | T31 export: trained model → JZDL `.bin` |
 | `qat/export_t41.py` | T41 export: trained model → float ONNX for Ingenic's converter |
+| `qat/yolov9.py` | YOLOv9-T (`--arch yolov9t`): float model, DFL/TAL loss, and OGX-ready ONNX export |
 | `t41/Dockerfile` | the converter image (downloads Ingenic's converter and PC executor from the public magik-toolkit mirror, md5-pinned) |
 | `t41/mgkrun.cc` | batch runner on Ingenic's PC executor: int8 simulation of the converted model |
 | `qat/init_persondet.py` | starting weights from persondet, with the heads widened from 1 class to the manifest's classes |
