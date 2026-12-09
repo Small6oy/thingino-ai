@@ -4,8 +4,11 @@
 
   yolov9_loss target packing: yolov9._pack_targets vs the per-image loop it replaced, on random batches with
   empty images, many boxes per image and rows the loss filters out; packed tensors and the loss must be equal.
+  ModelEMA: the foreach update vs the per-tensor loop it replaced, over training steps of yolov9t, with a
+  channels_last conversion of the net halfway (its tensors move: the EMA must follow); all tensors must be equal.
 """
 import argparse
+import math
 import os
 import sys
 
@@ -79,12 +82,50 @@ def check_loss(dev, trials=20):
     return bad == 0, '%d batches of 16/64 images, 0-40 boxes each' % trials
 
 
+class ModelEMALoop(T.ModelEMA):
+    """ModelEMA.update as it was before the foreach version."""
+
+    @torch.no_grad()
+    def update(self, model):
+        self.updates += 1
+        d = self.decay * (1.0 - math.exp(-self.updates / self.tau))
+        msd = model.state_dict()
+        for k, v in self.ema.state_dict().items():
+            src = msd[k].detach()
+            if v.dtype.is_floating_point:
+                v.mul_(d).add_(src, alpha=1.0 - d)
+            else:
+                v.copy_(src)
+
+
+def flat(o):
+    return [o] if torch.is_tensor(o) else [z for v in o for z in flat(v)]
+
+
+def check_ema(dev, steps=12):
+    torch.manual_seed(0)
+    net = yolov9.scratch_float(T.CLASSES, T.H, T.W).to(dev).train()
+    new, old = T.ModelEMA(net), ModelEMALoop(net)
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-3)
+    for k in range(steps):
+        if k == steps // 2:
+            net.to(memory_format=torch.channels_last)    # moves the conv weights' storage
+        loss = sum(o.float().square().mean() for o in flat(net(torch.rand((2, 3, 128, 160), device=dev))))
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        new.update(net)
+        old.update(net)
+    a, b = new.ema.state_dict(), old.ema.state_dict()
+    return all(torch.equal(a[k], b[k]) for k in a), '%d updates, %d tensors' % (steps, len(a))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     dev = torch.device(ap.parse_args().device)
     ok = True
-    for name, fn in (('yolov9_loss target packing', check_loss),):
+    for name, fn in (('yolov9_loss target packing', check_loss), ('ModelEMA foreach update', check_ema)):
         good, info = fn(dev)
         ok &= good
         print('%-32s %s  (%s, %s)' % (name, 'OK' if good else 'FAIL', info, dev), flush=True)

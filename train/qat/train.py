@@ -448,7 +448,11 @@ def teacher_outs_raw(teacher, x, amp_bf16=False, channels_last=False):
 
 
 class ModelEMA:
-    """Exponential moving average of model weights/buffers with warmup ramp."""
+    """Exponential moving average of model weights/buffers with warmup ramp.
+
+    update() runs v = v * d + src * (1 - d) on every floating tensor and copies the others, as a few
+    foreach ops over tensor lists built on the first update, instead of two kernels and a state_dict() walk
+    per tensor each step (the step is CPU-bound). Same arithmetic, so bit-identical to the per-tensor loop."""
 
     def __init__(self, net, decay=0.9999, tau=2000.0):
         self.ema = copy.deepcopy(net).eval()
@@ -457,18 +461,30 @@ class ModelEMA:
         self.updates = 0
         self.decay = decay
         self.tau = tau
+        self._lists = None
+
+    def _bind(self, model):
+        msd = model.state_dict()
+        f_e, f_s, o_e, o_s = [], [], [], []
+        for k, v in self.ema.state_dict().items():
+            (f_e if v.dtype.is_floating_point else o_e).append(v)
+            (f_s if v.dtype.is_floating_point else o_s).append(msd[k].detach())
+        params = list(model.parameters()) + list(self.ema.parameters())
+        self._lists = (model, params, [p.data_ptr() for p in params], f_e, f_s, o_e, o_s)
 
     @torch.no_grad()
     def update(self, model):
         self.updates += 1
         d = self.decay * (1.0 - math.exp(-self.updates / self.tau))
-        msd = model.state_dict()
-        for k, v in self.ema.state_dict().items():
-            src = msd[k].detach()
-            if v.dtype.is_floating_point:
-                v.mul_(d).add_(src, alpha=1.0 - d)
-            else:
-                v.copy_(src)
+        # the lists hold the tensors of the first update; a .to() of either net moves its storage: rebind then
+        L = self._lists
+        if L is None or L[0] is not model or [p.data_ptr() for p in L[1]] != L[2]:
+            self._bind(model)
+        _, _, _, f_e, f_s, o_e, o_s = self._lists
+        torch._foreach_mul_(f_e, d)
+        torch._foreach_add_(f_e, f_s, alpha=1.0 - d)
+        if o_e:
+            torch._foreach_copy_(o_e, o_s)
 
 
 def prepare_teacher(teacher, dev, channels_last=False):
