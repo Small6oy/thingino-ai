@@ -48,7 +48,7 @@ Options:
                       YOLOX-Nano neck/heads) or scratch. yolov9t: yolov9 (default: MIT v9-t COCO weights)
                       or scratch. scratch, yolox, mnv4 and yolov9 use no Ingenic weights, so the models
                       can be shared. Default run name: full[-INIT][-ARCH].
-    --ogx-act M       activation table for OGX conversion (yolov9t): pwl (default) or lut
+    --ogx-act M       activation table for OGX conversion (yolov9t): lut (default; exact SiLU LUTs, 7.4 MB) or pwl (2.2 MB but loses 20-30 AP50)
     --ogx-eval N      validation frames for the OGX int8 evaluation check (default 600, 0 = skip)
     --min-box PX      leave boxes smaller than PX (sqrt(w*h) at 416x320) out of the loss (default 12, 0 = off)
     --float-epochs N  float stage epochs (default 120 with --init scratch, 80 with --init yolox / mnv4;
@@ -891,7 +891,7 @@ def export_ogx_stage(a, net, onnx_path, data_root, out, dev, limit):
     for i, f in enumerate(ev_frames):
         Image.fromarray(f).save(os.path.join(eval_dir, '%04d.jpg' % i), quality=95)
 
-    ogx_act = arg(a, '--ogx-act', 'pwl').lower()
+    ogx_act = arg(a, '--ogx-act', 'lut').lower()
     ogx_out = os.path.join(out, 'model.ogx')
     scales_path = os.path.join(ogx_dir, 'scales.json')
     conv_py = os.path.join(HERE, '..', 'tools', 'onnx2ogx', 'convert.py')
@@ -967,7 +967,7 @@ def main(a):
     if init not in ARCHS[arch]:
         raise SystemExit('--arch %s takes --init %s' % (arch, ' or '.join(ARCHS[arch])))
     ogx_only = is_ogx_arch(arch)
-    ogx_act = arg(a, '--ogx-act', 'pwl').lower()
+    ogx_act = arg(a, '--ogx-act', 'lut').lower()
     if ogx_act not in ('pwl', 'lut'):
         raise SystemExit('--ogx-act must be pwl or lut, not %r' % ogx_act)
     ogx_eval = arg(a, '--ogx-eval', 600)

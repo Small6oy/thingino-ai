@@ -110,7 +110,7 @@ Options: `--epochs N`, `--bs N`, `--lr X`, `--workers N` (data-loading processes
 `--work DIR` (put the ~5.5 GB dataset elsewhere), `--calib DIR` (T41 calibration frames from
 your camera), `--coco-root DIR` (local COCO 2017 store, or set `COCO_ROOT`; otherwise images
 are fetched per URL), `--t41-convert` (try the converter on a non-x86-64 machine), `--ogx-act pwl|lut` (SiLU
-activation mode for `yolov9t` OGX export; default `pwl`), `--ogx-eval N` (number of
+activation mode for `yolov9t` OGX export; default `lut`: on the first trained model `lut` lost 8-14 AP50 points against float on the same 600 frames at 7.4 MB, while `pwl` (2.2 MB) failed the converter's `--strict` bound and lost 20-30), `--ogx-eval N` (number of
 val frames for host int8 OGX AP50 evaluation when `--arch yolov9t`; default `600`,
 `0` to skip), `--no-ema` (disable `ModelEMA` for `yolov9t`). Defaults on CUDA and
 XPU: batch 64, lr 1e-3. `--bs 16 --lr 5e-4` reproduces the original Mac run. On an Arc Pro B70
