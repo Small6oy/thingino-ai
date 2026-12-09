@@ -75,7 +75,7 @@ libjzdl's code was only scanned to see which instructions it uses (`tools/ojzdl/
 
 | Layer | Scheme |
 |---|---|
-| 1×1 (53, 74) | 4 pixels × 16 outputs per block. Each weight block is loaded once per input pair; `REPI.h` broadcasts each pixel's input pair; 8 `DADDS.h` per pair. Requant: `ADD`, `MULQ.h`, `SRAR.h`, clamp, `SHUFV` narrow, store. |
+| 1×1 (53, 74) | 4 pixels × 32 outputs per block (two 16-output groups; a last group of 16 uses 4 × 16). Each weight block is loaded once per input pair; `REPI.h` broadcasts each pixel's input pair to 16 `DADDS.h`. When the input is over 16 KB, the weights are under 32 KB and co > 32, the pixels go in ~4 KB L1 chunks, and every output group sweeps a chunk before the next. Requant: `ADD`, `MULQ.h`, `SRAR.h`, clamp, `SHUFV` narrow, store. |
 | 1×1 + pool (74) | Fused: convolve two input rows into a small scratch buffer, then `MAXS.b` pools them into one output row. |
 | Depthwise (73) | 3-row L1 ring buffer (`ojzdl_dw_row_mxu2`); the 10 weight vectors stay in registers per 16 channels. Per pixel: 9 tap loads, `SHUFV` interleaves the tap pairs, then `DOTPS`/`DADDS` and the same requant. |
 | First conv (46) | 3-row L1 ring buffer (`ojzdl_first_mxu2`). Each kernel row is 9 contiguous HWC bytes, so it is the 1×1 scheme with rows as inputs. The Q31 requant is vectorised too: `DOTPS.w` widens even and odd outputs to words, then `ADD`, `MULQ.w`, `SRAR.w`, clamp, and `SHUFV` + `ORV` narrow. |
@@ -157,6 +157,42 @@ QEMU numbers are not a guide to the camera: QEMU emulates MXU2 with helper calls
 - Backported L1 tiling into `ojzdl.c`: 3-row L1 ring buffers for `conv_first` (`ojzdl_first_mxu2`) and `conv_dw` (`ojzdl_dw_row_mxu2`), plus 32-pixel head strip tiling.
 - **Verified on Wyze Cam v3** (`yoloxn-v1_t31.bin`, `rvd` stopped): `mxu2test.mips` PASS (0 failures), `headtest.mips` PASS (541 cases, 0 mismatches; `head_scale` 0.504 ms vs 1.381 ms scalar), `ojzdlrun.mips` SIMD bit-identical to `OJZDL_SIMD=0`, **93.8 ms min / 94.7 ms avg** over 20 runs (down from 101.3 / 102.8 ms), scratch **10,368 B**, peak RSS (`VmHWM`) **2,528 kB**.
 
+## 1×1: 4 × 32 blocks and L1 pixel chunks (2026-12-09)
+
+The old 1×1 step already issued back to back: 8 independent accumulators cover `DADDS.h`'s ~6-cycle latency. The time went elsewhere:
+- one `REPI.h` for every 2 `DADDS.h`;
+- the whole input re-read from L2/DRAM once per 16 outputs.
+
+`ojzdl_pw_mxu2` (same API, preconditions and results) now runs:
+- **4 pixels × 32 outputs per block** (`pw32_block`):
+  - accumulators v0..v15; each `REPI.h` feeds 4 `DADDS.h`, and the input is read once per 32 outputs;
+  - the bias, mult and shift of the 32 outputs are reloaded per block into v16..v27;
+  - a layer with co % 32 == 16 runs its last group on the old 4 × 16 block (`pw16_block`).
+- **L1 pixel chunks** when the input is over 16 KB, the weights are under 32 KB and co > 32 (more than one pass over the input): every output group sweeps a ~4 KB chunk of the input before the next chunk.
+  - A smaller input already stays in L1; chunks there measured within ±5%.
+  - Bigger weights keep the group-outer order. Re-reading 32–64 KB of weights per chunk lost: 13×10, 256 → 256 went 0.95 → 1.09 ms.
+
+**Exactness:**
+- `gate.sh` PASS, 72/72: yoloxn3-v1, yoloxn-v1, Ingenic persondet and yolov5 × 6 frames. Each frame: libjzdl (QEMU) == ojzdl mips (QEMU) == ojzdl native == `jzdl_ref.py`.
+- `pwtest` against the C arithmetic: 2744 cases, under QEMU and on the camera.
+- On the camera, the old binary == the new one == `OJZDL_SIMD=0` for the 4 models, on a camera frame and a noise frame.
+
+**Speed.** Measured on a T31N (Xiaomi MJSXJ03HL, 1008 MHz) with `S31raptor` stopped, not on the v3. The table gives fastest-of-20 forwards (input + run), with old and new binaries interleaved over 4 rounds (per-round minima within 0.4 ms). 1×1 is the `-t` sum of types 53 and 74. libjzdl 5.4.0 (`jzdlbench`) ran in the same session:
+
+| model | 1×1 layers | forward | libjzdl |
+|---|---|---|---|
+| Ingenic persondet (fused 1×1 + pool, co up to 512) | 45.2 → 38.4 ms | 64.1 → **57.2 ms** | 68.6 ms |
+| Ingenic yolov5, v4 (co 48/96/192: the 16-output tail) | 84.3 → 63.8 ms | 116.2 → **95.6 ms** | 134.5 ms |
+| yoloxn-v1 | 61.4 → 49.0 ms | 93.8 → **81.3 ms** | 106.7 ms |
+| yoloxn3-v1 | 61.9 → 49.0 ms | 88.2 → **75.6 ms** | 104.2 ms |
+
+**Shape sweep** (the previous `ojzdl_mxu2.c`, symbols renamed, linked beside the new one; outputs byte-compared, times interleaved, on the camera):
+- **Coverage:** ci and co each in {16, 32, 48, 64, 96, 128, 192, 256, 384, 512}, npx in {104, 520, 2080}. That's 300 shapes, 0 mismatches.
+- **Speed:** new/old median 0.78, range 0.42–1.00. No shape is slower. co = 16 keeps the old block (0.93–1.00).
+- **Chunks:** on the 106 shapes that take them, the time is a median 0.93 of the same kernel without chunks, worst 1.02. For example, 2080 px, 32 → 512 runs at 0.44 of the old time with chunks and 0.59 without.
+
+**Still slow.** The ci = 16 layers at 104×80 stay at ~3.5–3.9 GMAC/s: with one 16-byte chunk per block, zeroing and requant dominate.
+
 ## Next
 
 - **8-bit kernels.** Wyze Cam v3, 2026-11-25, forward only, fastest of 5–10, raptor running (rvd with JZDL detection, so both runtimes share the CPU with it):
@@ -173,5 +209,7 @@ QEMU numbers are not a guide to the camera: QEMU emulates MXU2 with helper calls
   Type 52 runs `ojzdl_head4_mxu2`: exact int32 sums, as long as no DOTPS.h pair sum leaves int16. With 8-bit data that only happens when both weights of a pair are −128; those output channels (36 pairs in ft8fix) are listed at load and redone in C. Left, by profile: 65 depthwise in C (521 ms), the 8-bit first conv in C (363 ms; its weights break the int16 bound of `ojzdl_first_mxu2`), 52 itself (600 ms, the int32 requant is C). An int32 depthwise kernel and an im2col first conv on the head kernels would close most of the gap.
 
 - **Upstream:** propose the raptor-hal backend and a Buildroot option to choose it.
-- **yolov5 speed:** about 13 ms behind libjzdl. Its many narrow 1×1 layers and the add (still C) are the candidates.
-- **Speed:** the 1×1 layers are 45 of the ~67 ms. Try 8-pixel blocks and row tiling for L1.
+- **yolov5 speed:** about 13 ms behind libjzdl. Its many narrow 1×1 layers and the add (still C) are the candidates. On a T31N with raptor stopped (2026-12-09), ojzdl was already ahead before the 4 × 32 1×1 blocks: libjzdl 134.5, ojzdl 116.2 → 95.6 ms. The gap above was measured on the v3 with rvd running and hasn't been re-measured there.
+- **Speed:** after the 4 × 32 1×1 blocks, yoloxn3's 1×1 layers are 49 of ~75 ms (T31N, raptor stopped, `-t` sum).
+  - Depthwise (9–11 ms in these models) runs one pixel per `asm` block, so its 5-deep `DADDS.h` chain and the requant chain are serial. Interleaving two pixels is the next candidate.
+  - The ci = 16 1×1 layers could start their accumulators with the first step instead of zeroing them. That needs `DOTPS.h`'s wrap at (−128·−128)·2 checked first.

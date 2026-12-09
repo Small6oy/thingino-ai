@@ -136,6 +136,11 @@ int main(void)
 			w.u[i] = sel & 0x80 ? 0 : (k & 1) ? s.u[k >> 1] : t.u[k >> 1];
 		}
 		check("SHUFV", &d, &w, it);
+		/* destination = a source (pw32_block narrows in place): copied out with ORV */
+		d = d0; RUN3(SHUFV(3, 2, 3, 4) ORV(1, 3, 3), &d, &s, &t, &r);
+		check("SHUFV vd=vt", &d, &w, it);
+		d = d0; RUN3(SHUFV(2, 2, 3, 4) ORV(1, 2, 2), &d, &s, &t, &r);
+		check("SHUFV vd=vs", &d, &w, it);
 		memcpy(&r, ilv, 16);
 		d = d0; RUN3(SHUFV(1, 2, 3, 4), &d, &s, &t, &r); /* t = lo halfwords, s = hi */
 		for (i = 0; i < 8; i++) {

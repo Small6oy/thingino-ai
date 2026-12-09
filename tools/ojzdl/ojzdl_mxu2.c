@@ -1,7 +1,7 @@
 /* ojzdl MXU2 kernels (T31). Same results as the C path in ojzdl.c, bit for bit;
  * the gate (gate.sh, and the v3 run) is what proves it.
  *
- * Register map, 1x1 conv (vector registers by number):
+ * Register map, 1x1 conv, 4 x 16 block (pw16_block; the 4 x 32 map is above PW32_STEP):
  *   v0..v7   accumulators, pixel p: v(2p) = outputs 0..7, v(2p+1) = outputs 8..15
  *   v8, v9   weight block halves (16 outputs x 2 inputs = 32 bytes)
  *   v10..v13 16 input bytes (8 pairs) of pixels 0..3
@@ -43,26 +43,36 @@ typedef struct {
 	OP(6, 8, 17, DF_H) OP(7, 9, 17, DF_H)
 #define PW_STEP(k) PW_STEP_OP(k, DADDS)
 
-/* requant accumulators (lo, hi) of one pixel and store 16 bytes at GPR base */
+/* requant accumulators (lo, hi) of one pixel with bias (bl, bh), mult (ml, mh), shift (sl, sh),
+ * zero z, 2^(bits-1) o, 2^(bits-1) - 1 m and narrowing selector n; narrow into tmp and store
+ * 16 bytes at GPR base + off */
+#define REQ_OUT_R(lo, hi, bl, bh, ml, mh, sl, sh, z, o, m, n, tmp, base, off) \
+	ADD(lo, lo, bl, DF_H) ADD(hi, hi, bh, DF_H)                  \
+	MULQ_H(lo, lo, ml) MULQ_H(hi, hi, mh)                        \
+	SRAR(lo, lo, sl, DF_H) SRAR(hi, hi, sh, DF_H)                \
+	MAXS(lo, lo, z, DF_H) MAXS(hi, hi, z, DF_H)                  \
+	SUB(lo, lo, o, DF_H) SUB(hi, hi, o, DF_H)                    \
+	MINS(lo, lo, m, DF_H) MINS(hi, hi, m, DF_H)                  \
+	SHUFV(tmp, hi, lo, n) SU1Q(tmp, off, base)
+/* 16 outputs: v18..v23 from load_requant, v24..v27 from load_out_consts */
+#define REQ_OUT(lo, hi, tmp, base) REQ_OUT_R(lo, hi, 18, 19, 20, 21, 22, 23, 26, 24, 27, 25, tmp, base, 0)
 #define PW_OUT(lo, hi, base) REQ_OUT(lo, hi, 14, base)
-#define REQ_OUT(lo, hi, tmp, base)                                   \
-	ADD(lo, lo, 18, DF_H) ADD(hi, hi, 19, DF_H)                  \
-	MULQ_H(lo, lo, 20) MULQ_H(hi, hi, 21)                        \
-	SRAR(lo, lo, 22, DF_H) SRAR(hi, hi, 23, DF_H)                \
-	MAXS(lo, lo, 26, DF_H) MAXS(hi, hi, 26, DF_H)                \
-	SUB(lo, lo, 24, DF_H) SUB(hi, hi, 24, DF_H)                  \
-	MINS(lo, lo, 27, DF_H) MINS(hi, hi, 27, DF_H)                \
-	SHUFV(tmp, hi, lo, 25) SU1Q(tmp, 0, base)
+
+/* off = 2^(bits-1), hi = 2^(bits-1) - 1 in every int16 lane */
+static inline void out_lanes(int bits, h8 *off, h8 *hi)
+{
+	int k;
+	for (k = 0; k < 8; k++) {
+		off->v[k] = (int16_t)(1 << (bits - 1));
+		hi->v[k] = (int16_t)((1 << (bits - 1)) - 1);
+	}
+}
 
 /* v24 = 2^(bits-1), v27 = 2^(bits-1) - 1, v25 = narrowing selector, v26 = 0 */
 static void load_out_consts(int bits)
 {
 	h8 off, hi;
-	int k;
-	for (k = 0; k < 8; k++) {
-		off.v[k] = (int16_t)(1 << (bits - 1));
-		hi.v[k] = (int16_t)((1 << (bits - 1)) - 1);
-	}
+	out_lanes(bits, &off, &hi);
 	{
 		register const void *p0 __asm__("$8") = &off;
 		register const void *p1 __asm__("$9") = &hi;
@@ -84,41 +94,149 @@ static void load_requant(const uint8_t *bias, const uint8_t *mult, const uint8_t
 	                 : : "r"(pb), "r"(pm), "r"(ps) : "memory");
 }
 
+/* one block of 4 pixels x 16 outputs (group og); expects load_out_consts and load_requant(og) */
+static inline void pw16_block(const int8_t *xb, int ci, const int8_t *wg, int co, int8_t *d0)
+{
+	int c0;
+	__asm__ volatile(LI(0, 0, DF_H) LI(1, 0, DF_H) LI(2, 0, DF_H) LI(3, 0, DF_H)
+	                 LI(4, 0, DF_H) LI(5, 0, DF_H) LI(6, 0, DF_H) LI(7, 0, DF_H) ::: "memory");
+	for (c0 = 0; c0 < ci; c0 += 16) {
+		register const int8_t *i0 __asm__("$8") = xb + c0;
+		register const int8_t *i1 __asm__("$9") = xb + ci + c0;
+		register const int8_t *i2 __asm__("$10") = xb + 2 * ci + c0;
+		register const int8_t *i3 __asm__("$11") = xb + 3 * ci + c0;
+		register const int8_t *pw __asm__("$12") = wg + (size_t)c0 * 16;
+		__asm__ volatile(LU1Q(10, 0, GP0) LU1Q(11, 0, GP1) LU1Q(12, 0, GP2) LU1Q(13, 0, GP3)
+		                 PW_STEP(0) PW_STEP(1) PW_STEP(2) PW_STEP(3)
+		                 PW_STEP(4) PW_STEP(5) PW_STEP(6) PW_STEP(7)
+		                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw) : "memory");
+	}
+	{
+		register int8_t *o0 __asm__("$8") = d0;
+		register int8_t *o1 __asm__("$9") = d0 + co;
+		register int8_t *o2 __asm__("$10") = d0 + 2 * co;
+		register int8_t *o3 __asm__("$11") = d0 + 3 * co;
+		__asm__ volatile(PW_OUT(0, 1, GP0) PW_OUT(2, 3, GP1)
+		                 PW_OUT(4, 5, GP2) PW_OUT(6, 7, GP3)
+		                 : : "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
+	}
+}
+
+/* 1x1, 4 pixels x 32 outputs (groups og and og + 1). Each broadcast input pair feeds 4
+ * DADDS.h instead of 2, and the input is read co/32 times instead of co/16:
+ *   v0..v15  accumulators, pixel p: v(4p)..v(4p+3) = outputs 0..7, 8..15, 16..23, 24..31
+ *   v16..v19 weight block halves of og (v16, v17) and og + 1 (v18, v19)
+ *   v20..v23 16 input bytes of pixels 0..3      v24..v27 broadcast input pair per pixel
+ * Requant: v16..v27 are reloaded with bias, mult, shift of the 32 outputs (lo/hi of og,
+ * lo/hi of og + 1 each), v28 narrowing selector, v29 zero, v30 2^(bits-1),
+ * v31 2^(bits-1) - 1 (pw32_consts). Same operations per output as PW_OUT. */
+#define PW32_STEP(k)                                                                       \
+	LU1Q(16, (k) * 32, GP4) LU1Q(17, (k) * 32 + 16, GP4)                               \
+	LU1Q(18, (k) * 32, GP5) LU1Q(19, (k) * 32 + 16, GP5)                               \
+	REPI(24, 20, k, DF_H) REPI(25, 21, k, DF_H)                                        \
+	REPI(26, 22, k, DF_H) REPI(27, 23, k, DF_H)                                        \
+	DADDS(0, 16, 24, DF_H) DADDS(1, 17, 24, DF_H) DADDS(2, 18, 24, DF_H) DADDS(3, 19, 24, DF_H)     \
+	DADDS(4, 16, 25, DF_H) DADDS(5, 17, 25, DF_H) DADDS(6, 18, 25, DF_H) DADDS(7, 19, 25, DF_H)     \
+	DADDS(8, 16, 26, DF_H) DADDS(9, 17, 26, DF_H) DADDS(10, 18, 26, DF_H) DADDS(11, 19, 26, DF_H)   \
+	DADDS(12, 16, 27, DF_H) DADDS(13, 17, 27, DF_H) DADDS(14, 18, 27, DF_H) DADDS(15, 19, 27, DF_H)
+/* pixel p: outputs 0..15 (bias v16, v17; mult v20, v21; shift v24, v25) at base + 0, outputs
+ * 16..31 (v18, v19; v22, v23; v26, v27) at base + 16, narrowed in place (SHUFV reads both
+ * sources before it writes) */
+#define PW32_OUT(p, base)                                                                       \
+	REQ_OUT_R(4 * (p), 4 * (p) + 1, 16, 17, 20, 21, 24, 25, 29, 30, 31, 28, 4 * (p), base, 0) \
+	REQ_OUT_R(4 * (p) + 2, 4 * (p) + 3, 18, 19, 22, 23, 26, 27, 29, 30, 31, 28, 4 * (p) + 2, base, 16)
+
+/* v28 = narrowing selector, v29 = 0, v30 = 2^(bits-1), v31 = 2^(bits-1) - 1 */
+static void pw32_consts(int bits)
+{
+	h8 off, hi;
+	out_lanes(bits, &off, &hi);
+	{
+		register const void *p0 __asm__("$8") = &off;
+		register const void *p1 __asm__("$9") = &hi;
+		register const void *p2 __asm__("$10") = narrow_sel;
+		__asm__ volatile(LU1Q(30, 0, GP0) LU1Q(31, 0, GP1) LU1Q(28, 0, GP2) LI(29, 0, DF_H)
+		                 : : "r"(p0), "r"(p1), "r"(p2), "m"(off), "m"(hi) : "memory");
+	}
+}
+
+/* one block of 4 pixels x 32 outputs; wg = group og's weights, wg + gstride = og + 1's;
+ * qb, qm, qs = bias, mult, shift (int16) from og's first output, 32 outputs each */
+static inline void pw32_block(const int8_t *xb, int ci, const int8_t *wg, size_t gstride,
+                              const uint8_t *qb, const uint8_t *qm, const uint8_t *qs, int co, int8_t *d0)
+{
+	int c0;
+	__asm__ volatile(LI(0, 0, DF_H) LI(1, 0, DF_H) LI(2, 0, DF_H) LI(3, 0, DF_H)
+	                 LI(4, 0, DF_H) LI(5, 0, DF_H) LI(6, 0, DF_H) LI(7, 0, DF_H)
+	                 LI(8, 0, DF_H) LI(9, 0, DF_H) LI(10, 0, DF_H) LI(11, 0, DF_H)
+	                 LI(12, 0, DF_H) LI(13, 0, DF_H) LI(14, 0, DF_H) LI(15, 0, DF_H) ::: "memory");
+	for (c0 = 0; c0 < ci; c0 += 16) {
+		register const int8_t *i0 __asm__("$8") = xb + c0;
+		register const int8_t *i1 __asm__("$9") = xb + ci + c0;
+		register const int8_t *i2 __asm__("$10") = xb + 2 * ci + c0;
+		register const int8_t *i3 __asm__("$11") = xb + 3 * ci + c0;
+		register const int8_t *pw0 __asm__("$12") = wg + (size_t)c0 * 16;
+		register const int8_t *pw1 __asm__("$13") = pw0 + gstride;
+		__asm__ volatile(LU1Q(20, 0, GP0) LU1Q(21, 0, GP1) LU1Q(22, 0, GP2) LU1Q(23, 0, GP3)
+		                 PW32_STEP(0) PW32_STEP(1) PW32_STEP(2) PW32_STEP(3)
+		                 PW32_STEP(4) PW32_STEP(5) PW32_STEP(6) PW32_STEP(7)
+		                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw0), "r"(pw1) : "memory");
+	}
+	{
+		register const uint8_t *pb __asm__("$8") = qb;
+		register const uint8_t *pm __asm__("$9") = qm;
+		register const uint8_t *ps __asm__("$10") = qs;
+		register int8_t *o0 __asm__("$11") = d0;
+		register int8_t *o1 __asm__("$12") = d0 + co;
+		register int8_t *o2 __asm__("$13") = d0 + 2 * co;
+		register int8_t *o3 __asm__("$14") = d0 + 3 * co;
+		__asm__ volatile(LU1Q(16, 0, GP0) LU1Q(17, 16, GP0) LU1Q(18, 32, GP0) LU1Q(19, 48, GP0)
+		                 LU1Q(20, 0, GP1) LU1Q(21, 16, GP1) LU1Q(22, 32, GP1) LU1Q(23, 48, GP1)
+		                 LU1Q(24, 0, GP2) LU1Q(25, 16, GP2) LU1Q(26, 32, GP2) LU1Q(27, 48, GP2)
+		                 PW32_OUT(0, GP3) PW32_OUT(1, GP4) PW32_OUT(2, GP5) PW32_OUT(3, GP6)
+		                 : : "r"(pb), "r"(pm), "r"(ps), "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
+	}
+}
+
+/* Loop order. When the input is bigger than PW_L1_INPUT, the weights are small
+ * (ci * co < PW_L1_WEIGHTS) and there is more than one pass over the input, the pixels go in
+ * chunks of about PW_CHUNK input bytes and every output group sweeps a chunk while it is in
+ * L1, so the input comes from memory once instead of once per group. A smaller input already
+ * stays in the T31's 32 KB L1 (chunks measured within +-5% there). Larger weights keep the
+ * group-outer order: re-reading 32-64 KB of weights per chunk cost more than it saved
+ * (yoloxn3's 13x10 layers on a T31N). */
+#define PW_L1_INPUT 16384
+#define PW_L1_WEIGHTS 32768
+#define PW_CHUNK 4096
+
 size_t ojzdl_pw_mxu2(const int8_t *x, size_t npx, int ci, const int8_t *wp, int co,
                      const uint8_t *bias, const uint8_t *mult, const uint8_t *shift,
                      int bits, int8_t *dst)
 {
-	size_t nblk = npx / 4, b;
-	int og, c0, ncp = ci / 2;
+	size_t nblk = npx / 4, chunk = nblk, gstride = (size_t)ci * 16, b0, b1, b;
+	int og, co32 = co & ~31;
 
-	load_out_consts(bits);
-	for (og = 0; og < co / 16; og++) {
-		load_requant(bias, mult, shift, og);
-		for (b = 0; b < nblk; b++) {
-			const int8_t *xb = x + b * 4 * (size_t)ci;
-			__asm__ volatile(LI(0, 0, DF_H) LI(1, 0, DF_H) LI(2, 0, DF_H) LI(3, 0, DF_H)
-			                 LI(4, 0, DF_H) LI(5, 0, DF_H) LI(6, 0, DF_H) LI(7, 0, DF_H) ::: "memory");
-			for (c0 = 0; c0 < ci; c0 += 16) {
-				register const int8_t *i0 __asm__("$8") = xb + c0;
-				register const int8_t *i1 __asm__("$9") = xb + ci + c0;
-				register const int8_t *i2 __asm__("$10") = xb + 2 * ci + c0;
-				register const int8_t *i3 __asm__("$11") = xb + 3 * ci + c0;
-				register const int8_t *pw __asm__("$12") = wp + ((size_t)og * ncp + c0 / 2) * 32;
-				__asm__ volatile(LU1Q(10, 0, GP0) LU1Q(11, 0, GP1) LU1Q(12, 0, GP2) LU1Q(13, 0, GP3)
-				                 PW_STEP(0) PW_STEP(1) PW_STEP(2) PW_STEP(3)
-				                 PW_STEP(4) PW_STEP(5) PW_STEP(6) PW_STEP(7)
-				                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw) : "memory");
-			}
-			{
-				int8_t *d0 = dst + b * 4 * (size_t)co + og * 16;
-				register int8_t *o0 __asm__("$8") = d0;
-				register int8_t *o1 __asm__("$9") = d0 + co;
-				register int8_t *o2 __asm__("$10") = d0 + 2 * co;
-				register int8_t *o3 __asm__("$11") = d0 + 3 * co;
-				__asm__ volatile(PW_OUT(0, 1, GP0) PW_OUT(2, 3, GP1)
-				                 PW_OUT(4, 5, GP2) PW_OUT(6, 7, GP3)
-				                 : : "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
-			}
+	/* ci * co < 32768 with co >= 48 means ci <= 682, so a chunk is at least one block */
+	if (npx * (size_t)ci > PW_L1_INPUT && (size_t)ci * (size_t)co < PW_L1_WEIGHTS && co > 32)
+		chunk = PW_CHUNK / (4 * (size_t)ci);
+	if (co32 > 0)
+		pw32_consts(bits); /* v28..v31: pw16_block below only uses v0..v27 */
+	for (b0 = 0; b0 < nblk; b0 = b1) {
+		b1 = nblk - b0 > chunk ? b0 + chunk : nblk;
+		if (co32 > 0) {
+			for (og = 0; og < co32 / 16; og += 2)
+				for (b = b0; b < b1; b++)
+					pw32_block(x + b * 4 * (size_t)ci, ci, wp + (size_t)og * gstride, gstride,
+					           bias + 32 * og, mult + 32 * og, shift + 32 * og, co,
+					           dst + b * 4 * (size_t)co + og * 16);
+		}
+		if (co32 < co) { /* co % 32 == 16: the last group, 16 outputs */
+			og = co32 / 16;
+			load_out_consts(bits);
+			load_requant(bias, mult, shift, og);
+			for (b = b0; b < b1; b++)
+				pw16_block(x + b * 4 * (size_t)ci, ci, wp + (size_t)og * gstride, co,
+				           dst + b * 4 * (size_t)co + og * 16);
 		}
 	}
 	return nblk * 4;
