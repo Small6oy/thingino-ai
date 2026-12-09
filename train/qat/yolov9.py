@@ -761,6 +761,38 @@ def _single_head_loss(outs, gt_cls, gt_xyxy, gt_valid, nc, reg_max=16, strides=(
     return loss_iou, loss_dfl, loss_cls
 
 
+def _pack_targets(targets, b, dev):
+    """targets [M, 6] (img_idx, cls, cx, cy, w, h) -> per image, padded to the largest count:
+    gt_cls [b, T] long, gt_xyxy [b, T, 4] float32, gt_valid [b, T] bool. Image i's rows keep their order;
+    rows whose img_idx is not one of 0..b-1 are dropped.
+
+    One host sync (T) and a fixed number of kernels: a loop over the images with a .item() per image
+    stalls the CPU until the GPU catches up b times per step, and the step is CPU-bound."""
+    if not len(targets):
+        return (torch.zeros((b, 0), dtype=torch.long, device=dev),
+                torch.zeros((b, 0, 4), dtype=torch.float32, device=dev),
+                torch.zeros((b, 0), dtype=torch.bool, device=dev))
+    targets = targets.to(dev)
+    img = targets[:, 0].long()
+    keep = (img >= 0) & (img < b) & (targets[:, 0] == img)
+    img = torch.where(keep, img, torch.full_like(img, b))     # dropped rows go to a spare image b, cut below
+    cnt = torch.bincount(img, minlength=b + 1)
+    t_max = int(cnt[:b].max())                                # the one sync
+    order = torch.argsort(img, stable=True)                   # stable: each image's rows keep their order
+    t, img, keep = targets[order], img[order], keep[order]
+    pos = torch.arange(len(t), device=dev) - (torch.cumsum(cnt, 0) - cnt)[img]
+    pos = torch.where(keep, pos, torch.zeros_like(pos))
+    n = max(t_max, 1)
+    gt_cls = torch.zeros((b + 1, n), dtype=torch.long, device=dev)
+    gt_xyxy = torch.zeros((b + 1, n, 4), dtype=torch.float32, device=dev)
+    gt_valid = torch.zeros((b + 1, n), dtype=torch.bool, device=dev)
+    cx, cy, w, h = t[:, 2], t[:, 3], t[:, 4], t[:, 5]
+    gt_cls[img, pos] = t[:, 1].long()
+    gt_xyxy[img, pos] = torch.stack((cx - w * 0.5, cy - h * 0.5, cx + w * 0.5, cy + h * 0.5), dim=-1).to(gt_xyxy.dtype)
+    gt_valid[img, pos] = keep
+    return gt_cls[:b, :t_max], gt_xyxy[:b, :t_max], gt_valid[:b, :t_max]
+
+
 def yolov9_loss(outs, targets, nc, min_box=12, reg_max=16, strides=(8, 16, 32), aux_w=0.25):
     """YOLOv9 PGI + TAL + CIoU + DFL + BCE loss.
 
@@ -782,19 +814,7 @@ def yolov9_loss(outs, targets, nc, min_box=12, reg_max=16, strides=(8, 16, 32), 
             ok = ok & ((targets[:, 4] * targets[:, 5]).sqrt() >= min_box)
         targets = targets[ok]
 
-    counts = [int((targets[:, 0] == i).sum().item()) for i in range(b)] if len(targets) else [0] * b
-    max_t = max(counts) if counts else 0
-    gt_cls = torch.zeros((b, max_t), dtype=torch.long, device=dev)
-    gt_xyxy = torch.zeros((b, max_t, 4), dtype=torch.float32, device=dev)
-    gt_valid = torch.zeros((b, max_t), dtype=torch.bool, device=dev)
-    for i in range(b):
-        if counts[i]:
-            ti = targets[targets[:, 0] == i]
-            k = len(ti)
-            gt_cls[i, :k] = ti[:, 1].long()
-            cx, cy, w, h = ti[:, 2], ti[:, 3], ti[:, 4], ti[:, 5]
-            gt_xyxy[i, :k] = torch.stack((cx - w * 0.5, cy - h * 0.5, cx + w * 0.5, cy + h * 0.5), dim=-1)
-            gt_valid[i, :k] = True
+    gt_cls, gt_xyxy, gt_valid = _pack_targets(targets, b, dev)
 
     m_iou, m_dfl, m_cls = _single_head_loss(main_outs, gt_cls, gt_xyxy, gt_valid, nc, reg_max=reg_max, strides=strides)
     if aux_outs is not None:
