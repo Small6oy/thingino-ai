@@ -452,6 +452,53 @@
    "md5": "25a7fd4b011a219bca851928bea0f425",
    "ap50": null,
    "alternates": []
+  },
+  {
+   "id": "ogx/detect-yolov9t-person-pet-vehicle-416x320/v1",
+   "name": "Person / pet / vehicle detector, open YOLOv9-T (MIT, COCO start, float fine-tune, EMA, no distillation; OGX int8, exact SiLU LUTs, T31 + T41; T31 speed not yet measured)",
+   "task": "detect",
+   "classes": [
+    "person",
+    "pet",
+    "vehicle"
+   ],
+   "status": "candidate",
+   "soc": [
+    "T31",
+    "T41"
+   ],
+   "runtime": "ogx",
+   "input": "416x320",
+   "file": "ogx/detect-yolov9t-person-pet-vehicle-416x320/v1/model.ogx",
+   "bytes": 7423552,
+   "md5": "8f255dfa5490281712ecf088d4233708",
+   "ap50": {
+    "float_3k_val": {
+     "person": 0.724,
+     "pet": 0.894,
+     "vehicle": 0.69,
+     "mean": 0.769
+    },
+    "ogx_int8_600val": {
+     "person": 0.666,
+     "pet": 0.834,
+     "vehicle": 0.586,
+     "mean": 0.695
+    }
+   },
+   "alternates": [
+    {
+     "path": "ogx/detect-yolov9t-person-pet-vehicle-416x320/v1/runs/pwl",
+     "md5": "20e7f7f51f7f21b5578e5b40dddf4add",
+     "machine": "RTX 3060 12 GB, same weights, --ogx-act pwl (2,226,496 B; fails convert.py --strict; not recommended)",
+     "ap50": {
+      "person": 0.417,
+      "pet": 0.591,
+      "vehicle": 0.484,
+      "mean": 0.497
+     }
+    }
+   ]
   }
  ]
 }

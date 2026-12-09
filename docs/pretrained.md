@@ -123,6 +123,8 @@ Assigner + CIoU + DFL + BCE loss, and optional DFL KL + class BCE distillation f
 into single `3x3` SiLU convs and exports directly to float ONNX and universal `.ogx` via
 `tools/onnx2ogx/convert.py` (no JZDL/magik QAT; decoded by `tools/ogx/ogxdec.c -m dfl`).
 
+**First trained model** (`open3-yolov9t-r2`, 3 classes, 80 epochs, EMA, no distillation, RTX 3060, 9 h 50 m): float AP50 0.724 / 0.894 / 0.690 (person / pet / vehicle, mean 0.769, the 3,000-frame val subset at the best epoch, 72). Host int8 OGX on 600 val frames: with `--ogx-act lut` 0.666 / 0.834 / 0.586 (8-14 points below float on the same 600 frames, 7.4 MB, passes `--strict`); with `pwl` (formerly the default) 0.417 / 0.591 / 0.484 (2.2 MB, exceeds the 1.05 LSB bound and loses 20-30 points). `lut` is now the default. Catalogued as `ogx/detect-yolov9t-person-pet-vehicle-416x320/v1` (candidate: no on-camera timing or live run yet).
+
 ## NanoDet-Plus: no T31 port
 
 ShuffleNetV2 splits each tensor into two channel halves, works on one, then concatenates and
