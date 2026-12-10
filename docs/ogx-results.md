@@ -23,9 +23,11 @@ Repeat: `tools/ogx/ogxrun.sh` / `yoloxrun.sh` (`ogx-nna.mips -e nna -T -n 20`; `
 | yoloxt v1 | Wyze Cam v4 | **57.3** | 86.2 | 100.6 avg (67.1 best) |
 | yolov9-t | T110 | **51.8** | — | no `.bin` (the venus toolchain does not convert it) |
 | yolov9t r3, `lut` (trained, 416x320) | Wyze Cam v4 | **236–252** (185–288 across runs) | — | no `.bin` |
-| yolov9t r2, `pwl` (trained, 416x320) | Wyze Cam v4 | **82–114** | — | no `.bin` (loses 20-30 AP50, see [pretrained.md](pretrained.md)) |
+| yolov9-t (dbro), `pwl`, 320x320 | Wyze Cam v4 | **51.3–69.7** (0.79 GMAC; the 51.8 ms row above) | — | no `.bin` |
+| yolov9-t (dbro), `lut`, 320x320 | Wyze Cam v4 | **122.8–161.5** | — | no `.bin` |
+| yolov9t r2, `pwl` (trained, 416x320) | Wyze Cam v4 | **82–124** | — | no `.bin` (loses 20-30 AP50, see [pretrained.md](pretrained.md)) |
 
-The trained yolov9t rows ran on a live Wyze Cam v4 with `rvd` stopped but the other raptor daemons (`rsd`, `rad`, `rhd`, `rod`) still running, 12 iterations per run, three runs interleaved with `yoloxn` (`yoloxn_q` 32.5–47.0 ms, `yoloxn` 51.4–67.7 ms in the same session), so the T41 figures are noisy; the ratio is stable: the `lut` yolov9t is ~5x `yoloxn`, and `r2` and `r3` are the same graph and time the same (237–252 ms vs 236–252 ms). `--act lut` (exact SiLU table) costs about 2.2x the `pwl` time here. `-c`: 227 fused-requant checks against the CPU, 0 differ. The 51.8 ms row is the 208-op 320x320 proof-of-concept on a T110, so it is not comparable.
+The trained yolov9t rows ran on a live Wyze Cam v4 with `rvd` stopped but the other raptor daemons (`rsd`, `rad`, `rhd`, `rod`) still running, 12 iterations per run, three runs interleaved with `yoloxn` (`yoloxn_q` 32.5–47.0 ms, `yoloxn` 51.4–67.7 ms in the same session), so the T41 figures are noisy; the ratio is stable: the `lut` yolov9t is ~5x `yoloxn`, and `r2` and `r3` are the same graph and time the same (237–252 ms vs 236–252 ms). `--act lut` (exact SiLU table) costs about 2.2-2.4x the `pwl` time here, on dbro's model as on ours; the graphs scale with MACs (ours 1.24 GMAC at 416x320 against dbro's 0.79 at 320x320: 1.6x the `pwl` time). A trained yolov9t at 384x224 has 0.80 GMAC, so about dbro's time. `-c`: 227 fused-requant checks against the CPU, 0 differ. The 51.8 ms row is the 208-op 320x320 proof-of-concept on a T110, so it is not comparable.
 
 One process, yoloxn on the T110 (`pipeline -e nna`: NV12 640x360 -> RGB 416x320 `ojzdl_resize_nv12` 3.3 ms + `nn_run` + decode 2.1 ms):
 **37.5 ms median per frame** (was 55.5 ms before QSUM became the default).
@@ -52,7 +54,7 @@ Repeat: `ogx-t31.mips -e mxu2 -T -n 12 model.ogx input.rgb out` (`-TT` per op) a
 
 *(Unvectorized QSUM ran 350–400 ms before `qs_fit_rcp`.)*
 
-Trained yolov9t on the Wyze Cam v3 (2026-12-10, `ogx-t31.mips -e mxu2 -T -n 12`, `S31raptor` stopped, runs interleaved with yoloxn): 185 convs, all `-c` checks against the CPU executor 0 differ; tensor arena 934 KB. It is far heavier than the 208-op 320x320 proof-of-concept (about 282 ms): 1.25 GMAC at 416x320 against `yoloxn`'s 0.34, so yolov9t is a T41 candidate, not a T31 one, unless the input shrinks.
+Trained yolov9t on the Wyze Cam v3 (2026-12-10, `ogx-t31.mips -e mxu2 -T -n 12`, `S31raptor` stopped, runs interleaved with yoloxn): 185 convs, all `-c` checks against the CPU executor 0 differ; tensor arena 934 KB. dbro's 208-op 320x320 graph measured in the same session: 279–282 ms (`pwl`), 304–310 ms (`lut`), against `yoloxn` 133 ms, so no yolov9-t graph gets under 100 ms on the T31. The trained model is heavier than that proof-of-concept: 1.25 GMAC at 416x320 against `yoloxn`'s 0.34, so yolov9t is a T41 candidate, not a T31 one, unless the input shrinks.
 
 The T31 numbers fell from 776 ms to 215 ms, then 146 ms, 141.6 ms, **134.1–135.2 ms** on 8-bit QSUM `yoloxn` (`139.5 ms` on `act 3` `yoloxn`), and now **95.7–96.9 ms mean** with `--target t31` (matching `ojzdl`'s `94.7 ms` within `~1–2%`), and from 364.3 ms to **~281–284 ms** on `yolov9-t` through:
 - vector `T_ADD` (`AVERU.b` / `DOTPS.w` + `V_TRUNC`), 3-row ring-buffered `3x3`/`1x1` depthwise and `3x3`/stem kernels (`LU1Q`/`SU1Q` pack for `ic == 24`),
