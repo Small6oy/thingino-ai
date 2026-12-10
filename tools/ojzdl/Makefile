@@ -18,8 +18,8 @@ HDRS = ojzdl.h ojzdl_mxu2.h mxu2.h
 ojzdlrun: $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ $(SRCS) -lm
 
-nv12test: nv12test.c ojzdl_resize.c $(HDRS)
-	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ nv12test.c ojzdl_resize.c -lm
+nv12test: nv12test.c nv12ref.c ojzdl_resize.c $(HDRS)
+	$(CC) $(CFLAGS) $(WARN) $(FP) -o $@ nv12test.c nv12ref.c ojzdl_resize.c -lm
 
 mips: ojzdlrun.mips mxu2test.mips nv12test.mips headtest.mips pwtest.mips dwtest.mips eltest.mips
 
@@ -28,11 +28,11 @@ XB4 ?= $(HOME)/xb/tf-v4/output/xb
 MIPSCC4 ?= $(XB4)/host/bin/mipsel-linux-gcc
 t41: nv12test.t41
 
-nv12test.t41: nv12test.c ojzdl_resize.c $(HDRS)
-	$(MIPSCC4) $(CFLAGS) $(WARN) $(FP) -DOJZDL_MXU3 -static -o $@ nv12test.c ojzdl_resize.c -lm
+nv12test.t41: nv12test.c nv12ref.c ojzdl_resize.c $(HDRS)
+	$(MIPSCC4) $(CFLAGS) $(WARN) $(FP) -DOJZDL_MXU3 -static -o $@ nv12test.c nv12ref.c ojzdl_resize.c -lm
 
-nv12test.mips: nv12test.c ojzdl_resize.c ojzdl_mxu2.c $(HDRS)
-	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DOJZDL_MXU2 -static -o $@ nv12test.c ojzdl_resize.c ojzdl_mxu2.c -lm
+nv12test.mips: nv12test.c nv12ref.c ojzdl_resize.c ojzdl_mxu2.c $(HDRS)
+	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DOJZDL_MXU2 -static -o $@ nv12test.c nv12ref.c ojzdl_resize.c ojzdl_mxu2.c -lm
 
 ojzdlrun.mips: $(SRCS) $(HDRS)
 	$(MIPSCC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DOJZDL_MXU2 -static -o $@ $(SRCS) -lm

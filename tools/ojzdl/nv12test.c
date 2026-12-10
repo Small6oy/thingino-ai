@@ -1,6 +1,7 @@
 /* nv12test: ojzdl_resize_nv12 against the per-pixel NV12 -> RGB of raptor-hal's
- * backends (hal_ivs_jzdl.cpp nv12_to_rgb) fed row by row to ojzdl_resize_rows.
- * The output must be identical byte for byte; prints the times of both.
+ * backends (hal_ivs_jzdl.cpp nv12_to_rgb) fed row by row to ojzdl_resize_rows, and
+ * against the plain C path of ojzdl_resize.c (nv12ref.c, linked beside the MXU2 / MXU3
+ * build). The outputs must be identical byte for byte; prints the times of both.
  *
  *   nv12test [-v] [W H DW DH [RUNS]]   default 640 360 416 320 100
  *
@@ -44,6 +45,11 @@ static void nv12_row_to_rgb(const uint8_t *nv12, uint8_t *rgb, int w, int h, int
 
 static int verbose;
 
+/* nv12ref.c: ojzdl_resize.c's C path */
+ojzdl_resize *ref_resize_create(int src_w, int src_h, int dst_w, int dst_h);
+void ref_resize_free(ojzdl_resize *r);
+int ref_resize_nv12(ojzdl_resize *r, const uint8_t *nv12, uint8_t *dst);
+
 struct ctx {
 	const uint8_t *nv12;
 	uint8_t *row;
@@ -80,18 +86,18 @@ static int same(int w, int h, int dw, int dh, int kind, uint32_t seed)
 	 * one past the row */
 	size_t fsz = (size_t)w * h + (size_t)w * ((h + 1) / 2) + 2;
 	size_t osz = (size_t)dw * dh * 3;
-	uint8_t *f = malloc(fsz), *o1 = malloc(osz), *o2 = malloc(osz), *row = malloc((size_t)w * 3);
-	ojzdl_resize *r = ojzdl_resize_create(w, h, dw, dh);
+	uint8_t *f = malloc(fsz), *o1 = malloc(osz), *o2 = malloc(osz), *o3 = malloc(osz), *row = malloc((size_t)w * 3);
+	ojzdl_resize *r = ojzdl_resize_create(w, h, dw, dh), *rr = ref_resize_create(w, h, dw, dh);
 	struct ctx c;
 	int ok = 0;
-	if (f && o1 && o2 && row && r) {
+	if (f && o1 && o2 && o3 && row && r && rr) {
 		fill(f, fsz, kind, seed);
 		c.nv12 = f;
 		c.row = row;
 		c.w = w;
 		c.h = h;
 		ok = !ojzdl_resize_rows(r, get_row, &c, o1) && !ojzdl_resize_nv12(r, f, o2) &&
-		     !memcmp(o1, o2, osz);
+		     !ref_resize_nv12(rr, f, o3) && !memcmp(o1, o2, osz) && !memcmp(o2, o3, osz);
 		if (verbose) {
 			uint32_t hsh = 2166136261u;
 			size_t k;
@@ -102,9 +108,11 @@ static int same(int w, int h, int dw, int dh, int kind, uint32_t seed)
 		}
 	}
 	ojzdl_resize_free(r);
+	ref_resize_free(rr);
 	free(f);
 	free(o1);
 	free(o2);
+	free(o3);
 	free(row);
 	return ok;
 }
@@ -155,7 +163,7 @@ int main(int argc, char **argv)
 				printf("DIFFERENT: %dx%d -> %dx%d, frame %d\n", sz[z][0], sz[z][1], sz[z][2], sz[z][3], s);
 			}
 		}
-	printf("ojzdl_resize_nv12 == per-pixel NV12 + ojzdl_resize_rows: %d/%d cases\n", cases - bad, cases);
+	printf("ojzdl_resize_nv12 == per-pixel NV12 + ojzdl_resize_rows == the C path: %d/%d cases\n", cases - bad, cases);
 
 	f = malloc(fsz);
 	out = malloc((size_t)dw * dh * 3);
