@@ -578,7 +578,23 @@ size_t ojzdl_vresize_mxu2(const int16_t *r0, const int16_t *r1, int b0, int b1, 
 		__asm__ volatile(LU1Q(10, 0, GP0) LU1Q(11, 0, GP1) LU1Q(12, 0, GP2)
 		                 : : "r"(a0), "r"(a1), "r"(a2), "m"(vb0), "m"(vb1) : "memory");
 	}
-	for (i = 0; i + 16 <= n; i += 16) {
+	/* 32 bytes per pass, two independent chains (v1..v5, v13..v17) */
+	for (i = 0; i + 32 <= n; i += 32) {
+		register const int16_t *p0 __asm__("$8") = r0 + i;
+		register const int16_t *p1 __asm__("$9") = r1 + i;
+		register uint8_t *o __asm__("$10") = dst + i;
+		__asm__ volatile(LU1Q(1, 0, GP0) LU1Q(2, 16, GP0) LU1Q(3, 0, GP1) LU1Q(4, 16, GP1)
+		                 LU1Q(13, 32, GP0) LU1Q(14, 48, GP0) LU1Q(15, 32, GP1) LU1Q(16, 48, GP1)
+		                 MULQ_H(1, 1, 10) MULQ_H(2, 2, 10) MULQ_H(3, 3, 11) MULQ_H(4, 4, 11)
+		                 MULQ_H(13, 13, 10) MULQ_H(14, 14, 10) MULQ_H(15, 15, 11) MULQ_H(16, 16, 11)
+		                 SRAI(1, 1, 1, DF_H) SRAI(2, 2, 1, DF_H) SRAI(3, 3, 1, DF_H) SRAI(4, 4, 1, DF_H)
+		                 SRAI(13, 13, 1, DF_H) SRAI(14, 14, 1, DF_H) SRAI(15, 15, 1, DF_H) SRAI(16, 16, 1, DF_H)
+		                 ADD(1, 1, 3, DF_H) ADD(2, 2, 4, DF_H) ADD(13, 13, 15, DF_H) ADD(14, 14, 16, DF_H)
+		                 SRARI(1, 1, 2, DF_H) SRARI(2, 2, 2, DF_H) SRARI(13, 13, 2, DF_H) SRARI(14, 14, 2, DF_H)
+		                 SHUFV(5, 2, 1, 12) SHUFV(17, 14, 13, 12) SU1Q(5, 0, GP2) SU1Q(17, 16, GP2)
+		                 : : "r"(p0), "r"(p1), "r"(o) : "memory");
+	}
+	for (; i + 16 <= n; i += 16) {
 		register const int16_t *p0 __asm__("$8") = r0 + i;
 		register const int16_t *p1 __asm__("$9") = r1 + i;
 		register uint8_t *o __asm__("$10") = dst + i;
@@ -592,6 +608,141 @@ size_t ojzdl_vresize_mxu2(const int16_t *r0, const int16_t *r1, int b0, int b1, 
 	}
 	return i;
 }
+/* ---------------------------------------------------------------- resize: NV12 -> RGB row
+ * The scalar nv12_row's integer arithmetic exactly, 16 pixels per pass. u, v are the int8
+ * chroma bytes (XORIB 0x80) and DOTPS.h on the interleaved UV pairs gives one halfword per
+ * pixel pair, every term within int16:
+ *   (359 v) >> 8 = v + ((103 v) >> 8)
+ *   (454 u) >> 8 = u + ((99 u) >> 7)
+ *   (88 u + 183 v) >> 8 = v + ((88 u - 73 v) >> 8)
+ * Even and odd luma bytes go to halfword lanes beside their pair's chroma terms; each sum is
+ * clamped to 0..255 with MAXS/MINS, and SHUFVs interleave the three channels to RGB bytes.
+ * Constants v16..v29 (cvt_k), zero v30, 255 v31; v0..v14 working. */
+static const uint8_t cvt_k[14][16] __attribute__((aligned(16))) = {
+	/* v16 v */
+	{ 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01 },
+	/* v17 u */
+	{ 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00 },
+	/* v18 103 v */
+	{ 0x00, 0x67, 0x00, 0x67, 0x00, 0x67, 0x00, 0x67, 0x00, 0x67, 0x00, 0x67, 0x00, 0x67, 0x00, 0x67 },
+	/* v19 99 u */
+	{ 0x63, 0x00, 0x63, 0x00, 0x63, 0x00, 0x63, 0x00, 0x63, 0x00, 0x63, 0x00, 0x63, 0x00, 0x63, 0x00 },
+	/* v20 88 u - 73 v */
+	{ 0x58, 0xb7, 0x58, 0xb7, 0x58, 0xb7, 0x58, 0xb7, 0x58, 0xb7, 0x58, 0xb7, 0x58, 0xb7, 0x58, 0xb7 },
+	/* v21 even luma bytes -> halfwords */
+	{ 0x00, 0x80, 0x04, 0x80, 0x08, 0x80, 0x0c, 0x80, 0x10, 0x80, 0x14, 0x80, 0x18, 0x80, 0x1c, 0x80 },
+	/* v22 odd luma bytes -> halfwords */
+	{ 0x02, 0x80, 0x06, 0x80, 0x0a, 0x80, 0x0e, 0x80, 0x12, 0x80, 0x16, 0x80, 0x1a, 0x80, 0x1e, 0x80 },
+	/* v23 even (t), odd (s) halfwords -> 16 bytes in pixel order */
+	{ 0x00, 0x01, 0x04, 0x05, 0x08, 0x09, 0x0c, 0x0d, 0x10, 0x11, 0x14, 0x15, 0x18, 0x19, 0x1c, 0x1d },
+	/* v24..v26 R (t), G (s) of output bytes 0..15, 16..31, 32..47 */
+	{ 0x00, 0x01, 0x80, 0x02, 0x03, 0x80, 0x04, 0x05, 0x80, 0x06, 0x07, 0x80, 0x08, 0x09, 0x80, 0x0a },
+	{ 0x0b, 0x80, 0x0c, 0x0d, 0x80, 0x0e, 0x0f, 0x80, 0x10, 0x11, 0x80, 0x12, 0x13, 0x80, 0x14, 0x15 },
+	{ 0x80, 0x16, 0x17, 0x80, 0x18, 0x19, 0x80, 0x1a, 0x1b, 0x80, 0x1c, 0x1d, 0x80, 0x1e, 0x1f, 0x80 },
+	/* v27..v29 B of the same output bytes */
+	{ 0x80, 0x80, 0x00, 0x80, 0x80, 0x02, 0x80, 0x80, 0x04, 0x80, 0x80, 0x06, 0x80, 0x80, 0x08, 0x80 },
+	{ 0x80, 0x0a, 0x80, 0x80, 0x0c, 0x80, 0x80, 0x0e, 0x80, 0x80, 0x10, 0x80, 0x80, 0x12, 0x80, 0x80 },
+	{ 0x14, 0x80, 0x80, 0x16, 0x80, 0x80, 0x18, 0x80, 0x80, 0x1a, 0x80, 0x80, 0x1c, 0x80, 0x80, 0x1e },
+};
+
+#define CVT_K(k) LU1Q(16 + (k), (k) * 16, GP0)
+
+size_t ojzdl_nv12_rgb_mxu2(const uint8_t *y, const uint8_t *uv, size_t w, uint8_t *rgb)
+{
+	size_t g;
+	{
+		register const void *k __asm__("$8") = cvt_k;
+		__asm__ volatile(CVT_K(0) CVT_K(1) CVT_K(2) CVT_K(3) CVT_K(4) CVT_K(5) CVT_K(6)
+		                 CVT_K(7) CVT_K(8) CVT_K(9) CVT_K(10) CVT_K(11) CVT_K(12) CVT_K(13)
+		                 LI(30, 0, DF_H) LI(31, 255, DF_H)
+		                 : : "r"(k), "m"(cvt_k) : "memory");
+	}
+	for (g = 0; g + 16 <= w; g += 16) {
+		register const uint8_t *py __asm__("$8") = y + g;
+		register const uint8_t *pc __asm__("$9") = uv + g;
+		register uint8_t *o __asm__("$10") = rgb + 3 * g;
+		__asm__ volatile(LU1Q(0, 0, GP0) LU1Q(1, 0, GP1) XORIB(1, 1, 0x80)
+		                 DOTPS(2, 1, 16, DF_H) DOTPS(3, 1, 17, DF_H) DOTPS(4, 1, 18, DF_H)
+		                 DOTPS(5, 1, 19, DF_H) DOTPS(6, 1, 20, DF_H)
+		                 SHUFV(7, 0, 0, 21) SHUFV(8, 0, 0, 22)
+		                 SRAI(4, 4, 8, DF_H) SRAI(5, 5, 7, DF_H) SRAI(6, 6, 8, DF_H)
+		                 ADD(4, 4, 2, DF_H) ADD(5, 5, 3, DF_H) ADD(6, 6, 2, DF_H)
+		                 ADD(9, 7, 4, DF_H) ADD(10, 8, 4, DF_H)
+		                 SUB(11, 7, 6, DF_H) SUB(12, 8, 6, DF_H)
+		                 ADD(13, 7, 5, DF_H) ADD(14, 8, 5, DF_H)
+		                 MAXS(9, 9, 30, DF_H) MAXS(10, 10, 30, DF_H) MAXS(11, 11, 30, DF_H)
+		                 MAXS(12, 12, 30, DF_H) MAXS(13, 13, 30, DF_H) MAXS(14, 14, 30, DF_H)
+		                 MINS(9, 9, 31, DF_H) MINS(10, 10, 31, DF_H) MINS(11, 11, 31, DF_H)
+		                 MINS(12, 12, 31, DF_H) MINS(13, 13, 31, DF_H) MINS(14, 14, 31, DF_H)
+		                 SHUFV(0, 10, 9, 23) SHUFV(1, 12, 11, 23) SHUFV(2, 14, 13, 23)
+		                 SHUFV(3, 1, 0, 24) SHUFV(4, 2, 2, 27) ORV(3, 3, 4) SU1Q(3, 0, GP2)
+		                 SHUFV(5, 1, 0, 25) SHUFV(6, 2, 2, 28) ORV(5, 5, 6) SU1Q(5, 16, GP2)
+		                 SHUFV(7, 1, 0, 26) SHUFV(8, 2, 2, 29) ORV(7, 7, 8) SU1Q(7, 32, GP2)
+		                 : : "r"(py), "r"(pc), "r"(o) : "memory");
+	}
+	return g;
+}
+
+/* ---------------------------------------------------------------- resize: horizontal pass
+ * Block b: 8 consecutive outputs (interleaved channels) from the 32 source bytes at
+ * src + base[b] (base < 0: skipped, the caller does the block in C). tab + 48 b holds a SHUFV
+ * selector that gathers each output's two source bytes (p0, p1) into a byte pair, then the
+ * pairs' coefficients split as a >> 4 and a & 15. With a0, a1 <= 2048:
+ *   (p0 a0 + p1 a1) >> 4 = (p0 (a0 >> 4) + p1 (a1 >> 4)) + ((p0 (a0 & 15) + p1 (a1 & 15)) >> 4)
+ * exactly, and both DOTPU.h sums fit 16 bits (<= 32640 and <= 7650). */
+/* one block alone: v0, v1 window, v2..v4 table, v5..v7 temps */
+#define HRS1() LU1Q(0, 0, GP0) LU1Q(1, 16, GP0) LU1Q(2, 0, GP4) LU1Q(3, 16, GP4) LU1Q(4, 32, GP4) \
+	SHUFV(5, 1, 0, 2) DOTPU(6, 5, 3, DF_H) DOTPU(7, 5, 4, DF_H) SRLI(7, 7, 4, DF_H) ADD(6, 6, 7, DF_H) \
+	SU1Q(6, 0, GP5)
+/* four blocks interleaved, so the in-order core doesn't wait on each chain: block i reads its
+ * window at GPR 8 + i into v(2i), v(2i + 1), its table into v(8 + 3i) .. v(10 + 3i), gathers
+ * into v(20 + i); the sums reuse the window registers */
+#define HRS_LD(i) LU1Q(2 * (i), 0, GP0 + (i)) LU1Q(2 * (i) + 1, 16, GP0 + (i)) \
+	LU1Q(8 + 3 * (i), 48 * (i), GP4) LU1Q(9 + 3 * (i), 48 * (i) + 16, GP4) LU1Q(10 + 3 * (i), 48 * (i) + 32, GP4)
+#define HRS_G(i) SHUFV(20 + (i), 2 * (i) + 1, 2 * (i), 8 + 3 * (i))
+#define HRS_D(i) DOTPU(2 * (i), 20 + (i), 9 + 3 * (i), DF_H) DOTPU(2 * (i) + 1, 20 + (i), 10 + 3 * (i), DF_H)
+#define HRS_S(i) SRLI(2 * (i) + 1, 2 * (i) + 1, 4, DF_H)
+#define HRS_A(i) ADD(2 * (i), 2 * (i), 2 * (i) + 1, DF_H)
+#define HRS_ST(i) SU1Q(2 * (i), 16 * (i), GP5)
+
+void ojzdl_hresize_mxu2(const uint8_t *src, const int *base, const uint8_t *tab, int nblk, int16_t *dst)
+{
+	int b = 0;
+	for (; b + 4 <= nblk; b += 4) {
+		if ((base[b] | base[b + 1] | base[b + 2] | base[b + 3]) >= 0) {
+			register const uint8_t *s0 __asm__("$8") = src + base[b];
+			register const uint8_t *s1 __asm__("$9") = src + base[b + 1];
+			register const uint8_t *s2 __asm__("$10") = src + base[b + 2];
+			register const uint8_t *s3 __asm__("$11") = src + base[b + 3];
+			register const uint8_t *t __asm__("$12") = tab + 48 * b;
+			register int16_t *o __asm__("$13") = dst + 8 * b;
+			__asm__ volatile(HRS_LD(0) HRS_LD(1) HRS_LD(2) HRS_LD(3)
+			                 HRS_G(0) HRS_G(1) HRS_G(2) HRS_G(3)
+			                 HRS_D(0) HRS_D(1) HRS_D(2) HRS_D(3)
+			                 HRS_S(0) HRS_S(1) HRS_S(2) HRS_S(3)
+			                 HRS_A(0) HRS_A(1) HRS_A(2) HRS_A(3)
+			                 HRS_ST(0) HRS_ST(1) HRS_ST(2) HRS_ST(3)
+			                 : : "r"(s0), "r"(s1), "r"(s2), "r"(s3), "r"(t), "r"(o) : "memory");
+		} else {
+			int k;
+			for (k = b; k < b + 4; k++)
+				if (base[k] >= 0) {
+					register const uint8_t *s0 __asm__("$8") = src + base[k];
+					register const uint8_t *t __asm__("$12") = tab + 48 * k;
+					register int16_t *o __asm__("$13") = dst + 8 * k;
+					__asm__ volatile(HRS1() : : "r"(s0), "r"(t), "r"(o) : "memory");
+				}
+		}
+	}
+	for (; b < nblk; b++)
+		if (base[b] >= 0) {
+			register const uint8_t *s0 __asm__("$8") = src + base[b];
+			register const uint8_t *t __asm__("$12") = tab + 48 * b;
+			register int16_t *o __asm__("$13") = dst + 8 * b;
+			__asm__ volatile(HRS1() : : "r"(s0), "r"(t), "r"(o) : "memory");
+		}
+}
+
 /* ---------------------------------------------------------------- head, 4 outputs per pass
  * As ojzdl_head_mxu2, for ci % 16 == 0 and ci <= 256: one pixel's input stays in
  * v8..v23 (16 bytes each) while every output reads it; four outputs accumulate at

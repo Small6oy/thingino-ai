@@ -73,6 +73,14 @@ void ojzdl_copy_rows_mxu2(void *dst, size_t dst_stride, const void *src, size_t 
 /* resize vertical pass, 16 bytes at a time; returns bytes done (n & ~15) */
 size_t ojzdl_vresize_mxu2(const int16_t *r0, const int16_t *r1, int b0, int b1, uint8_t *dst, size_t n);
 
+/* resize: one NV12 row (luma y, its chroma row uv) -> interleaved RGB, as the C path's
+ * nv12_row; 16 pixels at a time, returns pixels done (w & ~15) */
+size_t ojzdl_nv12_rgb_mxu2(const uint8_t *y, const uint8_t *uv, size_t w, uint8_t *rgb);
+
+/* resize horizontal pass: nblk blocks of 8 outputs, block b from the 32 bytes at src + base[b]
+ * with the 48-byte table tab + 48 b (ojzdl_resize.c mxu2_tables); base[b] < 0: block left to C */
+void ojzdl_hresize_mxu2(const uint8_t *src, const int *base, const uint8_t *tab, int nblk, int16_t *dst);
+
 /* Modular int16 DADDS.h 1x1 conv + exact qs_fit epilogue (blocks of 4 px x 32 outputs, a last
  * group of 16 in 4 x 16; L1 pixel chunks for large inputs with small weights).
  * Needs ci % 16 == 0, co % 16 == 0, raw u8 inputs in [x_lo, x_hi] <= 127,
