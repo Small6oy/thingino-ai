@@ -48,7 +48,7 @@ Licence: every YOLOX teacher is Apache-2.0 and every YOLOv9 teacher (`yolov9_s`,
 | `yolox_m` | 25.3M | 11.9 | 8.2 GB alloc / 9.2 GB res | 4.4 GB alloc / 4.9 GB res |
 | `yolox_l` | 54.2M | 25.2 | — | — |
 | `yolov9_s` | 7.2M | — | — | — |
-| `yolov9_m` | 20.1M | — | — | — |
+| `yolov9_m` | 20.1M | — | OOM on a 12 GB RTX 3060 (11.63 of 11.65 GiB) | fits 12 GB (RTX 3060) |
 | `yolov9_c` | 25.5M | — | — | — |
 | (student `yoloxn`) | 0.90M | 0.34 | 2.6–2.9 GB (Phase 1) / 7.2–7.3 GB (Phase 2 QAT) | — |
 | (student `yolov9t`) | 2.02M | 1.25 | — | — |
@@ -65,6 +65,7 @@ on an out-of-memory error lower `--teacher-bs`:
 - **Measured full-run wall times (RTX Spark N1X, `bs=64`, 69,854 train images):**
   - `DISTILL=yolox_s`: **`8h 05m`** total (`1m 09s` `--quick`) — Phase 0 ~312 img/s (30 ep), Phase 1 ~416 img/s (80 ep), Phase 2 QAT ~233 img/s (30 ep).
   - `DISTILL=yolox_m`: **`11h 22m`** total (`1m 23s` `--quick`) — Phase 0 ~164 img/s (30 ep), Phase 1 ~325 img/s (80 ep), Phase 2 QAT ~198 img/s (30 ep).
+  - `DISTILL=yolov9_m` (RTX 3060 12 GB, `--teacher-bs 32`, `yolov9t` student): **`23h 17m`** total. Teacher ~59.6 img/s (30 ep, ~9.5 h, best AP50 0.782), student ~122 img/s (80 ep, ~13 h). Float AP50 stays 0.770, OGX int8 rises 0.695 -> 0.751 ([pretrained.md](pretrained.md)). The `yolov9_m` teacher stage runs eager: its `torch.compile` crashed on sm_86 / torch 2.11.
 
 ## Round 2 results (`yoloxn`, 3 classes: person / pet / vehicle)
 

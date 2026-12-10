@@ -1147,10 +1147,10 @@ def train_float_ogx(root, out, epochs=80, bs=16, lr=1e-3, limit=None, workers=6,
         ck = None
         if teacher is not None:
             teacher = prepare_teacher(teacher, dev, channels_last=use_cuda)
-            run_teacher = torch.compile(teacher) if (use_cuda and steps >= 1000) else teacher
+            run_teacher = teacher   # eager: the compiled v9-m teacher crashed (illegal memory access) on sm_86 / torch 2.11, and eager was faster
             run_kd = torch.compile(yolov9.kd_loss_dfl) if (use_cuda and steps >= 1000) else yolov9.kd_loss_dfl
         amp_ctx = (lambda: torch.amp.autocast('cuda', dtype=torch.bfloat16)) if use_bf16 else contextlib.nullcontext
-        run_net = torch.compile(net) if (use_cuda and steps >= 1000) else net
+        run_net = torch.compile(net) if (use_cuda and steps >= 1000 and tag != 'teacher') else net   # the v9-m teacher stage runs eager (see above)
         who = ('%s, init %s' % (arch, init)) if start_net is None else getattr(net, 'source', type(net).__name__)
         with open(os.path.join(out, 'log.txt'), 'a') as log:
             say = lambda m: print(m, file=log, flush=True)

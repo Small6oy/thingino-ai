@@ -16,6 +16,7 @@ and are not published. Anyone can rebuild them with [train/build_model.py](../tr
 | `t31-jzdl/detect-yolon-person-pet-package-vehicle-416x320/v1` | T31 | JZDL (CPU) | person, pet, package, vehicle | candidate | 0.477 / 0.558 / 0.564 / 0.360 (0.490) |
 | `t41-venus/detect-yolon-person-pet-package-vehicle-416x320/v1` | T41 | venus / onna (NNA) | person, pet, package, vehicle | experimental | export of the YOLO-N weights; int8 0.490 / 0.567 / 0.167 / 0.338 |
 | `ogx/detect-yolov9t-person-pet-vehicle-416x320/v1` | T31 + T41 | OGX (8-bit) | person, pet, vehicle | candidate | float 0.724 / 0.894 / 0.690 (0.769, 3k val); OGX int8 0.666 / 0.834 / 0.586 (0.695, 600 val) |
+| `ogx/detect-yolov9t-person-pet-vehicle-416x320/v2` | T31 + T41 | OGX (8-bit) | person, pet, vehicle | candidate | `v1` recipe distilled from YOLOv9-M: float 0.718 / 0.895 / 0.686 (0.770, 3k val); OGX int8 0.734 / 0.846 / 0.672 (0.751, 600 val) |
 
 The T31 v1 model is bit-identical to the integer reference under QEMU and on a Wyze Cam v3, and runs as
 fast as persondet. AP50: 3,000 validation frames, COCO-style 101-point AP.
