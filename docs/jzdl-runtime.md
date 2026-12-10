@@ -258,6 +258,33 @@ Scratch, which holds the depthwise and first-conv ring rows, came straight from 
 | Ingenic yolov5 | 95.8 | **90.4** | 119.6 | **109.6** | 134.6 |
 | Ingenic persondet | 57.3 | **55.7** | 68.0 | **65.6** | 68.2 |
 
+## T31 frame input on MXU2 (2026-12-10)
+
+`ojzdl_resize_nv12` makes the model input for both runtimes: ojzdl, OGX (`tools/ogx/pipeline.c`, raptor-hal's `hal_nn_resize_nv12`). On the T31 only its vertical pass ran on the MXU2. The NV12 → RGB conversion and the horizontal pass were C. Both are on the MXU2 now, and the output is the same bytes.
+- **Conversion** (`ojzdl_nv12_rgb_mxu2`, 16 pixels per pass). `XORIB` turns the UV pairs into int8 u, v, and `DOTPS.h` against small constants gives one halfword per pixel pair. Each product the C formula takes is split so every term fits int16: `(359 v) >> 8 = v + ((103 v) >> 8)`, `(454 u) >> 8 = u + ((99 u) >> 7)`, `(88 u + 183 v) >> 8 = v + ((88 u - 73 v) >> 8)`. Even and odd luma sit in halfword lanes beside their pair's terms, and the sums are clamped with `MAXS`/`MINS`. `SHUFV`s interleave the channels to RGB bytes.
+- **Horizontal** (`ojzdl_hresize_mxu2`, 8 outputs per block, 4 blocks interleaved). One `SHUFV` gathers each output's two source bytes from a 32-byte window. The 11-bit coefficients are split as `a >> 4` and `a & 15`, so `(p0 a0 + p1 a1) >> 4 = (p0 (a0 >> 4) + p1 (a1 >> 4)) + ((p0 (a0 & 15) + p1 (a1 & 15)) >> 4)` is exact, and both `DOTPU.h` sums fit 16 bits. A block whose taps span more than 32 bytes (downscales beyond ~3x), or whose window would pass the row's end, runs in C.
+- **Vertical:** `ojzdl_vresize_mxu2` now does 32 bytes per pass, as two independent chains.
+- New encodings `DOTPU` and `SRLI` (mxu2.h), both covered in `mxu2test` (PASS under QEMU and on the camera).
+
+**Exactness:**
+- `nv12test` now also links `ojzdl_resize.c`'s plain C path under other names (`nv12ref.c`) and compares the MXU2 build against it in every case. Before, its two sides shared the horizontal and vertical passes. 680/680 under QEMU and on a T31N.
+- `nv12test -v` hashes (one per case) equal `main`'s host build on both.
+- Against libjzdl's `jzdl::resize` (`resizetest`, QEMU), the MXU2 build gives the same bytes as `main` in all 288 cases (6 images × 8 source sizes × 6 model sizes), so its agreement with libjzdl is unchanged: exact for every 640×360 source.
+- Planted bugs, each caught by `nv12test` alone (mismatching cases of 680): a conversion constant off by one 570; G and B swapped 600; a clamp against the wrong register 600; the coefficients' high part `a >> 3` 600; `SRLI` 3 instead of 4 480; block 2 of 4 reading block 1's window 532; the blocks left to C skipped 640; the tail skipped 120; the vertical pass's second chain 2 bytes off 600. A harmless change (more blocks left to C) passes.
+
+**Speed.** T31N (Xiaomi MJSXJ03HL, 1008 MHz), raptor running, with rvd running a detector of its own (~40% of a core). `nv12test` fastest of 100, 640×360 → 416×320, old and new binaries interleaved over 3 rounds:
+
+| | before | after |
+|---|---|---|
+| NV12 → RGB | 4.7 ms | 1.2 ms |
+| horizontal | 8.2 ms | 1.9 ms |
+| vertical | 1.5 ms | 1.4 ms |
+| **whole `ojzdl_resize_nv12`** | **13.75–13.93 ms** | **3.48 ms** |
+| median of 100 (contended) | 20.4 ms | 3.8–5.5 ms |
+| whole, `S31raptor` stopped (3 rounds) | 13.67–13.68 ms | 3.45–3.46 ms |
+
+The stage rows come from a separate profile that keeps every row in memory, so they add up to more than the whole. Per frame, that's about 10 ms off the frontend of either runtime (yoloxn's forward is ~81 ms on ojzdl). The T41 is unchanged (MXU3 path).
+
 ## Next
 
 - **8-bit kernels.** Wyze Cam v3, 2026-11-25, forward only, fastest of 5–10, raptor running (rvd with JZDL detection, so both runtimes share the CPU with it):

@@ -10,6 +10,7 @@
  *   MULQ.h             d = sat16((s*t) >> 15)                     (floor)
  *   SRAR.h             d = s >> n + bit (n-1) of s, n = t & 15     (round half up)
  *   DOTPS.w            d[i] = s.h[2i]*t.h[2i] + s.h[2i+1]*t.h[2i+1] (int32)
+ *   DOTPU.h            as DOTPS.h with s, t uint8
  *   V_MUL              d.w = s.w * t.w (low 32 bits)
  *   MULQ.w             d = sat32((s*t) >> 31)                     (floor)
  *   SRAR.w             as SRAR.h with n = t & 31
@@ -19,6 +20,7 @@
  *   V_CVTS / V_CVTFS / V_TRUNC          4 x int32<->f32 (MCSR round-to-nearest / trunc)
  *   XORIB imm          d.b = s.b ^ imm
  *   SRAI n / SRARI n   arithmetic shift right by n / rounding (as SRAR)
+ *   SRLI n             logical shift right by n
  *   MAXS/MINS          signed max/min
  *   SATS imm           clamp to imm+1 signed bits
  *   SHUFV              cat[2i] = t[i], cat[2i+1] = s[i]; d[i] = r[i] & 0x80 ? 0 : cat[r[i] & 31]
@@ -63,6 +65,7 @@
 #define V_MUL(vd, vs, vt)     MX_3R(0x12, 0x1, vd, vs, vt, DF_W)
 #define DOTPS(vd, vs, vt, df) MX_3R(0x12, 0x8, vd, vs, vt, df)
 #define DADDS(vd, vs, vt, df) MX_3R(0x12, 0x9, vd, vs, vt, df)
+#define DOTPU(vd, vs, vt, df) MX_3R(0x12, 0xa, vd, vs, vt, df)
 
 /* 3RFP Q-format (grp 0x18): minor5 = 10100 (MULQ), low bit = 0 for .h, 1 for .w */
 #define MULQ_H(vd, vs, vt) \
@@ -115,11 +118,13 @@
 /* XORIB: 011100 | 11 | imm:8 | vs | vd | 110000 ; d.b = s.b ^ imm */
 #define XORIB(vd, vs, imm) \
 	".word (0x1c<<26)|(0x3<<24)|((" MX_S(imm) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|0x30\n\t"
-/* SRAI / SRARI: 011100 | df:2 | 00 / 01 | imm:6 | vs | vd | 111001 */
+/* SRAI / SRARI / SRLI: 011100 | df:2 | 00 / 01 / 10 | imm:6 | vs | vd | 111001 */
 #define SRAI(vd, vs, n, df) \
 	".word (0x1c<<26)|((" MX_S(df) ")<<24)|((" MX_S(n) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|0x39\n\t"
 #define SRARI(vd, vs, n, df) \
 	".word (0x1c<<26)|((" MX_S(df) ")<<24)|(1<<22)|((" MX_S(n) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|0x39\n\t"
+#define SRLI(vd, vs, n, df) \
+	".word (0x1c<<26)|((" MX_S(df) ")<<24)|(2<<22)|((" MX_S(n) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|0x39\n\t"
 /* LI: 011100 | imm:s15 | vd | 0011 | df */
 #define LI(vd, imm, df) \
 	".word (0x1c<<26)|(((" MX_S(imm) ")&0x7fff)<<11)|((" MX_S(vd) ")<<6)|(0x3<<2)|(" MX_S(df) ")\n\t"

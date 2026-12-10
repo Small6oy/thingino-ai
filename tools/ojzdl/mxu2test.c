@@ -87,6 +87,11 @@ int main(void)
 		for (i = 0; i < 8; i++)
 			w.h[i] = (int16_t)(uint16_t)(d0.h[i] + s.b[2 * i] * t.b[2 * i] + s.b[2 * i + 1] * t.b[2 * i + 1]);
 		check("DADDS.h", &d, &w, it);
+		/* DOTPU.h: unsigned bytes (the resize's horizontal pass) */
+		d = d0; RUN3(DOTPU(1, 2, 3, DF_H), &d, &s, &t, &r);
+		for (i = 0; i < 8; i++)
+			w.h[i] = (int16_t)(uint16_t)(s.u[2 * i] * t.u[2 * i] + s.u[2 * i + 1] * t.u[2 * i + 1]);
+		check("DOTPU.h", &d, &w, it);
 
 		/* ADD.h / SUB.h (wrapping), SUB order */
 		d = d0; RUN3(ADD(1, 2, 3, DF_H), &d, &s, &t, &r);
@@ -225,6 +230,9 @@ int main(void)
 		d = d0; RUN3(SRARI(1, 2, 2, DF_H), &d, &s, &t, &r);
 		for (i = 0; i < 8; i++) w.h[i] = (int16_t)((s.h[i] >> 2) + ((s.h[i] >> 1) & 1));
 		check("SRARI.h 2", &d, &w, it);
+		d = d0; RUN3(SRLI(1, 2, 4, DF_H), &d, &s, &t, &r);
+		for (i = 0; i < 8; i++) w.h[i] = (int16_t)((uint16_t)s.h[i] >> 4);
+		check("SRLI.h 4", &d, &w, it);
 
 		/* REPI.h lane 5, LI.h -16 */
 		d = d0; RUN3(REPI(1, 2, 5, DF_H), &d, &s, &t, &r);
