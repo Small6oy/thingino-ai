@@ -25,6 +25,7 @@
  *   REPI.h imm         d[*] = s.h[imm]
  *   LI imm             d[*] = imm (sign-extended 15-bit)
  *   LU1Q / SU1Q        128-bit load/store, any alignment, byte offset s10
+ *   LU1QX / SU1QX      the same at base + index register
  *
  * Vector registers are named by number 0..31. GPR operands must be fixed
  * registers: bind the C variable with `register T *p __asm__("$8")` and pass
@@ -102,6 +103,9 @@
 /* LU1QX: 011100 | base | index | 00000 | vd | 000111 ; address = base + index */
 #define LU1QX(vd, base, index) \
 	".word (0x1c<<26)|((" MX_S(base) ")<<21)|((" MX_S(index) ")<<16)|((" MX_S(vd) ")<<6)|0x07\n\t"
+/* SU1QX: 011100 | base | index | 00100 | vd | 000111 ; address = base + index */
+#define SU1QX(vd, base, index) \
+	".word (0x1c<<26)|((" MX_S(base) ")<<21)|((" MX_S(index) ")<<16)|(0x4<<11)|((" MX_S(vd) ")<<6)|0x07\n\t"
 /* REPI: 011100 | df:2 | imm:8 | vs | vd | 110101 */
 #define REPI(vd, vs, imm, df) \
 	".word (0x1c<<26)|((" MX_S(df) ")<<24)|((" MX_S(imm) ")<<16)|((" MX_S(vs) ")<<11)|((" MX_S(vd) ")<<6)|0x35\n\t"

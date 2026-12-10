@@ -243,8 +243,9 @@ size_t ojzdl_pw_mxu2(const int8_t *x, size_t npx, int ci, const int8_t *wp, int 
 }
 
 /* ---------------------------------------------------------------- depthwise
- * Register map: v0,v1 acc; v2..v7 temps; v8..v17 weights (5 pairs x lo/hi);
- * v18..v27 requant constants as for 1x1; v28/v29 interleave selectors.
+ * Register map: v0,v1 acc; v2..v7 temps; v8..v17 weights (5 pairs x lo/hi); v18..v27 requant
+ * constants as for 1x1; v28/v29 interleave selectors. ojzdl_dw_row_mxu2's second pixel B uses
+ * acc v5/v6, taps v7/v30 and temp v31.
  * Weight pair p, half h is at 32p + 16h of the group's 160 bytes [fmt: Weight layouts].
  */
 static const uint8_t ilv_lo[16] __attribute__((aligned(16))) = {
@@ -264,44 +265,117 @@ static const uint8_t ilv_hi[16] __attribute__((aligned(16))) = {
 	SHUFV(4, 3, 2, 28) SHUFV(5, 3, 2, 29)                           \
 	OP(0, 8 + 2 * (p), 4, DF_H) OP(1, 9 + 2 * (p), 5, DF_H)
 
+/* Two pixels per block, A and the next output pixel B. Each step loads both pixels' tap pair,
+ * then interleaves and accumulates both, so each pixel's dependent SHUFV -> DADDS.h -> requant
+ * chain overlaps the other's (one pixel alone waits on each result on the in-order core).
+ *   A: acc v0/v1, taps v2/v3, temp v4      B: acc v5/v6, taps v7/v30, temp v31
+ * The second SHUFV of a pair writes over the tap it reads (SHUFV reads both sources first;
+ * mxu2test "SHUFV vd=vt").
+ * GPRs: rows GP0..GP2 at pixel A; GP3..GP6 = c, 2c, 3c, 4c; GP7 = A's output, B's is at
+ * GP7 + c. A's taps are at column offsets 0, c, 2c; B's at c, 2c, 3c (stride 1) or 2c, 3c,
+ * 4c (stride 2). */
+#define DW2_PAIR(p, OP, LA0, LA1, LB0, LB1)                                         \
+	LA0 LA1 LB0 LB1                                                             \
+	SHUFV(4, 3, 2, 28) SHUFV(31, 30, 7, 28)                                     \
+	SHUFV(2, 3, 2, 29) SHUFV(7, 30, 7, 29)                                      \
+	OP(0, 8 + 2 * (p), 4, DF_H) OP(5, 8 + 2 * (p), 31, DF_H)                    \
+	OP(1, 9 + 2 * (p), 2, DF_H) OP(6, 9 + 2 * (p), 7, DF_H)
+/* tap 8 paired with itself; the pad slot's weight is 0 */
+#define DW2_PAD(LA, LB)                                                             \
+	LA LB                                                                       \
+	SHUFV(2, 3, 3, 28) SHUFV(7, 30, 30, 28)                                     \
+	SHUFV(4, 3, 3, 29) SHUFV(31, 30, 30, 29)                                    \
+	DADDS(0, 16, 2, DF_H) DADDS(5, 16, 7, DF_H)                                 \
+	DADDS(1, 17, 4, DF_H) DADDS(6, 17, 31, DF_H)
+/* REQ_OUT of A (v0, v1) and B (v5, v6), interleaved, each narrowed in place */
+#define DW2_REQ                                                                     \
+	ADD(0, 0, 18, DF_H) ADD(5, 5, 18, DF_H) ADD(1, 1, 19, DF_H) ADD(6, 6, 19, DF_H) \
+	MULQ_H(0, 0, 20) MULQ_H(5, 5, 20) MULQ_H(1, 1, 21) MULQ_H(6, 6, 21)         \
+	SRAR(0, 0, 22, DF_H) SRAR(5, 5, 22, DF_H) SRAR(1, 1, 23, DF_H) SRAR(6, 6, 23, DF_H) \
+	MAXS(0, 0, 26, DF_H) MAXS(5, 5, 26, DF_H) MAXS(1, 1, 26, DF_H) MAXS(6, 6, 26, DF_H) \
+	SUB(0, 0, 24, DF_H) SUB(5, 5, 24, DF_H) SUB(1, 1, 24, DF_H) SUB(6, 6, 24, DF_H) \
+	MINS(0, 0, 27, DF_H) MINS(5, 5, 27, DF_H) MINS(1, 1, 27, DF_H) MINS(6, 6, 27, DF_H) \
+	SHUFV(0, 1, 0, 25) SHUFV(5, 6, 5, 25)                                       \
+	SU1Q(0, 0, GP7) SU1QX(5, GP7, GP3)
+/* taps t0..t8 = rows 0..2 x columns 0..2, paired (t0 t1) (t2 t3) (t4 t5) (t6 t7) (t8 pad);
+ * B0..B2 = the index registers of B's columns: GP3..GP5 at stride 1, GP4..GP6 at stride 2 */
+#define DW2_ROW(B0, B1, B2)                                                                        \
+	DW2_PAIR(0, DOTPS, TAP0(2, GP0), TAP1(3, GP0), LU1QX(7, GP0, B0), LU1QX(30, GP0, B1))         \
+	DW2_PAIR(1, DADDS, TAP2(2, GP0), TAP0(3, GP1), LU1QX(7, GP0, B2), LU1QX(30, GP1, B0))         \
+	DW2_PAIR(2, DADDS, TAP1(2, GP1), TAP2(3, GP1), LU1QX(7, GP1, B1), LU1QX(30, GP1, B2))         \
+	DW2_PAIR(3, DADDS, TAP0(2, GP2), TAP1(3, GP2), LU1QX(7, GP2, B0), LU1QX(30, GP2, B1))         \
+	DW2_PAD(TAP2(3, GP2), LU1QX(30, GP2, B2))                                                     \
+	DW2_REQ
+#define DW2_IN "r"(p0), "r"(p1), "r"(p2), "r"(rc1), "r"(rc2), "r"(rc3), "r"(rc4), "r"(o)
+
+/* Loop order. The 16-channel groups are the outer loop, so each group sweeps the three rows.
+ * When the rows (3 x (wo * stride + 2) * c bytes) are larger than DW_L1_ROWS, the output
+ * pixels go in chunks whose rows fit it, and every group sweeps a chunk before the next:
+ * otherwise each group re-reads the whole rows from memory (wide rows ran at ~4x the cycles
+ * per pixel on a T31N). */
+#define DW_L1_ROWS 16384
+
 void ojzdl_dw_row_mxu2(const int8_t *r0, const int8_t *r1, const int8_t *r2, int wo, int c,
                        int stride, const int8_t *wt, const uint8_t *bias, const uint8_t *mult,
                        const uint8_t *shift, int bits, int8_t *dst)
 {
-	int g, ox;
-	size_t c1 = (size_t)c, c2 = 2 * (size_t)c;
+	int g, ox, x0, x1, chunk = wo;
+	size_t c1 = (size_t)c, c2 = 2 * (size_t)c, c3 = 3 * (size_t)c, c4 = 4 * (size_t)c;
+	if (3 * ((size_t)wo * (size_t)stride + 2) * c1 > DW_L1_ROWS) {
+		chunk = (int)(DW_L1_ROWS / (3 * (size_t)stride * c1)) & ~1; /* even: pairs never straddle */
+		if (chunk < 2)
+			chunk = 2;
+	}
 	load_out_consts(bits);
 	{
 		register const void *a __asm__("$8") = ilv_lo;
 		register const void *b __asm__("$9") = ilv_hi;
 		__asm__ volatile(LU1Q(28, 0, GP0) LU1Q(29, 0, GP1) : : "r"(a), "r"(b) : "memory");
 	}
-	for (g = 0; g < c / 16; g++) {
-		load_requant(bias, mult, shift, g);
-		{
-			register const int8_t *w __asm__("$8") = wt + 160 * g;
-			__asm__ volatile(LU1Q(8, 0, GP0) LU1Q(9, 16, GP0) LU1Q(10, 32, GP0) LU1Q(11, 48, GP0)
-			                 LU1Q(12, 64, GP0) LU1Q(13, 80, GP0) LU1Q(14, 96, GP0) LU1Q(15, 112, GP0)
-			                 LU1Q(16, 128, GP0) LU1Q(17, 144, GP0)
-			                 : : "r"(w) : "memory");
-		}
-		for (ox = 0; ox < wo; ox++) {
-			size_t off = (size_t)ox * (size_t)stride * c1 + (size_t)16 * g;
-			register const int8_t *p0 __asm__("$8") = r0 + off;
-			register const int8_t *p1 __asm__("$9") = r1 + off;
-			register const int8_t *p2 __asm__("$10") = r2 + off;
-			register size_t rc1 __asm__("$11") = c1;
-			register size_t rc2 __asm__("$12") = c2;
-			register int8_t *o __asm__("$13") = dst + (size_t)ox * c1 + (size_t)16 * g;
-			__asm__ volatile(
-				TAP0(2, GP0) TAP1(3, GP0) DW_ACC(0, DOTPS)   /* t0 t1 */
-				TAP2(2, GP0) TAP0(3, GP1) DW_ACC(1, DADDS)   /* t2 t3 */
-				TAP1(2, GP1) TAP2(3, GP1) DW_ACC(2, DADDS)   /* t4 t5 */
-				TAP0(2, GP2) TAP1(3, GP2) DW_ACC(3, DADDS)   /* t6 t7 */
-				TAP2(3, GP2) SHUFV(2, 3, 3, 28) SHUFV(4, 3, 3, 29) /* pad t8: pad weight is 0 */
-				DADDS(0, 16, 2, DF_H) DADDS(1, 17, 4, DF_H)
-				REQ_OUT(0, 1, 6, GP5)
-				: : "r"(p0), "r"(p1), "r"(p2), "r"(rc1), "r"(rc2), "r"(o) : "memory");
+	for (x0 = 0; x0 < wo; x0 = x1) {
+		x1 = wo - x0 > chunk ? x0 + chunk : wo;
+		for (g = 0; g < c / 16; g++) {
+			load_requant(bias, mult, shift, g);
+			{
+				register const int8_t *w __asm__("$8") = wt + 160 * g;
+				__asm__ volatile(LU1Q(8, 0, GP0) LU1Q(9, 16, GP0) LU1Q(10, 32, GP0) LU1Q(11, 48, GP0)
+				                 LU1Q(12, 64, GP0) LU1Q(13, 80, GP0) LU1Q(14, 96, GP0) LU1Q(15, 112, GP0)
+				                 LU1Q(16, 128, GP0) LU1Q(17, 144, GP0)
+				                 : : "r"(w) : "memory");
+			}
+			for (ox = x0; ox + 2 <= x1; ox += 2) {
+				size_t off = (size_t)ox * (size_t)stride * c1 + (size_t)16 * g;
+				register const int8_t *p0 __asm__("$8") = r0 + off;
+				register const int8_t *p1 __asm__("$9") = r1 + off;
+				register const int8_t *p2 __asm__("$10") = r2 + off;
+				register size_t rc1 __asm__("$11") = c1;
+				register size_t rc2 __asm__("$12") = c2;
+				register size_t rc3 __asm__("$13") = c3;
+				register size_t rc4 __asm__("$14") = c4;
+				register int8_t *o __asm__("$15") = dst + (size_t)ox * c1 + (size_t)16 * g;
+				if (stride == 1)
+					__asm__ volatile(DW2_ROW(GP3, GP4, GP5) : : DW2_IN : "memory");
+				else
+					__asm__ volatile(DW2_ROW(GP4, GP5, GP6) : : DW2_IN : "memory");
+			}
+			if (ox < x1) { /* odd wo: the last pixel alone */
+				size_t off = (size_t)ox * (size_t)stride * c1 + (size_t)16 * g;
+				register const int8_t *p0 __asm__("$8") = r0 + off;
+				register const int8_t *p1 __asm__("$9") = r1 + off;
+				register const int8_t *p2 __asm__("$10") = r2 + off;
+				register size_t rc1 __asm__("$11") = c1;
+				register size_t rc2 __asm__("$12") = c2;
+				register int8_t *o __asm__("$13") = dst + (size_t)ox * c1 + (size_t)16 * g;
+				__asm__ volatile(
+					TAP0(2, GP0) TAP1(3, GP0) DW_ACC(0, DOTPS)   /* t0 t1 */
+					TAP2(2, GP0) TAP0(3, GP1) DW_ACC(1, DADDS)   /* t2 t3 */
+					TAP1(2, GP1) TAP2(3, GP1) DW_ACC(2, DADDS)   /* t4 t5 */
+					TAP0(2, GP2) TAP1(3, GP2) DW_ACC(3, DADDS)   /* t6 t7 */
+					TAP2(3, GP2) SHUFV(2, 3, 3, 28) SHUFV(4, 3, 3, 29) /* pad t8: pad weight is 0 */
+					DADDS(0, 16, 2, DF_H) DADDS(1, 17, 4, DF_H)
+					REQ_OUT(0, 1, 6, GP5)
+					: : "r"(p0), "r"(p1), "r"(p2), "r"(rc1), "r"(rc2), "r"(o) : "memory");
+			}
 		}
 	}
 }

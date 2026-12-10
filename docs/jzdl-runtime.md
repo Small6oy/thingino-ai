@@ -77,7 +77,7 @@ libjzdl's code was only scanned to see which instructions it uses (`tools/ojzdl/
 |---|---|
 | 1×1 (53, 74) | 4 pixels × 32 outputs per block (two 16-output groups; a last group of 16 uses 4 × 16). Each weight block is loaded once per input pair; `REPI.h` broadcasts each pixel's input pair to 16 `DADDS.h`. When the input is over 16 KB, the weights are under 32 KB and co > 32, the pixels go in ~4 KB L1 chunks, and every output group sweeps a chunk before the next. Requant: `ADD`, `MULQ.h`, `SRAR.h`, clamp, `SHUFV` narrow, store. |
 | 1×1 + pool (74) | Fused: convolve two input rows into a small scratch buffer, then `MAXS.b` pools them into one output row. |
-| Depthwise (73) | 3-row L1 ring buffer (`ojzdl_dw_row_mxu2`); the 10 weight vectors stay in registers per 16 channels. Per pixel: 9 tap loads, `SHUFV` interleaves the tap pairs, then `DOTPS`/`DADDS` and the same requant. |
+| Depthwise (73) | 3-row L1 ring buffer (`ojzdl_dw_row_mxu2`); the 10 weight vectors stay in registers per 16 channels. Per pixel: 9 tap loads, `SHUFV` interleaves the tap pairs, then `DOTPS`/`DADDS` and the same requant. Two output pixels per `asm` block (an odd last pixel alone), their chains interleaved; rows over 16 KB go in column chunks. |
 | First conv (46) | 3-row L1 ring buffer (`ojzdl_first_mxu2`). Each kernel row is 9 contiguous HWC bytes, so it is the 1×1 scheme with rows as inputs. The Q31 requant is vectorised too: `DOTPS.w` widens even and odd outputs to words, then `ADD`, `MULQ.w`, `SRAR.w`, clamp, and `SHUFV` + `ORV` narrow. |
 | Heads (51) | 32-pixel strip-tiled `ojzdl_head4x4_mxu2` (`DOTPS.h`, then `DADDS.w` against a ones vector for an exact int32 sum, with hoisted controls, interleaved horizontal sums, and `nc == 1/2/3` unrolls), followed by vectorized float scale (`ojzdl_head_scale_mxu2`). |
 | Concat (71) | Vectorized strided row copy (`ojzdl_copy_rows_mxu2`, 16/32/64-byte `LU1Q`/`SU1Q` paths). |
@@ -193,6 +193,35 @@ The old 1×1 step already issued back to back: 8 independent accumulators cover 
 
 **Still slow.** The ci = 16 layers at 104×80 stay at ~3.5–3.9 GMAC/s: with one 16-byte chunk per block, zeroing and requant dominate.
 
+## Depthwise: two pixels per block (2026-12-10)
+
+`ojzdl_dw_row_mxu2` ran one output pixel per `asm` block. A 16-channel pixel is:
+- 9 tap loads and 10 `SHUFV`;
+- per half, a 5-deep `DADDS.h` chain (5.8-cycle latency each);
+- a serial requant.
+
+So the in-order core mostly waited: ~81 cycles per 16-channel pixel for ~45 instructions.
+
+**Two pixels per block** (`DW2_ROW`):
+- Pixel A and the next output pixel B (accumulators v5/v6, taps v7/v30, temp v31) load their tap pair, then interleave and accumulate step by step, and run their requants side by side.
+- The second `SHUFV` of a pair writes over the tap it reads.
+- B is stored with the indexed store `SU1QX`, new in `mxu2.h` and checked in `mxu2test`.
+- An odd last pixel uses the one-pixel block.
+
+**Column chunks:** when the three rows are over 16 KB, every 16-channel group sweeps a chunk of output pixels while its rows are in L1. Before, each group re-read the whole rows, at ~4× the cycles per pixel.
+
+**Results:**
+- **Kernel alone** (`dwtest` at yoloxn3's shapes, rows in L1): 81 → 54 cycles per 16-channel pixel.
+- **Old vs new kernel, same binary** (c 16–512 × wo 13–104 × stride 1 and 2, 80 shapes, 0 mismatches): median 0.75, range 0.54–0.96. Largest win: 104 px, c 512, stride 2 went 18.2 → 9.9 ms.
+- **In the nets** (T31N, `S31raptor` stopped, `-t` sums): depthwise 11.1 → 8.8 ms (yoloxn3, yoloxn), 9.1 → 7.1 (persondet), 9.1 → 7.3 (yolov5).
+
+**Tried and rejected**, measured in the net on yoloxn3, depthwise 8.8 ms with the new kernel:
+- reading interior pixels straight from the input instead of the ring copy: 9.6 ms (the strided reads miss and stall the kernel, while the copy streams each row once);
+- the ring copy with `ojzdl_copy_rows_mxu2`: no change, since the copy is DRAM-bound;
+- `pref` on the next input rows: 9.7 ms.
+
+**Exactness:** `dwtest` (new): 1120 cases against the C arithmetic. `gate.sh` PASS.
+
 ## Next
 
 - **8-bit kernels.** Wyze Cam v3, 2026-11-25, forward only, fastest of 5–10, raptor running (rvd with JZDL detection, so both runtimes share the CPU with it):
@@ -211,5 +240,5 @@ The old 1×1 step already issued back to back: 8 independent accumulators cover 
 - **Upstream:** propose the raptor-hal backend and a Buildroot option to choose it.
 - **yolov5 speed:** about 13 ms behind libjzdl. Its many narrow 1×1 layers and the add (still C) are the candidates. On a T31N with raptor stopped (2026-12-09), ojzdl was already ahead before the 4 × 32 1×1 blocks: libjzdl 134.5, ojzdl 116.2 → 95.6 ms. The gap above was measured on the v3 with rvd running and hasn't been re-measured there.
 - **Speed:** after the 4 × 32 1×1 blocks, yoloxn3's 1×1 layers are 49 of ~75 ms (T31N, raptor stopped, `-t` sum).
-  - Depthwise (9–11 ms in these models) runs one pixel per `asm` block, so its 5-deep `DADDS.h` chain and the requant chain are serial. Interleaving two pixels is the next candidate.
+  - Depthwise: two pixels per block since 2026-12-10 (above). The ring row copy left in it is DRAM fetch.
   - The ci = 16 1×1 layers could start their accumulators with the first step instead of zeroing them. That needs `DOTPS.h`'s wrap at (−128·−128)·2 checked first.
