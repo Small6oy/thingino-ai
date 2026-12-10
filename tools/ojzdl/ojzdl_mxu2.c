@@ -1012,31 +1012,59 @@ size_t ojzdl_add_rows_mxu2(const int8_t *a, const int8_t *b, size_t npx, size_t 
 	return c16;
 }
 
-#define PW_QS_FMAX(lo_nonzero) \
-	V_FMAX(12, 12, 29) V_FMAX(13, 13, 29) V_FMAX(14, 14, 29) V_FMAX(15, 15, 29)
+/* ---------------------------------------------------------------- OGX DADDS.h QSUM
+ * Shared by OGX's 1x1 and 3x3 depthwise --target t31 paths: uint8 input in [x_lo, x_hi] <= 127,
+ * int16 sums that wrap (S_max - S_min <= 65535 per channel, so acc - mid is the exact sum - mid),
+ * then r2 = 4 (acc - mid) + bfp (bfp = B + 128 T + 4 mid, 16 outputs permuted even/odd as the
+ * DOTPS.w widening leaves them), u = trunc(min(max(r2 * rcp, lo), hi)).
+ *
+ * The epilogue clamps once in float: FMAX(r2 * rcp, flo) with flo = (float)lo. It gives the
+ * bytes of the int MAXS(r2, 0) + [FMAX lo] it replaces: rcp >= 0 (qs_fit_rcp; 0 only when hi is 0)
+ * and lo >= 0, so for r2 >= 0 both are r2 * rcp clamped to lo, and for r2 < 0 both end at
+ * max(<= 0, lo) = lo (or -0.0 vs +0.0 when lo = 0, which V_TRUNC turns into the same 0). */
 
-#define PW_QS_OUT(acc_lo, acc_hi, base, WITH_FMAX) \
-	SUB(acc_lo, acc_lo, 18, DF_H) SUB(acc_hi, acc_hi, 19, DF_H) \
-	DOTPS(12, acc_lo, 24, DF_W) DOTPS(13, acc_lo, 25, DF_W) \
-	DOTPS(14, acc_hi, 24, DF_W) DOTPS(15, acc_hi, 25, DF_W) \
-	ADD(12, 12, 20, DF_W) ADD(13, 13, 21, DF_W) ADD(14, 14, 22, DF_W) ADD(15, 15, 23, DF_W) \
-	MAXS(12, 12, 28, DF_W) MAXS(13, 13, 28, DF_W) MAXS(14, 14, 28, DF_W) MAXS(15, 15, 28, DF_W) \
-	V_CVTS(12, 12) V_CVTS(13, 13) V_CVTS(14, 14) V_CVTS(15, 15) \
-	V_FMUL(12, 12, 8) V_FMUL(13, 13, 9) V_FMUL(14, 14, 10) V_FMUL(15, 15, 11) \
-	WITH_FMAX \
-	V_FMIN(12, 12, 30) V_FMIN(13, 13, 30) V_FMIN(14, 14, 30) V_FMIN(15, 15, 30) \
-	V_TRUNC(12, 12) V_TRUNC(13, 13) V_TRUNC(14, 14) V_TRUNC(15, 15) \
-	SHUFV(16, 13, 12, 26) SHUFV(17, 15, 14, 27) \
-	ORV(16, 16, 17) SU1Q(16, 0, base)
+/* the four r2 vectors of a pixel (d0..d3, loaded with bfp) += 4 (acc - mid) of its (lo, hi),
+ * with mask_even4 / mask_odd4 in me / mo */
+#define QS_R2(lo, hi, d0, d1, d2, d3, me, mo)                                                     \
+	DADDS(d0, lo, me, DF_W) DADDS(d1, lo, mo, DF_W) DADDS(d2, hi, me, DF_W) DADDS(d3, hi, mo, DF_W)
+#define QS_LOAD4(d0, d1, d2, d3, off, R)                                                          \
+	LU1Q(d0, (off), R) LU1Q(d1, (off) + 16, R) LU1Q(d2, (off) + 32, R) LU1Q(d3, (off) + 48, R)
+/* r2 -> clamped, truncated int32 of A (a0..a3) and B (b0..b3) with rcp in r0..r3 */
+#define QS_EPI2(a0, a1, a2, a3, b0, b1, b2, b3, r0, r1, r2, r3)                                   \
+	V_CVTS(a0, a0) V_CVTS(b0, b0) V_CVTS(a1, a1) V_CVTS(b1, b1)                                 \
+	V_CVTS(a2, a2) V_CVTS(b2, b2) V_CVTS(a3, a3) V_CVTS(b3, b3)                                 \
+	V_FMUL(a0, a0, r0) V_FMUL(b0, b0, r0) V_FMUL(a1, a1, r1) V_FMUL(b1, b1, r1)                 \
+	V_FMUL(a2, a2, r2) V_FMUL(b2, b2, r2) V_FMUL(a3, a3, r3) V_FMUL(b3, b3, r3)                 \
+	V_FMAX(a0, a0, 30) V_FMAX(b0, b0, 30) V_FMAX(a1, a1, 30) V_FMAX(b1, b1, 30)                 \
+	V_FMAX(a2, a2, 30) V_FMAX(b2, b2, 30) V_FMAX(a3, a3, 30) V_FMAX(b3, b3, 30)                 \
+	V_FMIN(a0, a0, 31) V_FMIN(b0, b0, 31) V_FMIN(a1, a1, 31) V_FMIN(b1, b1, 31)                 \
+	V_FMIN(a2, a2, 31) V_FMIN(b2, b2, 31) V_FMIN(a3, a3, 31) V_FMIN(b3, b3, 31)                 \
+	V_TRUNC(a0, a0) V_TRUNC(b0, b0) V_TRUNC(a1, a1) V_TRUNC(b1, b1)                             \
+	V_TRUNC(a2, a2) V_TRUNC(b2, b2) V_TRUNC(a3, a3) V_TRUNC(b3, b3)
+/* narrow the 16 words d0..d3 (even, odd, even, odd outputs) to bytes in d0 (in place) with the
+ * selectors nsel_lo / nsel_hi in nl / nh */
+#define QS_NARROW(d0, d1, d2, d3, nl, nh) SHUFV(d0, d1, d0, nl) SHUFV(d2, d3, d2, nh) ORV(d0, d0, d2)
 
-size_t ojzdl_pw_dadds_qs_mxu2(const uint8_t *x, size_t npx, int ci, const int8_t *wp, int co,
-                              const int16_t *mid16, const int32_t *bfp, const float *rcpp,
-                              int lo, int hi, uint8_t *dst, size_t dst_stride)
+/* 4 x 16 block (the co % 32 == 16 tail; PW_STEP's map: v0..v7 accumulators, v8..v17 dot),
+ * requant two pixels at a time as the 4 x 32 block below: r2 of A / B in v8..v11 / v12..v15,
+ * rcp in the first pair's consumed accumulators v0..v3; held for the group: v18, v19 mid,
+ * v24, v25 mask_even4 / mask_odd4, v26, v27 narrowing selectors, v30 flo, v31 fhi. */
+#define PWQ16_PAIR(al, ah, bl, bh, OA, OB, LOADR)                                                 \
+	QS_LOAD4(8, 9, 10, 11, 0, GP4) QS_LOAD4(12, 13, 14, 15, 0, GP4)                           \
+	SUB(al, al, 18, DF_H) SUB(bl, bl, 18, DF_H) SUB(ah, ah, 19, DF_H) SUB(bh, bh, 19, DF_H)   \
+	QS_R2(al, ah, 8, 9, 10, 11, 24, 25) QS_R2(bl, bh, 12, 13, 14, 15, 24, 25)                 \
+	LOADR                                                                                     \
+	QS_EPI2(8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3)                                         \
+	QS_NARROW(8, 9, 10, 11, 26, 27) QS_NARROW(12, 13, 14, 15, 26, 27)                         \
+	SU1Q(8, 0, OA) SU1Q(12, 0, OB)
+
+/* blocks b0..b1 of the single 16-output group og */
+static void pwq16_group(const uint8_t *x, size_t b0, size_t b1, int ci, const int8_t *wp, int og,
+                        const int16_t *mid16, const int32_t *bfp, const float *rcpp,
+                        const float *flo, const float *fhi, uint8_t *dst, size_t dst_stride)
 {
-	size_t nblk = npx / 4, b;
-	int og, c0, ncp = ci / 2;
-	float flo[4] __attribute__((aligned(16))) = { (float)lo, (float)lo, (float)lo, (float)lo };
-	float fhi[4] __attribute__((aligned(16))) = { (float)hi, (float)hi, (float)hi, (float)hi };
+	size_t b;
+	int c0, ncp = ci / 2;
 
 	{
 		register const void *a0 __asm__("$8") = mask_even4;
@@ -1045,74 +1073,236 @@ size_t ojzdl_pw_dadds_qs_mxu2(const uint8_t *x, size_t npx, int ci, const int8_t
 		register const void *a3 __asm__("$11") = nsel_hi;
 		register const void *a4 __asm__("$12") = flo;
 		register const void *a5 __asm__("$13") = fhi;
+		register const int16_t *pm __asm__("$14") = mid16 + 16 * og;
 		__asm__ volatile(LU1Q(24, 0, GP0) LU1Q(25, 0, GP1) LU1Q(26, 0, GP2) LU1Q(27, 0, GP3)
-		                 LI(28, 0, DF_W) LU1Q(29, 0, GP4) LU1Q(30, 0, GP5)
-		                 : : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "m"(flo), "m"(fhi) : "memory");
+		                 LU1Q(30, 0, GP4) LU1Q(31, 0, GP5) LU1Q(18, 0, GP6) LU1Q(19, 16, GP6)
+		                 : : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(pm) : "memory");
 	}
-	for (og = 0; og < co / 16; og++) {
+	for (b = b0; b < b1; b++) {
+		const uint8_t *xb = x + b * 4 * (size_t)ci;
 		{
-			register const int16_t *pm __asm__("$8") = mid16 + 16 * og;
-			register const int32_t *pb __asm__("$9") = bfp + 16 * og;
-			__asm__ volatile(LU1Q(18, 0, GP0) LU1Q(19, 16, GP0)
-			                 LU1Q(20, 0, GP1) LU1Q(21, 16, GP1) LU1Q(22, 32, GP1) LU1Q(23, 48, GP1)
-			                 : : "r"(pm), "r"(pb) : "memory");
+			register const uint8_t *i0 __asm__("$8") = xb;
+			register const uint8_t *i1 __asm__("$9") = xb + ci;
+			register const uint8_t *i2 __asm__("$10") = xb + 2 * ci;
+			register const uint8_t *i3 __asm__("$11") = xb + 3 * ci;
+			register const int8_t *pw __asm__("$12") = wp + (size_t)og * (size_t)ncp * 32;
+			__asm__ volatile(LU1Q(10, 0, GP0) LU1Q(11, 0, GP1) LU1Q(12, 0, GP2) LU1Q(13, 0, GP3)
+			                 PW_STEP_OP(0, DOTPS) PW_STEP(1) PW_STEP(2) PW_STEP(3)
+			                 PW_STEP(4) PW_STEP(5) PW_STEP(6) PW_STEP(7)
+			                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw) : "memory");
 		}
-		for (b = 0; b < nblk; b++) {
-			const uint8_t *xb = x + b * 4 * (size_t)ci;
-			{
-				register const uint8_t *i0 __asm__("$8") = xb;
-				register const uint8_t *i1 __asm__("$9") = xb + ci;
-				register const uint8_t *i2 __asm__("$10") = xb + 2 * ci;
-				register const uint8_t *i3 __asm__("$11") = xb + 3 * ci;
-				register const int8_t *pw __asm__("$12") = wp + (size_t)og * (size_t)ncp * 32;
-				__asm__ volatile(LU1Q(10, 0, GP0) LU1Q(11, 0, GP1) LU1Q(12, 0, GP2) LU1Q(13, 0, GP3)
-				                 PW_STEP_OP(0, DOTPS) PW_STEP(1) PW_STEP(2) PW_STEP(3)
-				                 PW_STEP(4) PW_STEP(5) PW_STEP(6) PW_STEP(7)
-				                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw) : "memory");
-			}
-			for (c0 = 16; c0 < ci; c0 += 16) {
-				register const uint8_t *i0 __asm__("$8") = xb + c0;
-				register const uint8_t *i1 __asm__("$9") = xb + ci + c0;
-				register const uint8_t *i2 __asm__("$10") = xb + 2 * ci + c0;
-				register const uint8_t *i3 __asm__("$11") = xb + 3 * ci + c0;
-				register const int8_t *pw __asm__("$12") = wp + ((size_t)og * ncp + c0 / 2) * 32;
-				__asm__ volatile(LU1Q(10, 0, GP0) LU1Q(11, 0, GP1) LU1Q(12, 0, GP2) LU1Q(13, 0, GP3)
-				                 PW_STEP(0) PW_STEP(1) PW_STEP(2) PW_STEP(3)
-				                 PW_STEP(4) PW_STEP(5) PW_STEP(6) PW_STEP(7)
-				                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw) : "memory");
-			}
-			{
-				uint8_t *d0 = dst + b * 4 * dst_stride + (size_t)og * 16;
-				register uint8_t *o0 __asm__("$8") = d0;
-				register uint8_t *o1 __asm__("$9") = d0 + dst_stride;
-				register uint8_t *o2 __asm__("$10") = o1 + dst_stride;
-				register uint8_t *o3 __asm__("$11") = o2 + dst_stride;
-				register const float *pr __asm__("$12") = rcpp + 16 * og;
-				if (lo == 0)
-					__asm__ volatile(LU1Q(8, 0, GP4) LU1Q(9, 16, GP4) LU1Q(10, 32, GP4) LU1Q(11, 48, GP4)
-					                 PW_QS_OUT(0, 1, GP0, ) PW_QS_OUT(2, 3, GP1, )
-					                 PW_QS_OUT(4, 5, GP2, ) PW_QS_OUT(6, 7, GP3, )
-					                 : : "r"(o0), "r"(o1), "r"(o2), "r"(o3), "r"(pr) : "memory");
-				else
-					__asm__ volatile(LU1Q(8, 0, GP4) LU1Q(9, 16, GP4) LU1Q(10, 32, GP4) LU1Q(11, 48, GP4)
-					                 PW_QS_OUT(0, 1, GP0, PW_QS_FMAX(1)) PW_QS_OUT(2, 3, GP1, PW_QS_FMAX(1))
-					                 PW_QS_OUT(4, 5, GP2, PW_QS_FMAX(1)) PW_QS_OUT(6, 7, GP3, PW_QS_FMAX(1))
-					                 : : "r"(o0), "r"(o1), "r"(o2), "r"(o3), "r"(pr) : "memory");
-			}
+		for (c0 = 16; c0 < ci; c0 += 16) {
+			register const uint8_t *i0 __asm__("$8") = xb + c0;
+			register const uint8_t *i1 __asm__("$9") = xb + ci + c0;
+			register const uint8_t *i2 __asm__("$10") = xb + 2 * ci + c0;
+			register const uint8_t *i3 __asm__("$11") = xb + 3 * ci + c0;
+			register const int8_t *pw __asm__("$12") = wp + ((size_t)og * ncp + c0 / 2) * 32;
+			__asm__ volatile(LU1Q(10, 0, GP0) LU1Q(11, 0, GP1) LU1Q(12, 0, GP2) LU1Q(13, 0, GP3)
+			                 PW_STEP(0) PW_STEP(1) PW_STEP(2) PW_STEP(3)
+			                 PW_STEP(4) PW_STEP(5) PW_STEP(6) PW_STEP(7)
+			                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw) : "memory");
 		}
+		{
+			uint8_t *d0 = dst + b * 4 * dst_stride + (size_t)og * 16;
+			register uint8_t *o0 __asm__("$8") = d0;
+			register uint8_t *o1 __asm__("$9") = d0 + dst_stride;
+			register uint8_t *o2 __asm__("$10") = o1 + dst_stride;
+			register uint8_t *o3 __asm__("$11") = o2 + dst_stride;
+			register const int32_t *pb __asm__("$12") = bfp + 16 * og;
+			register const float *pr __asm__("$13") = rcpp + 16 * og;
+			__asm__ volatile(PWQ16_PAIR(0, 1, 2, 3, GP0, GP1, QS_LOAD4(0, 1, 2, 3, 0, GP5))
+			                 PWQ16_PAIR(4, 5, 6, 7, GP2, GP3, )
+			                 : : "r"(o0), "r"(o1), "r"(o2), "r"(o3), "r"(pb), "r"(pr) : "memory");
+		}
+	}
+}
+
+/* 1x1, 4 pixels x 32 outputs (groups og, og + 1), as ojzdl_pw_mxu2's pw32_block:
+ *   v0..v15  int16 accumulators, pixel p: v(4p)..v(4p+3) = outputs 0..7, 8..15, 16..23, 24..31
+ *   v16..v19 weight pairs of og (v16, v17) and og + 1 (v18, v19)
+ *   v20..v23 16 input bytes of pixels 0..3      v24..v27 broadcast input pair per pixel
+ * The first 16-input chunk writes the accumulators (DOTPS.h) instead of zeroing them.
+ * Requant, half h (outputs 16h..16h+15) of two pixels A and B at a time, eight independent
+ * vectors so the in-order core is not waiting on each one's latency chain:
+ *   v16..v19 / v20..v23 r2 of A / B (loaded with bfp, then DADDS.w adds 4 (acc - mid))
+ *   v24, v25 mid (lo, hi)    v26, v27 mask_even4 / mask_odd4 (reloaded: the dot uses v26, v27)
+ *   v28, v29 narrowing selectors    v30 flo    v31 fhi (held for the whole call)
+ *   rcp goes into the first pair's freed accumulators (r0..r3) and serves both pairs. */
+#define PWQ32_STEP(k, OP)                                                                         \
+	LU1Q(16, (k) * 32, GP4) LU1Q(17, (k) * 32 + 16, GP4)                                      \
+	LU1Q(18, (k) * 32, GP5) LU1Q(19, (k) * 32 + 16, GP5)                                      \
+	REPI(24, 20, k, DF_H) REPI(25, 21, k, DF_H)                                               \
+	REPI(26, 22, k, DF_H) REPI(27, 23, k, DF_H)                                               \
+	OP(0, 16, 24, DF_H) OP(1, 17, 24, DF_H) OP(2, 18, 24, DF_H) OP(3, 19, 24, DF_H)           \
+	OP(4, 16, 25, DF_H) OP(5, 17, 25, DF_H) OP(6, 18, 25, DF_H) OP(7, 19, 25, DF_H)           \
+	OP(8, 16, 26, DF_H) OP(9, 17, 26, DF_H) OP(10, 18, 26, DF_H) OP(11, 19, 26, DF_H)         \
+	OP(12, 16, 27, DF_H) OP(13, 17, 27, DF_H) OP(14, 18, 27, DF_H) OP(15, 19, 27, DF_H)
+#define PWQ32_CHUNK(OP0)                                                                          \
+	LU1Q(20, 0, GP0) LU1Q(21, 0, GP1) LU1Q(22, 0, GP2) LU1Q(23, 0, GP3)                       \
+	PWQ32_STEP(0, OP0) PWQ32_STEP(1, DADDS) PWQ32_STEP(2, DADDS) PWQ32_STEP(3, DADDS)         \
+	PWQ32_STEP(4, DADDS) PWQ32_STEP(5, DADDS) PWQ32_STEP(6, DADDS) PWQ32_STEP(7, DADDS)
+
+/* half h of pixels A (accumulators al, ah) and B (bl, bh) to GPRs OA, OB; mid in v24/v25,
+ * bfp at GP2; rcp in r0..r3 (LOADR loads it there from GP3 once A and B's accumulators,
+ * which the first pair passes as r0..r3, are consumed; the second pair finds it there) */
+#define PWQ32_PAIR(al, ah, bl, bh, OA, OB, h, r0, r1, r2, r3, LOADR)                             \
+	QS_LOAD4(16, 17, 18, 19, 64 * (h), GP2) QS_LOAD4(20, 21, 22, 23, 64 * (h), GP2)           \
+	SUB(al, al, 24, DF_H) SUB(bl, bl, 24, DF_H) SUB(ah, ah, 25, DF_H) SUB(bh, bh, 25, DF_H)   \
+	QS_R2(al, ah, 16, 17, 18, 19, 26, 27) QS_R2(bl, bh, 20, 21, 22, 23, 26, 27)               \
+	LOADR                                                                                     \
+	QS_EPI2(16, 17, 18, 19, 20, 21, 22, 23, r0, r1, r2, r3)                                   \
+	QS_NARROW(16, 17, 18, 19, 28, 29) QS_NARROW(20, 21, 22, 23, 28, 29)                       \
+	SU1Q(16, 16 * (h), OA) SU1Q(20, 16 * (h), OB)
+/* half h of the block: pixels (0, 1), then (2, 3) with the same rcp registers */
+#define PWQ32_HALF(h)                                                                             \
+	LU1Q(24, 32 * (h), GP1) LU1Q(25, 32 * (h) + 16, GP1)                                      \
+	PWQ32_PAIR(2 * (h), 2 * (h) + 1, 4 + 2 * (h), 5 + 2 * (h), GP4, GP5, h,                   \
+	           2 * (h), 2 * (h) + 1, 4 + 2 * (h), 5 + 2 * (h),                                \
+	           QS_LOAD4(2 * (h), 2 * (h) + 1, 4 + 2 * (h), 5 + 2 * (h), 64 * (h), GP3))       \
+	PWQ32_PAIR(8 + 2 * (h), 9 + 2 * (h), 12 + 2 * (h), 13 + 2 * (h), GP6, GP7, h,             \
+	           2 * (h), 2 * (h) + 1, 4 + 2 * (h), 5 + 2 * (h), )
+
+/* one block of 4 pixels x 32 outputs; wg = group og's weights (ci * 16 bytes per group);
+ * pm, pb, pr = og's first mid16, bfp, rcp; d0 = pixel 0's output og * 16 */
+static inline void pwq32_block(const uint8_t *xb, int ci, const int8_t *wg, const int16_t *pm,
+                               const int32_t *pb, const float *pr, uint8_t *d0, size_t dst_stride)
+{
+	int c0;
+	{
+		register const uint8_t *i0 __asm__("$8") = xb;
+		register const uint8_t *i1 __asm__("$9") = xb + ci;
+		register const uint8_t *i2 __asm__("$10") = xb + 2 * ci;
+		register const uint8_t *i3 __asm__("$11") = xb + 3 * ci;
+		register const int8_t *pw0 __asm__("$12") = wg;
+		register const int8_t *pw1 __asm__("$13") = wg + (size_t)ci * 16;
+		__asm__ volatile(PWQ32_CHUNK(DOTPS)
+		                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw0), "r"(pw1) : "memory");
+	}
+	for (c0 = 16; c0 < ci; c0 += 16) {
+		register const uint8_t *i0 __asm__("$8") = xb + c0;
+		register const uint8_t *i1 __asm__("$9") = xb + ci + c0;
+		register const uint8_t *i2 __asm__("$10") = xb + 2 * ci + c0;
+		register const uint8_t *i3 __asm__("$11") = xb + 3 * ci + c0;
+		register const int8_t *pw0 __asm__("$12") = wg + (size_t)c0 * 16;
+		register const int8_t *pw1 __asm__("$13") = pw0 + (size_t)ci * 16;
+		__asm__ volatile(PWQ32_CHUNK(DADDS)
+		                 : : "r"(i0), "r"(i1), "r"(i2), "r"(i3), "r"(pw0), "r"(pw1) : "memory");
+	}
+	{
+		register const int16_t *rk __asm__("$24") = mask_odd4;
+		register const void *pk __asm__("$8") = mask_even4;
+		register const int16_t *rm __asm__("$9") = pm;
+		register const int32_t *rb __asm__("$10") = pb;
+		register const float *rr __asm__("$11") = pr;
+		register uint8_t *o0 __asm__("$12") = d0;
+		register uint8_t *o1 __asm__("$13") = d0 + dst_stride;
+		register uint8_t *o2 __asm__("$14") = d0 + 2 * dst_stride;
+		register uint8_t *o3 __asm__("$15") = d0 + 3 * dst_stride;
+		__asm__ volatile(LU1Q(26, 0, GP0) LU1Q(27, 0, 24)
+		                 PWQ32_HALF(0) PWQ32_HALF(1)
+		                 : : "r"(pk), "r"(rk), "r"(rm), "r"(rb), "r"(rr), "r"(o0), "r"(o1), "r"(o2), "r"(o3)
+		                 : "memory");
+	}
+}
+
+/* Loop order as ojzdl_pw_mxu2 (PW_L1_INPUT): with an input over 16 KB, weights under 32 KB and
+ * co > 32, every output group sweeps a ~4 KB chunk of pixels while it is in L1. */
+size_t ojzdl_pw_dadds_qs_mxu2(const uint8_t *x, size_t npx, int ci, const int8_t *wp, int co,
+                              const int16_t *mid16, const int32_t *bfp, const float *rcpp,
+                              int lo, int hi, uint8_t *dst, size_t dst_stride)
+{
+	size_t nblk = npx / 4, chunk = nblk, gstride = (size_t)ci * 16, b0, b1, b;
+	int og, co32 = co & ~31;
+	float flo[4] __attribute__((aligned(16))) = { (float)lo, (float)lo, (float)lo, (float)lo };
+	float fhi[4] __attribute__((aligned(16))) = { (float)hi, (float)hi, (float)hi, (float)hi };
+
+	if (npx * (size_t)ci > PW_L1_INPUT && (size_t)ci * (size_t)co < PW_L1_WEIGHTS && co > 32)
+		chunk = PW_CHUNK / (4 * (size_t)ci);
+	for (b0 = 0; b0 < nblk; b0 = b1) {
+		b1 = nblk - b0 > chunk ? b0 + chunk : nblk;
+		if (co32 > 0) {
+			register const uint8_t *p0 __asm__("$8") = nsel_lo;
+			register const uint8_t *p1 __asm__("$9") = nsel_hi;
+			register const float *p2 __asm__("$10") = flo;
+			register const float *p3 __asm__("$11") = fhi;
+			__asm__ volatile(LU1Q(28, 0, GP0) LU1Q(29, 0, GP1) LU1Q(30, 0, GP2) LU1Q(31, 0, GP3)
+			                 : : "r"(p0), "r"(p1), "r"(p2), "r"(p3), "m"(flo), "m"(fhi) : "memory");
+			for (og = 0; og < co32 / 16; og += 2)
+				for (b = b0; b < b1; b++)
+					pwq32_block(x + b * 4 * (size_t)ci, ci, wp + (size_t)og * gstride,
+					            mid16 + 16 * og, bfp + 16 * og, rcpp + 16 * og,
+					            dst + b * 4 * dst_stride + (size_t)og * 16, dst_stride);
+		}
+		if (co32 < co) /* co % 32 == 16: the last group, 16 outputs */
+			pwq16_group(x, b0, b1, ci, wp, co32 / 16, mid16, bfp, rcpp, flo, fhi, dst, dst_stride);
 	}
 	return nblk * 4;
 }
+/* 3x3 depthwise, two output pixels per block, A and the next one B (as ojzdl_dw_row_mxu2):
+ * each step loads both pixels' tap pair, then interleaves and accumulates both, and the two
+ * requants run side by side, so one pixel's dependent chain overlaps the other's.
+ *   v8..v17  weights (5 pairs x lo/hi)   v18, v19 mid (lo, hi)
+ *   v24, v25 mask_even4 / mask_odd4      v26, v27 narrowing selectors
+ *   v28, v29 interleave selectors        v30 flo    v31 fhi
+ *   A: acc v0/v1, taps v2/v3, temp v4    B: acc v5/v6, taps v7/v20, temp v21
+ * Requant: r2 of A in v2, v3, v4, v22 and of B in v7, v20, v21, v23 (loaded with bfp), rcp in
+ * the consumed accumulators v0, v1, v5, v6 (shared by A and B).
+ * The second SHUFV of a pair writes over the tap it reads (SHUFV reads both sources first).
+ * GPRs: rows GP0..GP2 at pixel A; GP3..GP6 = c, 2c, 3c, 4c; GP7 = A's output; $24 = bfp,
+ * $25 = rcp, $16 = B's output offset (dst_stride). A's taps are at column offsets 0, c, 2c;
+ * B's at c, 2c, 3c (stride 1), 2c, 3c, 4c (stride 2), or 0, c, 2c with B's output offset 0 for
+ * a last, odd pixel (B repeats A and stores the same bytes). */
+#define QDW2_PAIR(p, OP, LA0, LA1, LB0, LB1)                                                     \
+	LA0 LA1 LB0 LB1                                                                          \
+	SHUFV(4, 3, 2, 28) SHUFV(21, 20, 7, 28)                                                  \
+	SHUFV(2, 3, 2, 29) SHUFV(7, 20, 7, 29)                                                   \
+	OP(0, 8 + 2 * (p), 4, DF_H) OP(5, 8 + 2 * (p), 21, DF_H)                                 \
+	OP(1, 9 + 2 * (p), 2, DF_H) OP(6, 9 + 2 * (p), 7, DF_H)
+/* tap 8 paired with itself; the pad slot's weight is 0 */
+#define QDW2_PAD(LA, LB)                                                                         \
+	LA LB                                                                                    \
+	SHUFV(2, 3, 3, 28) SHUFV(7, 20, 20, 28)                                                  \
+	SHUFV(4, 3, 3, 29) SHUFV(21, 20, 20, 29)                                                 \
+	DADDS(0, 16, 2, DF_H) DADDS(5, 16, 7, DF_H)                                              \
+	DADDS(1, 17, 4, DF_H) DADDS(6, 17, 21, DF_H)
+#define QDW2_REQ                                                                                 \
+	SUB(0, 0, 18, DF_H) SUB(5, 5, 18, DF_H) SUB(1, 1, 19, DF_H) SUB(6, 6, 19, DF_H)          \
+	QS_LOAD4(2, 3, 4, 22, 0, 24) QS_LOAD4(7, 20, 21, 23, 0, 24)                              \
+	QS_R2(0, 1, 2, 3, 4, 22, 24, 25) QS_R2(5, 6, 7, 20, 21, 23, 24, 25)                      \
+	QS_LOAD4(0, 1, 5, 6, 0, 25)                                                              \
+	QS_EPI2(2, 3, 4, 22, 7, 20, 21, 23, 0, 1, 5, 6)                                          \
+	QS_NARROW(2, 3, 4, 22, 26, 27) QS_NARROW(7, 20, 21, 23, 26, 27)                          \
+	SU1Q(2, 0, GP7) SU1QX(7, GP7, 16)
+/* B0..B2 = the index registers of B's columns */
+#define QDW2_ROW(B0, B1, B2)                                                                     \
+	QDW2_PAIR(0, DOTPS, TAP0(2, GP0), TAP1(3, GP0), LU1QX(7, GP0, B0), LU1QX(20, GP0, B1))   \
+	QDW2_PAIR(1, DADDS, TAP2(2, GP0), TAP0(3, GP1), LU1QX(7, GP0, B2), LU1QX(20, GP1, B0))   \
+	QDW2_PAIR(2, DADDS, TAP1(2, GP1), TAP2(3, GP1), LU1QX(7, GP1, B1), LU1QX(20, GP1, B2))   \
+	QDW2_PAIR(3, DADDS, TAP0(2, GP2), TAP1(3, GP2), LU1QX(7, GP2, B0), LU1QX(20, GP2, B1))   \
+	QDW2_PAD(TAP2(3, GP2), LU1QX(20, GP2, B2))                                               \
+	QDW2_REQ
+#define QDW2_IN "r"(p0), "r"(p1), "r"(p2), "r"(rc1), "r"(rc2), "r"(rc3), "r"(rc4), "r"(po), \
+	"r"(pb), "r"(pr), "r"(ob)
+
+/* Loop order: the 16-channel groups sweep the three rows; rows over QDW_L1_ROWS go in chunks of
+ * output pixels whose rows fit it, every group sweeping a chunk before the next, so the rows
+ * stay in L1 instead of coming from memory once per group (as ojzdl_dw_row_mxu2). */
+#define QDW_L1_ROWS 16384
 
 void ojzdl_dw_row_dadds_qs_mxu2(const uint8_t *r0, const uint8_t *r1, const uint8_t *r2, int wo, int c,
                                 int stride, const int8_t *wt, const int16_t *mid16, const int32_t *bfp,
                                 const float *rcpp, int lo, int hi, uint8_t *dst, size_t dst_stride)
 {
-	int g, ox;
-	size_t c1 = (size_t)c, c2 = 2 * (size_t)c;
+	int g, ox, x0, x1, chunk = wo;
+	size_t c1 = (size_t)c, c2 = 2 * (size_t)c, c3 = 3 * (size_t)c, c4 = 4 * (size_t)c;
 	float flo[4] __attribute__((aligned(16))) = { (float)lo, (float)lo, (float)lo, (float)lo };
 	float fhi[4] __attribute__((aligned(16))) = { (float)hi, (float)hi, (float)hi, (float)hi };
 
+	if (3 * ((size_t)wo * (size_t)stride + 2) * c1 > QDW_L1_ROWS) {
+		chunk = (int)(QDW_L1_ROWS / (3 * (size_t)stride * c1)) & ~1; /* even: pairs never straddle */
+		if (chunk < 2)
+			chunk = 2;
+	}
 	{
 		register const void *a0 __asm__("$8") = mask_even4;
 		register const void *a1 __asm__("$9") = mask_odd4;
@@ -1120,77 +1310,47 @@ void ojzdl_dw_row_dadds_qs_mxu2(const uint8_t *r0, const uint8_t *r1, const uint
 		register const void *a3 __asm__("$11") = nsel_hi;
 		register const void *a4 __asm__("$12") = ilv_lo;
 		register const void *a5 __asm__("$13") = ilv_hi;
-		register const void *a6 __asm__("$14") = fhi;
+		register const void *a6 __asm__("$14") = flo;
+		register const void *a7 __asm__("$15") = fhi;
 		__asm__ volatile(LU1Q(24, 0, GP0) LU1Q(25, 0, GP1) LU1Q(26, 0, GP2) LU1Q(27, 0, GP3)
-		                 LU1Q(28, 0, GP4) LU1Q(29, 0, GP5) LI(30, 0, DF_W) LU1Q(31, 0, GP6)
-		                 : : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "m"(fhi) : "memory");
+		                 LU1Q(28, 0, GP4) LU1Q(29, 0, GP5) LU1Q(30, 0, GP6) LU1Q(31, 0, GP7)
+		                 : : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7),
+		                   "m"(flo), "m"(fhi) : "memory");
 	}
-	for (g = 0; g < c / 16; g++) {
-		{
-			register const int8_t *w __asm__("$8") = wt + 160 * g;
-			register const int16_t *pm __asm__("$9") = mid16 + 16 * g;
-			register const float *pr __asm__("$10") = rcpp + 16 * g;
-			__asm__ volatile(LU1Q(8, 0, GP0) LU1Q(9, 16, GP0) LU1Q(10, 32, GP0) LU1Q(11, 48, GP0)
-			                 LU1Q(12, 64, GP0) LU1Q(13, 80, GP0) LU1Q(14, 96, GP0) LU1Q(15, 112, GP0)
-			                 LU1Q(16, 128, GP0) LU1Q(17, 144, GP0)
-			                 LU1Q(18, 0, GP1) LU1Q(19, 16, GP1)
-			                 LU1Q(20, 0, GP2) LU1Q(21, 16, GP2) LU1Q(22, 32, GP2) LU1Q(23, 48, GP2)
-			                 : : "r"(w), "r"(pm), "r"(pr) : "memory");
-		}
-		for (ox = 0; ox < wo; ox++) {
-			size_t off = (size_t)ox * (size_t)stride * c1 + (size_t)16 * g;
-			register const uint8_t *p0 __asm__("$8") = r0 + off;
-			register const uint8_t *p1 __asm__("$9") = r1 + off;
-			register const uint8_t *p2 __asm__("$10") = r2 + off;
-			register size_t rc1 __asm__("$11") = c1;
-			register size_t rc2 __asm__("$12") = c2;
-			register const int32_t *pb __asm__("$13") = bfp + 16 * g;
-			register uint8_t *po __asm__("$14") = dst + (size_t)ox * dst_stride + (size_t)16 * g;
-			if (lo == 0)
-				__asm__ volatile(
-					TAP0(2, GP0) TAP1(3, GP0) DW_ACC(0, DOTPS)
-					TAP2(2, GP0) TAP0(3, GP1) DW_ACC(1, DADDS)
-					TAP1(2, GP1) TAP2(3, GP1) DW_ACC(2, DADDS)
-					TAP0(2, GP2) TAP1(3, GP2) DW_ACC(3, DADDS)
-					TAP2(3, GP2) SHUFV(2, 3, 3, 28) SHUFV(4, 3, 3, 29)
-					DADDS(0, 16, 2, DF_H) DADDS(1, 17, 4, DF_H)
-					SUB(0, 0, 18, DF_H) SUB(1, 1, 19, DF_H)
-					DOTPS(2, 0, 24, DF_W) DOTPS(3, 0, 25, DF_W)
-					DOTPS(4, 1, 24, DF_W) DOTPS(5, 1, 25, DF_W)
-					LU1Q(6, 0, GP5) LU1Q(7, 16, GP5) ADD(2, 2, 6, DF_W) ADD(3, 3, 7, DF_W)
-					LU1Q(6, 32, GP5) LU1Q(7, 48, GP5) ADD(4, 4, 6, DF_W) ADD(5, 5, 7, DF_W)
-					MAXS(2, 2, 30, DF_W) MAXS(3, 3, 30, DF_W) MAXS(4, 4, 30, DF_W) MAXS(5, 5, 30, DF_W)
-					V_CVTS(2, 2) V_CVTS(3, 3) V_CVTS(4, 4) V_CVTS(5, 5)
-					V_FMUL(2, 2, 20) V_FMUL(3, 3, 21) V_FMUL(4, 4, 22) V_FMUL(5, 5, 23)
-					V_FMIN(2, 2, 31) V_FMIN(3, 3, 31) V_FMIN(4, 4, 31) V_FMIN(5, 5, 31)
-					V_TRUNC(2, 2) V_TRUNC(3, 3) V_TRUNC(4, 4) V_TRUNC(5, 5)
-					SHUFV(6, 3, 2, 26) SHUFV(7, 5, 4, 27)
-					ORV(6, 6, 7) SU1Q(6, 0, GP6)
-					: : "r"(p0), "r"(p1), "r"(p2), "r"(rc1), "r"(rc2), "r"(pb), "r"(po) : "memory");
-			else {
-				register const void *pflo __asm__("$15") = flo;
-				__asm__ volatile(
-					TAP0(2, GP0) TAP1(3, GP0) DW_ACC(0, DOTPS)
-					TAP2(2, GP0) TAP0(3, GP1) DW_ACC(1, DADDS)
-					TAP1(2, GP1) TAP2(3, GP1) DW_ACC(2, DADDS)
-					TAP0(2, GP2) TAP1(3, GP2) DW_ACC(3, DADDS)
-					TAP2(3, GP2) SHUFV(2, 3, 3, 28) SHUFV(4, 3, 3, 29)
-					DADDS(0, 16, 2, DF_H) DADDS(1, 17, 4, DF_H)
-					SUB(0, 0, 18, DF_H) SUB(1, 1, 19, DF_H)
-					DOTPS(2, 0, 24, DF_W) DOTPS(3, 0, 25, DF_W)
-					DOTPS(4, 1, 24, DF_W) DOTPS(5, 1, 25, DF_W)
-					LU1Q(6, 0, GP5) LU1Q(7, 16, GP5) ADD(2, 2, 6, DF_W) ADD(3, 3, 7, DF_W)
-					LU1Q(6, 32, GP5) LU1Q(7, 48, GP5) ADD(4, 4, 6, DF_W) ADD(5, 5, 7, DF_W)
-					MAXS(2, 2, 30, DF_W) MAXS(3, 3, 30, DF_W) MAXS(4, 4, 30, DF_W) MAXS(5, 5, 30, DF_W)
-					V_CVTS(2, 2) V_CVTS(3, 3) V_CVTS(4, 4) V_CVTS(5, 5)
-					V_FMUL(2, 2, 20) V_FMUL(3, 3, 21) V_FMUL(4, 4, 22) V_FMUL(5, 5, 23)
-					LU1Q(6, 0, GP7)
-					V_FMAX(2, 2, 6) V_FMAX(3, 3, 6) V_FMAX(4, 4, 6) V_FMAX(5, 5, 6)
-					V_FMIN(2, 2, 31) V_FMIN(3, 3, 31) V_FMIN(4, 4, 31) V_FMIN(5, 5, 31)
-					V_TRUNC(2, 2) V_TRUNC(3, 3) V_TRUNC(4, 4) V_TRUNC(5, 5)
-					SHUFV(6, 3, 2, 26) SHUFV(7, 5, 4, 27)
-					ORV(6, 6, 7) SU1Q(6, 0, GP6)
-					: : "r"(p0), "r"(p1), "r"(p2), "r"(rc1), "r"(rc2), "r"(pb), "r"(po), "r"(pflo), "m"(flo) : "memory");
+	for (x0 = 0; x0 < wo; x0 = x1) {
+		x1 = wo - x0 > chunk ? x0 + chunk : wo;
+		for (g = 0; g < c / 16; g++) {
+			{
+				register const int8_t *w __asm__("$8") = wt + 160 * g;
+				register const int16_t *pm __asm__("$9") = mid16 + 16 * g;
+				__asm__ volatile(LU1Q(8, 0, GP0) LU1Q(9, 16, GP0) LU1Q(10, 32, GP0) LU1Q(11, 48, GP0)
+				                 LU1Q(12, 64, GP0) LU1Q(13, 80, GP0) LU1Q(14, 96, GP0) LU1Q(15, 112, GP0)
+				                 LU1Q(16, 128, GP0) LU1Q(17, 144, GP0)
+				                 LU1Q(18, 0, GP1) LU1Q(19, 16, GP1)
+				                 : : "r"(w), "r"(pm) : "memory");
+			}
+			for (ox = x0; ox < x1; ox += 2) {
+				size_t off = (size_t)ox * (size_t)stride * c1 + (size_t)16 * g;
+				register const uint8_t *p0 __asm__("$8") = r0 + off;
+				register const uint8_t *p1 __asm__("$9") = r1 + off;
+				register const uint8_t *p2 __asm__("$10") = r2 + off;
+				register size_t rc1 __asm__("$11") = c1;
+				register size_t rc2 __asm__("$12") = c2;
+				register size_t rc3 __asm__("$13") = c3;
+				register size_t rc4 __asm__("$14") = c4;
+				register uint8_t *po __asm__("$15") = dst + (size_t)ox * dst_stride + (size_t)16 * g;
+				register const int32_t *pb __asm__("$24") = bfp + 16 * g;
+				register const float *pr __asm__("$25") = rcpp + 16 * g;
+				if (ox + 1 == x1) { /* odd count: B repeats A and stores the same 16 bytes */
+					register size_t ob __asm__("$16") = 0;
+					__asm__ volatile(QDW2_ROW(0, GP3, GP4) : : QDW2_IN : "memory");
+				} else {
+					register size_t ob __asm__("$16") = dst_stride;
+					if (stride == 1)
+						__asm__ volatile(QDW2_ROW(GP3, GP4, GP5) : : QDW2_IN : "memory");
+					else
+						__asm__ volatile(QDW2_ROW(GP4, GP5, GP6) : : QDW2_IN : "memory");
+				}
 			}
 		}
 	}

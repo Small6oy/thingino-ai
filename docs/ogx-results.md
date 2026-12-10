@@ -67,6 +67,25 @@ The T31 numbers fell from 776 ms to 215 ms, then 146 ms, 141.6 ms, **134.1–135
 
 Every step kept all heads MD5-identical to `-e cpu` and `mx2test` at 0 differences on the board (`-c` 0 differ on all 114 ops of `yoloxn` and 139 convs of `yolov9-t`). Peak RSS (`VmHWM`) is **4.7 MB** (`4,808 KB`, due to pre-packed `int16` PW weight tables) for `--target t31` 6-bit `yoloxn` and **3.9 MB** (`3,940 KB`) for 8-bit `yoloxn` (against **2.5 MB** / `2,532 KB` for `ojzdl`, down from 3.0–3.4 MB) and **5.2 MB** for `yolov9-t` (down from 10.4 MB). Exact `int32` sums on 8-bit models still cost more instructions per MAC than `ojzdl`'s `int16` accumulation (`~1.42–1.43x`), while `--target t31` 6-bit PTQ unlocks modular `int16` accumulation without losing accuracy (`23.2` vs `22.7` / `22.1` AP50) and reaches `1.01–1.02x` of `ojzdl`.
 
+### T31N: `--target t31` kernels in 4 px × 32 output 1×1 blocks and two-pixel depthwise (2026-12-10)
+`ojzdl_pw_dadds_qs_mxu2` now runs 4 pixels × 32 outputs per block with L1 pixel chunks (as `ojzdl_pw_mxu2`), and
+`ojzdl_dw_row_dadds_qs_mxu2` two output pixels per block with column chunks for rows over 16 KB; both requant two
+pixels side by side. Same bytes (`-c` 0 differ on every op, heads identical to `-e cpu`).
+
+Measured on a T31N (Xiaomi MJSXJ03HL, 1008 MHz), not the v3 above, on one input image per model. The previous and the
+new binary ran interleaved; times are per run, without each process's first run. Models were converted with the pinned
+`requirements.txt` on an x86-64 Linux host (yoloxn v1 with `--target t31`, 8-bit default, yolov9-t `--act pwl`).
+"Stopped" means the camera's streamer (`/etc/init.d/S31raptor`) was stopped.
+
+| | runs | before | after |
+|---|---|---|---|
+| yoloxn v1 `--target t31`, raptor stopped | `-T -n 12` × 5 rounds | 96.8 ms median (96.4 min) | **76.9 ms median (76.5 min)** |
+| of which 1×1 / depthwise 3×3 | `-TT -n 8`, once | 70.3 / 15.4 ms | 52.6 / 11.9 ms |
+| the same, raptor streaming (its own detector off) | `-T -n 12` × 5 rounds | 129.1 ms median (120.5 min) | **102.1 ms median (96.0 min)** |
+| yoloxn v1 8-bit, yolov9-t (other kernels), raptor stopped | `-T -n 6` × 3 rounds | 133.6, 277.1 ms | 133.8, 276.7 ms |
+
+`ojzdl` on the shipped `yoloxn-v1_t31.bin` on the same board, same session: 81.2 ms (fastest of 20).
+
 ## Accuracy
 - **yolov9-t**: 95.7% recall against the float model's own detections (300 COCO images, t = 0.6); a second host measured 95.2% [91.6, 97.3].
 - **yoloxn** (labelled AP50 on 1,200 COCO val2017 images, person / pet / vehicle mean; boxes scaled to the 416x320 stretch): float 22.5 (NV12 22.3), OGX 8-bit 22.7 (prior `act 3`: 23.0 RGB, 22.8 NV12), `onnaq` 23.1, `ojzdl` (5-bit QAT `.bin`) 22.1 (30.4 / 18.4 / 17.6), OGX `--target t31` 6-bit PTQ 23.2 (30.2 / 21.1 / 18.3; 110/111 QSUM convs = 95.7% MACs within int16 accumulator budget), OGX 5-bit PTQ 20.4 (27.7 / 17.2 / 16.3). Prior `act 3` paired bootstrap of OGX minus onnaq gave -0.2 points, 95% [-1.2, +0.8]; COCO is not the model's domain, so the absolute values are low.

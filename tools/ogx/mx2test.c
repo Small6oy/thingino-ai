@@ -18,6 +18,194 @@ static unsigned rs = 12345;
 static unsigned rnd(void) { rs = rs * 1664525u + 1013904223u; return rs >> 8; }
 
 
+/* The DADDS.h QSUM kernels' block, chunk and tail paths (ojzdl_pw_dadds_qs_mxu2: 4 x 32 output blocks,
+ * the 16-output tail group, L1 pixel chunks; ojzdl_dw_row_dadds_qs_mxu2: two pixels per block, a last
+ * odd pixel, column chunks of wide rows) against nna_requant_qsum_ref on the naive sums, including
+ * lo > 0, hi = 0 (rcp 0) and outputs written into a wider tensor (qps). GUARD bytes after the
+ * output must stay untouched. Returns the number of differing cases. */
+#define GUARD 64
+static int out_check(const char *what, const uint8_t *qb, const uint8_t *qa, int npx, int oc, int qps, int ch_off)
+{
+	int out_s = qps ? qps : oc;
+
+	for (long i = 0; i < (long)npx * out_s + GUARD; i++) {
+		long p = i / out_s;
+		int c = (int)(i % out_s);
+		uint8_t want = p < npx && (!qps || (c >= ch_off && c < ch_off + oc)) ? qa[p * oc + (qps ? c - ch_off : c)] : 0xa5;
+
+		if (qb[i] != want) {
+			printf("DIFF %s byte %ld (px %ld ch %d) got %u want %u\n", what, i, p, c, qb[i], want);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* post table: clamp to [lo, hi] */
+static const uint8_t *clamp_post(uint8_t *post, int lo, int hi)
+{
+	if (lo == 0 && hi == 255)
+		return NULL;
+	for (int u = 0; u < 256; u++)
+		post[u] = (uint8_t)(u < lo ? lo : u > hi ? hi : u);
+	return post;
+}
+
+static int dadds_pw_case(int ic, int oc, int npx, int x_lo, int x_hi, int lo, int hi, int qps)
+{
+	int w_budget = 65535 / (x_hi - x_lo), ch_off = qps ? 24 : 0, out_s = qps ? qps : oc, nbad = 0;
+	int8_t *w = malloc((size_t)oc * ic);
+	uint8_t *x = malloc((size_t)npx * ic), *qa = malloc((size_t)npx * oc), *qb0 = malloc((size_t)npx * out_s + GUARD + 16);
+	uint8_t *qb = (uint8_t *)(((uintptr_t)qb0 + 15) & ~(uintptr_t)15), post[256];
+	int32_t *S = malloc(sizeof(int32_t) * (size_t)npx * oc), *B = malloc(sizeof(int32_t) * (size_t)oc), *T = malloc(sizeof(int32_t) * (size_t)oc);
+	const uint8_t *pt = clamp_post(post, lo, hi);
+	struct mx2conv mc;
+	struct mx2qs qs;
+	char what[96];
+
+	for (int o = 0; o < oc; o++) {
+		int rem = w_budget, wsum = 0;
+
+		for (int c = 0; c < ic; c++) {	/* spend the int16 budget: sums span up to 65535 */
+			int max_a = rem / (ic - c), mag, neg;
+			int8_t v = 0;
+
+			if (max_a > 0) {
+				mag = 1 + (int)(rnd() % (unsigned)(max_a > 127 ? 127 : max_a));
+				neg = (o & 1) ? (c % 5 != 0) : (c % 7 == 0);
+				v = (int8_t)(neg ? -mag : mag);
+			}
+			w[o * ic + c] = v;
+			rem -= v < 0 ? -v : v;
+			wsum += v;
+		}
+		T[o] = 150 + (int32_t)(rnd() % 350);
+		B[o] = -wsum * ((x_lo + x_hi) / 2) + ((int32_t)(rnd() % 96) - 16) * T[o];
+	}
+	for (long i = 0; i < (long)npx * ic; i++)	/* the range ends often: the wrap is at the extremes */
+		x[i] = (uint8_t)(rnd() % 4 == 0 ? (rnd() & 1 ? x_lo : x_hi) : x_lo + (int)(rnd() % (unsigned)(x_hi - x_lo + 1)));
+	snprintf(what, sizeof(what), "dadds pw ic %d oc %d npx %d x [%d, %d] out [%d, %d] qps %d", ic, oc, npx, x_lo, x_hi, lo, hi, qps);
+	if (mx2_prepare(&mc, w, 1, 1, oc, ic) || !mx2_qsum_safe(w, 1, oc, ic, B, T) ||
+	    mx2_qsum_prepare(&qs, w, 1, oc, ic, B, T, pt, x_lo, x_hi) || !qs.fit || !qs.dadds_ok) {
+		printf("%s: not on the DADDS.h path\n", what);
+		exit(1);
+	}
+	void *sc = malloc(mx2_scratch_bytes(&mc, oc));
+	struct mx2rq rq = { B, NULL, NULL, 1, T, pt, 0.0f, 0, NULL, &qs };
+
+	mx2_conv(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, S, sc);
+	nna_requant_qsum_ref(S, npx, oc, B, T, pt, qa);
+	memset(qb, 0xa5, (size_t)npx * out_s + GUARD);
+	mx2_conv_lut(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, &rq, qb + ch_off, qps, sc);
+	nbad = out_check(what, qb, qa, npx, oc, qps, ch_off);
+	mx2_qsum_free(&qs), mx2_free(&mc);
+	free(sc), free(w), free(x), free(qa), free(qb0), free(S), free(B), free(T);
+	return nbad;
+}
+
+static int dadds_dw_case(int oc, int st, int pad, int padx, int H, int W, int lo, int hi, int qps)
+{
+	int OH = (H + 2 * pad + padx - 3) / st + 1, OW = (W + 2 * pad + padx - 3) / st + 1, npx = OH * OW;
+	int ch_off = qps ? 24 : 0, out_s = qps ? qps : oc, nbad;
+	int8_t *w = malloc((size_t)9 * oc);
+	uint8_t *x = malloc((size_t)H * W * oc), *qa = malloc((size_t)npx * oc), *qb0 = malloc((size_t)npx * out_s + GUARD + 16);
+	uint8_t *qb = (uint8_t *)(((uintptr_t)qb0 + 15) & ~(uintptr_t)15), post[256];
+	int32_t *S = malloc(sizeof(int32_t) * (size_t)npx * oc), *B = malloc(sizeof(int32_t) * (size_t)oc), *T = malloc(sizeof(int32_t) * (size_t)oc);
+	const uint8_t *pt = clamp_post(post, lo, hi);
+	struct mx2dw dq;
+	char what[96];
+
+	for (int o = 0; o < oc; o++) {
+		int wsum = 0;
+
+		for (int t = 0; t < 9; t++) {	/* 9 * 115 * 63 = 65205: just inside the int16 span */
+			int mag = 75 + (int)(rnd() % 41), neg = (o & 1) ? (t < 7) : (t >= 8 - (o % 3));
+			int8_t v = (int8_t)(neg ? -mag : mag);
+
+			w[t * oc + o] = v;
+			wsum += v;
+		}
+		T[o] = 160 + (int32_t)(rnd() % 340);
+		B[o] = -wsum * 31 + ((int32_t)(rnd() % 96) - 16) * T[o];
+	}
+	for (long i = 0; i < (long)H * W * oc; i++)
+		x[i] = (uint8_t)(rnd() % 4 == 0 ? (rnd() & 1 ? 0 : 63) : rnd() % 64);
+	snprintf(what, sizeof(what), "dadds dw oc %d st %d pad %d+%d %dx%d out [%d, %d] qps %d", oc, st, pad, padx, H, W, lo, hi, qps);
+	if (!mx2_qsum_safe(w, 9, oc, 1, B, T) || mx2_dw_prepare_qsum(&dq, w, 3, 3, oc, B, T, pt, 0, 63) || !dq.qs_fit || !dq.dadds_ok) {
+		printf("%s: not on the DADDS.h path\n", what);
+		exit(1);
+	}
+	for (int oy = 0; oy < OH; oy++)
+		for (int ox = 0; ox < OW; ox++)
+			for (int c = 0; c < oc; c++) {
+				int32_t acc = 0;
+
+				for (int ky = 0; ky < 3; ky++)
+					for (int kx = 0; kx < 3; kx++) {
+						int iy = oy * st - pad + ky, ix = ox * st - pad + kx;
+
+						acc += (iy >= 0 && iy < H && ix >= 0 && ix < W ? x[(iy * W + ix) * oc + c] : 0) * w[(ky * 3 + kx) * oc + c];
+					}
+				S[(oy * OW + ox) * oc + c] = acc;
+			}
+	nna_requant_qsum_ref(S, npx, oc, B, T, pt, qa);
+	memset(qb, 0xa5, (size_t)npx * out_s + GUARD);
+	mx2_dw_lut(&dq, st, pad, padx, 0, x, H, W, oc, pt, qb + ch_off, qps);
+	nbad = out_check(what, qb, qa, npx, oc, qps, ch_off);
+	mx2_dw_free(&dq);
+	free(w), free(x), free(qa), free(qb0), free(S), free(B), free(T);
+	return nbad;
+}
+
+static int dadds_shapes_test(int *ncases)
+{
+	/* output ranges: full, lo > 0, hi = 0 (rcp 0: every output 0) */
+	static const int los[] = { 0, 13, 0 }, his[] = { 255, 211, 0 };
+	static const int pw_ics[] = { 16, 32, 64, 96 }, pw_ocs[] = { 16, 32, 48, 64, 96 };
+	/* npx: one block, blocks + a 1..3 pixel tail, and enough for L1 chunks (npx * ic > 16384) */
+	static const int pw_npx[] = { 4, 37, 302, 1031 };
+	/* the 16-output tail after 2, 3 and 4 pairs of 32-output groups (co 80, 112, 144); L1 chunks of 4 and 2 blocks
+	 * (ci 256, 512; ci 16..96 above take chunks of 64 down to 10 blocks), 1 block only as a remainder */
+	static const int pw_more[][3] = { { 32, 80, 302 }, { 64, 112, 302 }, { 16, 144, 1031 }, { 256, 48, 302 }, { 512, 48, 131 },
+	                                  { 256, 80, 70 } };
+	static const int dw_ocs[] = { 16, 32, 48, 64 };
+	/* W: odd and even output widths; 101 and 260: rows over 16 KB at oc 64, 48 and 32 (column chunks) */
+	static const int dw_ws[] = { 13, 14, 101, 260 };
+	/* oc, W (pad 1): output rows of 1 pixel (W 1, both strides) and 2 pixels (W 3, 4 at stride 2); oc 704 and 720
+	 * at stride 2: column chunks of 2 pixels */
+	static const int dw_more[][2] = { { 16, 1 }, { 16, 3 }, { 32, 4 }, { 704, 9 }, { 720, 8 } };
+	int nbad = 0, n = 0;
+
+	if (getenv("OGX_NODADDS"))
+		printf("mx2test: OGX_NODADDS is set, so the DADDS.h shapes below test the fallback, not the DADDS.h kernels\n");
+
+	for (size_t a = 0; a < sizeof(pw_ics) / sizeof(*pw_ics); a++)
+		for (size_t b = 0; b < sizeof(pw_ocs) / sizeof(*pw_ocs); b++)
+			for (size_t c = 0; c < sizeof(pw_npx) / sizeof(*pw_npx); c++)
+				for (int r = 0; r < 3; r++, n++) {
+					int x_lo = r == 1 ? 5 : 0, x_hi = r == 1 ? 70 : 63;
+
+					nbad += dadds_pw_case(pw_ics[a], pw_ocs[b], pw_npx[c], x_lo, x_hi, los[r], his[r], (n % 4 == 3) ? pw_ocs[b] + 40 : 0);
+				}
+	for (size_t a = 0; a < sizeof(dw_ocs) / sizeof(*dw_ocs); a++)
+		for (int st = 1; st <= 2; st++)
+			for (size_t b = 0; b < sizeof(dw_ws) / sizeof(*dw_ws); b++)
+				for (int r = 0; r < 3; r++, n++) {
+					int pad = (n % 3) ? 1 : 0, padx = pad ? 0 : 1, H = dw_ws[b] > 100 ? 5 : 9;
+
+					nbad += dadds_dw_case(dw_ocs[a], st, pad, padx, H, dw_ws[b], los[r], his[r], (n % 4 == 3) ? dw_ocs[a] + 40 : 0);
+				}
+	for (size_t a = 0; a < sizeof(pw_more) / sizeof(*pw_more); a++)
+		for (int r = 0; r < 3; r++, n++)
+			nbad += dadds_pw_case(pw_more[a][0], pw_more[a][1], pw_more[a][2], 0, 63, los[r], his[r], r == 1 ? pw_more[a][1] + 40 : 0);
+	for (size_t a = 0; a < sizeof(dw_more) / sizeof(*dw_more); a++)
+		for (int st = 1; st <= 2; st++)
+			for (int r = 0; r < 3; r++, n++)
+				nbad += dadds_dw_case(dw_more[a][0], st, 1, 0, 4, dw_more[a][1], los[r], his[r], r == 2 ? dw_more[a][0] + 40 : 0);
+	*ncases = n;
+	return nbad;
+}
+
 /* mx2_requant_lut (float clamp + cvt.w.s, unrolled) against nna_requant_silu on random sums, biases, scales (incl. values
  * far outside the table domain) and random tables */
 static int rq_test(int cases)
@@ -1355,6 +1543,12 @@ next_dadds_dw:
 			}
 		}
 		printf("mx2test: extra %d cases, %d differ\n", ex_done, bad);
+		{
+			int nd = 0, nb = dadds_shapes_test(&nd);
+
+			printf("mx2test: DADDS.h block / chunk / tail shapes %d cases, %d differ\n", nd, nb);
+			bad += nb;
+		}
 	}
 	printf("mx2test: %d cases, %d differ%s\n", done, bad, CONV_HAVE_MXU2 ? " (MXU2 kernel)" : " (portable)");
 	return bad != 0;
