@@ -83,7 +83,7 @@ libjzdl's code was only scanned to see which instructions it uses (`tools/ojzdl/
 | Concat (71) | Vectorized strided row copy (`ojzdl_copy_rows_mxu2`, 16/32/64-byte `LU1Q`/`SU1Q` paths), for the inputs that are not written in place: a 1×1 or eltwise input whose only reader is the concat is written into the concat output by its producer. |
 | Pool (75), input | `MAXS.b`; the input's `rgb − 128` is `rgb XOR 0x80` (`XORIB`, 64 B/step unrolled in `ojzdl_input_mxu2`). |
 
-**Memory:** one arena holds every activation, with offsets planned at load from each blob's live range, plus one scratch buffer. A concat input written in place has no storage of its own. Both are touched once at load time, so a frame does no allocation and takes no page faults. With 3-row ring buffers for depthwise/first-conv and 32-pixel strip tiling for heads, `yoloxn` uses a 910 KB arena (918 KB since concat inputs are written in place) and 10.4 KB of scratch (`VmHWM` **2.5 MB** on the camera).
+**Memory:** one arena holds every activation, with offsets planned at load from each blob's live range, plus one scratch buffer. A concat input written in place has no storage of its own. Both are 64-byte aligned and touched once at load time, so a frame does no allocation and takes no page faults. With 3-row ring buffers for depthwise/first-conv and 32-pixel strip tiling for heads, `yoloxn` uses a 910 KB arena (918 KB since concat inputs are written in place) and 10.4 KB of scratch (`VmHWM` **2.5 MB** on the camera).
 
 Weights are held once. A 1×1 or depthwise layer that runs on the MXU2 kernels keeps only the MXU2 block layout; the C path reads that layout too (tail pixels, `OJZDL_SIMD=0`). Every other layer keeps only the natural layout. The first conv keeps both (a few KB). The model file is not kept: the requant arrays and head bias/scale are copied out at load. The layout is chosen before anything is allocated, so the load leaves no freed copies in the heap. For yoloxn_v1 (v4 file, 864 KB) on the T31 build this took the heap after one forward from 4.44 MB to 2.76 MB, with identical output.
 
@@ -245,6 +245,19 @@ A concat used to copy every input into its output with `ojzdl_copy_rows_mxu2`, a
 - Whole nets are identical on the MXU2, `OJZDL_SIMD=0` and host builds.
 - `gate.sh` PASS.
 
+## Aligned arena and scratch (2026-12-10)
+
+Scratch, which holds the depthwise and first-conv ring rows, came straight from `malloc`. It was 8-byte aligned, at an offset that moved with the binary's size. In one build it landed at 40 mod 64, and 16-byte tap loads split across 32-byte cache lines. The arena and scratch are now `posix_memalign(64)`: yolov5's forward goes 91.1 → 90.4 ms and persondet's 56.1 → 55.7; the others move by 0.2 ms or less.
+
+**The three changes together.** T31N, forward fastest of 20 (input + run), interleaved over 4 rounds (ojzdl per-round minima within 0.4 ms). `S31raptor` stopped, and in a second run streaming with detection off. Every output is identical to the previous ojzdl and to `OJZDL_SIMD=0`. libjzdl 5.4.0 ran in the same session:
+
+| model | stopped: before | after | streaming: before | after | libjzdl (stopped) |
+|---|---|---|---|---|---|
+| yoloxn3-v1 | 75.7 ms | **70.6 ms** | 93.4 ms | **87.2 ms** | 104.5 ms |
+| yoloxn-v1 | 81.2 | **76.2** | 99.6 | **92.8** | 107.1 |
+| Ingenic yolov5 | 95.8 | **90.4** | 119.6 | **109.6** | 134.6 |
+| Ingenic persondet | 57.3 | **55.7** | 68.0 | **65.6** | 68.2 |
+
 ## Next
 
 - **8-bit kernels.** Wyze Cam v3, 2026-11-25, forward only, fastest of 5–10, raptor running (rvd with JZDL detection, so both runtimes share the CPU with it):
@@ -262,6 +275,6 @@ A concat used to copy every input into its output with `ojzdl_copy_rows_mxu2`, a
 
 - **Upstream:** propose the raptor-hal backend and a Buildroot option to choose it.
 - **yolov5 speed:** about 13 ms behind libjzdl. Its many narrow 1×1 layers and the add (still C) are the candidates. On a T31N with raptor stopped (2026-12-09), ojzdl was already ahead before the 4 × 32 1×1 blocks: libjzdl 134.5, ojzdl 116.2 → 95.6 ms. The gap above was measured on the v3 with rvd running and hasn't been re-measured there.
-- **Speed:** after the 4 × 32 1×1 blocks, yoloxn3's 1×1 layers are 49 of ~75 ms (T31N, raptor stopped, `-t` sum).
+- **Speed:** yoloxn3's 1×1 layers are 49 of ~70 ms (T31N, raptor stopped, `-t` sum, 2026-12-10).
   - Depthwise: two pixels per block since 2026-12-10 (above). The ring row copy left in it is DRAM fetch.
   - The ci = 16 1×1 layers could start their accumulators with the first step instead of zeroing them. That needs `DOTPS.h`'s wrap at (−128·−128)·2 checked first.

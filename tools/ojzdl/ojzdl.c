@@ -1400,6 +1400,7 @@ static int plan_memory(ojzdl_net *n)
 	int *start = malloc((size_t)nb * sizeof(int)), *end = malloc((size_t)nb * sizeof(int));
 	size_t *off = malloc((size_t)nb * sizeof(size_t)), *sz = malloc((size_t)nb * sizeof(size_t));
 	size_t total = 0, scr = 0;
+	void *mem;
 	int rc = -1;
 
 	if (!start || !end || !off || !sz)
@@ -1444,10 +1445,18 @@ static int plan_memory(ojzdl_net *n)
 		if (off[i] + ALIGN16(sz[i]) > total)
 			total = off[i] + ALIGN16(sz[i]);
 	}
+	n->ran = 0; /* the old output goes with the old arena */
 	free(n->arena);
 	free(n->scratch);
-	n->arena = malloc(total + 16);
-	n->scratch = scr ? malloc(scr + 16) : NULL;
+	/* Aligned: scratch (the depthwise / first-conv ring rows) came straight from malloc, 8-byte
+	 * aligned at an offset that moved with the binary's size, so 16-byte tap loads could split
+	 * across 32-byte cache lines (yolov5 forward up to 0.7 ms slower on a T31N). 64 covers both. */
+	n->arena = NULL;
+	n->scratch = NULL;
+	if (posix_memalign(&mem, 64, total + 16) == 0)
+		n->arena = mem;
+	if (scr && posix_memalign(&mem, 64, scr + 16) == 0)
+		n->scratch = mem;
 	if (!n->arena || (scr && !n->scratch))
 		goto out;
 	memset(n->arena, 0, total + 16);
