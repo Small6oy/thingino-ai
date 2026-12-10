@@ -499,6 +499,47 @@
      }
     }
    ]
+  },
+  {
+   "id": "ogx/detect-yolov9t-person-pet-vehicle-416x320/v2",
+   "name": "Person / pet / vehicle detector, open YOLOv9-T distilled from YOLOv9-M (MIT, COCO start, EMA; OGX int8, exact SiLU LUTs, T31 + T41; T31 speed not yet measured)",
+   "task": "detect",
+   "classes": [
+    "person",
+    "pet",
+    "vehicle"
+   ],
+   "status": "candidate",
+   "soc": [
+    "T31",
+    "T41"
+   ],
+   "runtime": "ogx",
+   "input": "416x320",
+   "file": "ogx/detect-yolov9t-person-pet-vehicle-416x320/v2/model.ogx",
+   "bytes": 7423552,
+   "md5": "49378e9a67001f61090632e3640baf65",
+   "ap50": {
+    "float_3k_val": {
+     "person": 0.718,
+     "pet": 0.895,
+     "vehicle": 0.686,
+     "mean": 0.77
+    },
+    "ogx_int8_600val": {
+     "person": 0.734,
+     "pet": 0.846,
+     "vehicle": 0.672,
+     "mean": 0.751
+    },
+    "v1_ogx_int8_same_frames": {
+     "person": 0.666,
+     "pet": 0.834,
+     "vehicle": 0.586,
+     "mean": 0.695
+    }
+   },
+   "alternates": []
   }
  ]
 }
