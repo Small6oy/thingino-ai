@@ -73,16 +73,20 @@ void ojzdl_copy_rows_mxu2(void *dst, size_t dst_stride, const void *src, size_t 
 /* resize vertical pass, 16 bytes at a time; returns bytes done (n & ~15) */
 size_t ojzdl_vresize_mxu2(const int16_t *r0, const int16_t *r1, int b0, int b1, uint8_t *dst, size_t n);
 
-/* Modular int16 DADDS.h 1x1 conv + exact qs_fit epilogue (4 px x 16 oc).
+/* Modular int16 DADDS.h 1x1 conv + exact qs_fit epilogue (blocks of 4 px x 32 outputs, a last
+ * group of 16 in 4 x 16; L1 pixel chunks for large inputs with small weights).
  * Needs ci % 16 == 0, co % 16 == 0, raw u8 inputs in [x_lo, x_hi] <= 127,
- * S_max - S_min <= 65535 per channel. Returns pixels done (npx & ~3). */
+ * S_max - S_min <= 65535 per channel, every rcp >= 0 (qs_fit_rcp) and 0 <= lo <= hi.
+ * Output pixel p at dst + p * dst_stride. Returns pixels done (npx & ~3). */
 size_t ojzdl_pw_dadds_qs_mxu2(const uint8_t *x, size_t npx, int ci, const int8_t *wp, int co,
                               const int16_t *mid16, const int32_t *bfp, const float *rcpp,
                               int lo, int hi, uint8_t *dst, size_t dst_stride);
 
-/* Modular int16 DADDS.h 3x3 depthwise row + exact qs_fit epilogue (stride 1 or 2).
- * Needs c % 16 == 0, pad-slot weight 0, raw u8 rows in [x_lo, x_hi] <= 127,
- * S_max - S_min <= 65535 per channel. */
+/* Modular int16 DADDS.h 3x3 depthwise row + exact qs_fit epilogue (stride 1 or 2), two output
+ * pixels per block; rows over 16 KB go in column chunks.
+ * Needs c % 16 == 0, pad-slot weight 0, raw u8 rows in [x_lo, x_hi] <= 127 of at least
+ * (wo - 1) * stride + 3 pixels, S_max - S_min <= 65535 per channel, every rcp >= 0 (qs_fit_rcp)
+ * and 0 <= lo <= hi. Output pixel ox at dst + ox * dst_stride. */
 void ojzdl_dw_row_dadds_qs_mxu2(const uint8_t *r0, const uint8_t *r1, const uint8_t *r2, int wo, int c,
                                 int stride, const int8_t *wt, const int16_t *mid16, const int32_t *bfp,
                                 const float *rcpp, int lo, int hi, uint8_t *dst, size_t dst_stride);
