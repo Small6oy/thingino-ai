@@ -94,8 +94,9 @@ static void load_requant(const uint8_t *bias, const uint8_t *mult, const uint8_t
 	                 : : "r"(pb), "r"(pm), "r"(ps) : "memory");
 }
 
-/* one block of 4 pixels x 16 outputs (group og); expects load_out_consts and load_requant(og) */
-static inline void pw16_block(const int8_t *xb, int ci, const int8_t *wg, int co, int8_t *d0)
+/* one block of 4 pixels x 16 outputs (group og), output pixels ds bytes apart; expects
+ * load_out_consts and load_requant(og) */
+static inline void pw16_block(const int8_t *xb, int ci, const int8_t *wg, size_t ds, int8_t *d0)
 {
 	int c0;
 	__asm__ volatile(LI(0, 0, DF_H) LI(1, 0, DF_H) LI(2, 0, DF_H) LI(3, 0, DF_H)
@@ -113,9 +114,9 @@ static inline void pw16_block(const int8_t *xb, int ci, const int8_t *wg, int co
 	}
 	{
 		register int8_t *o0 __asm__("$8") = d0;
-		register int8_t *o1 __asm__("$9") = d0 + co;
-		register int8_t *o2 __asm__("$10") = d0 + 2 * co;
-		register int8_t *o3 __asm__("$11") = d0 + 3 * co;
+		register int8_t *o1 __asm__("$9") = d0 + ds;
+		register int8_t *o2 __asm__("$10") = d0 + 2 * ds;
+		register int8_t *o3 __asm__("$11") = d0 + 3 * ds;
 		__asm__ volatile(PW_OUT(0, 1, GP0) PW_OUT(2, 3, GP1)
 		                 PW_OUT(4, 5, GP2) PW_OUT(6, 7, GP3)
 		                 : : "r"(o0), "r"(o1), "r"(o2), "r"(o3) : "memory");
@@ -161,9 +162,10 @@ static void pw32_consts(int bits)
 }
 
 /* one block of 4 pixels x 32 outputs; wg = group og's weights, wg + gstride = og + 1's;
- * qb, qm, qs = bias, mult, shift (int16) from og's first output, 32 outputs each */
+ * qb, qm, qs = bias, mult, shift (int16) from og's first output, 32 outputs each;
+ * output pixels ds bytes apart */
 static inline void pw32_block(const int8_t *xb, int ci, const int8_t *wg, size_t gstride,
-                              const uint8_t *qb, const uint8_t *qm, const uint8_t *qs, int co, int8_t *d0)
+                              const uint8_t *qb, const uint8_t *qm, const uint8_t *qs, size_t ds, int8_t *d0)
 {
 	int c0;
 	__asm__ volatile(LI(0, 0, DF_H) LI(1, 0, DF_H) LI(2, 0, DF_H) LI(3, 0, DF_H)
@@ -187,9 +189,9 @@ static inline void pw32_block(const int8_t *xb, int ci, const int8_t *wg, size_t
 		register const uint8_t *pm __asm__("$9") = qm;
 		register const uint8_t *ps __asm__("$10") = qs;
 		register int8_t *o0 __asm__("$11") = d0;
-		register int8_t *o1 __asm__("$12") = d0 + co;
-		register int8_t *o2 __asm__("$13") = d0 + 2 * co;
-		register int8_t *o3 __asm__("$14") = d0 + 3 * co;
+		register int8_t *o1 __asm__("$12") = d0 + ds;
+		register int8_t *o2 __asm__("$13") = d0 + 2 * ds;
+		register int8_t *o3 __asm__("$14") = d0 + 3 * ds;
 		__asm__ volatile(LU1Q(16, 0, GP0) LU1Q(17, 16, GP0) LU1Q(18, 32, GP0) LU1Q(19, 48, GP0)
 		                 LU1Q(20, 0, GP1) LU1Q(21, 16, GP1) LU1Q(22, 32, GP1) LU1Q(23, 48, GP1)
 		                 LU1Q(24, 0, GP2) LU1Q(25, 16, GP2) LU1Q(26, 32, GP2) LU1Q(27, 48, GP2)
@@ -211,7 +213,7 @@ static inline void pw32_block(const int8_t *xb, int ci, const int8_t *wg, size_t
 
 size_t ojzdl_pw_mxu2(const int8_t *x, size_t npx, int ci, const int8_t *wp, int co,
                      const uint8_t *bias, const uint8_t *mult, const uint8_t *shift,
-                     int bits, int8_t *dst)
+                     int bits, int8_t *dst, size_t dst_stride)
 {
 	size_t nblk = npx / 4, chunk = nblk, gstride = (size_t)ci * 16, b0, b1, b;
 	int og, co32 = co & ~31;
@@ -227,16 +229,16 @@ size_t ojzdl_pw_mxu2(const int8_t *x, size_t npx, int ci, const int8_t *wp, int 
 			for (og = 0; og < co32 / 16; og += 2)
 				for (b = b0; b < b1; b++)
 					pw32_block(x + b * 4 * (size_t)ci, ci, wp + (size_t)og * gstride, gstride,
-					           bias + 32 * og, mult + 32 * og, shift + 32 * og, co,
-					           dst + b * 4 * (size_t)co + og * 16);
+					           bias + 32 * og, mult + 32 * og, shift + 32 * og, dst_stride,
+					           dst + b * 4 * dst_stride + og * 16);
 		}
 		if (co32 < co) { /* co % 32 == 16: the last group, 16 outputs */
 			og = co32 / 16;
 			load_out_consts(bits);
 			load_requant(bias, mult, shift, og);
 			for (b = b0; b < b1; b++)
-				pw16_block(x + b * 4 * (size_t)ci, ci, wp + (size_t)og * gstride, co,
-				           dst + b * 4 * (size_t)co + og * 16);
+				pw16_block(x + b * 4 * (size_t)ci, ci, wp + (size_t)og * gstride, dst_stride,
+				           dst + b * 4 * dst_stride + og * 16);
 		}
 	}
 	return nblk * 4;
@@ -949,12 +951,11 @@ void ojzdl_copy_rows_mxu2(void *dst, size_t dst_stride, const void *src, size_t 
  * [fmt: Layer types] u = round_half_even((ua + ub) / 2), ua = a + 2^(bits_in-1),
  * clamp to 2^bits_out - 1, stored u - 2^(bits_out-1). Byte lanes: needs bits_in <= 6
  * (ua + ub <= 126). rhe(s/2) = (s + ((s >> 1) & 1)) >> 1, and (k & 1) = k - 2 (k >> 1).
- * v20 = 2^bits_in, v21 = hi, v22 = 2^(bits_out-1). Returns bytes done (n & ~15). */
-size_t ojzdl_add_mxu2(const int8_t *a, const int8_t *b, size_t n, int bits_in, int bits_out, int8_t *dst)
+ * v20 = 2^bits_in, v21 = hi, v22 = 2^(bits_out-1). */
+static void add_consts(int bits_in, int bits_out)
 {
 	int8_t c2[16] __attribute__((aligned(16))), hi[16] __attribute__((aligned(16))),
 	       yo[16] __attribute__((aligned(16)));
-	size_t i;
 	int k;
 	for (k = 0; k < 16; k++) {
 		c2[k] = (int8_t)(1 << bits_in);
@@ -968,20 +969,47 @@ size_t ojzdl_add_mxu2(const int8_t *a, const int8_t *b, size_t n, int bits_in, i
 		__asm__ volatile(LU1Q(20, 0, GP0) LU1Q(21, 0, GP1) LU1Q(22, 0, GP2)
 		                 : : "r"(p0), "r"(p1), "r"(p2), "m"(c2), "m"(hi), "m"(yo) : "memory");
 	}
+}
+
+/* 16 bytes: GP0 = a, GP1 = b, GP2 = dst */
+#define ADD_MEAN16                                                      \
+	LU1Q(0, 0, GP0) LU1Q(1, 0, GP1)                                 \
+	ADD(0, 0, 1, DF_B) ADD(0, 0, 20, DF_B)  /* s = ua + ub */      \
+	SRAI(1, 0, 1, DF_B) SRAI(2, 1, 1, DF_B) /* k = s >> 1, k >> 1 */ \
+	ADD(2, 2, 2, DF_B) SUB(1, 1, 2, DF_B)   /* k & 1 */            \
+	ADD(0, 0, 1, DF_B) SRAI(0, 0, 1, DF_B)  /* rhe(s / 2) */       \
+	MINS(0, 0, 21, DF_B) SUB(0, 0, 22, DF_B)                        \
+	SU1Q(0, 0, GP2)
+
+/* Returns bytes done (n & ~15). */
+size_t ojzdl_add_mxu2(const int8_t *a, const int8_t *b, size_t n, int bits_in, int bits_out, int8_t *dst)
+{
+	size_t i;
+	add_consts(bits_in, bits_out);
 	for (i = 0; i + 16 <= n; i += 16) {
 		register const int8_t *pa __asm__("$8") = a + i;
 		register const int8_t *pb __asm__("$9") = b + i;
 		register int8_t *o __asm__("$10") = dst + i;
-		__asm__ volatile(LU1Q(0, 0, GP0) LU1Q(1, 0, GP1)
-		                 ADD(0, 0, 1, DF_B) ADD(0, 0, 20, DF_B)  /* s = ua + ub */
-		                 SRAI(1, 0, 1, DF_B) SRAI(2, 1, 1, DF_B) /* k = s >> 1, k >> 1 */
-		                 ADD(2, 2, 2, DF_B) SUB(1, 1, 2, DF_B)   /* k & 1 */
-		                 ADD(0, 0, 1, DF_B) SRAI(0, 0, 1, DF_B)  /* rhe(s / 2) */
-		                 MINS(0, 0, 21, DF_B) SUB(0, 0, 22, DF_B)
-		                 SU1Q(0, 0, GP2)
-		                 : : "r"(pa), "r"(pb), "r"(o) : "memory");
+		__asm__ volatile(ADD_MEAN16 : : "r"(pa), "r"(pb), "r"(o) : "memory");
 	}
 	return i;
+}
+
+/* The same over npx pixels of c bytes, inputs contiguous, output pixel p at dst + p * dst_stride
+ * (writing into a wider blob). Returns the bytes done per pixel (c & ~15). */
+size_t ojzdl_add_rows_mxu2(const int8_t *a, const int8_t *b, size_t npx, size_t c, int bits_in, int bits_out,
+                           int8_t *dst, size_t dst_stride)
+{
+	size_t px, i, c16 = c & ~(size_t)15;
+	add_consts(bits_in, bits_out);
+	for (px = 0; px < npx; px++)
+		for (i = 0; i < c16; i += 16) {
+			register const int8_t *pa __asm__("$8") = a + px * c + i;
+			register const int8_t *pb __asm__("$9") = b + px * c + i;
+			register int8_t *o __asm__("$10") = dst + px * dst_stride + i;
+			__asm__ volatile(ADD_MEAN16 : : "r"(pa), "r"(pb), "r"(o) : "memory");
+		}
+	return c16;
 }
 
 #define PW_QS_FMAX(lo_nonzero) \

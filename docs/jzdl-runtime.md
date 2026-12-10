@@ -80,10 +80,10 @@ libjzdl's code was only scanned to see which instructions it uses (`tools/ojzdl/
 | Depthwise (73) | 3-row L1 ring buffer (`ojzdl_dw_row_mxu2`); the 10 weight vectors stay in registers per 16 channels. Per pixel: 9 tap loads, `SHUFV` interleaves the tap pairs, then `DOTPS`/`DADDS` and the same requant. Two output pixels per `asm` block (an odd last pixel alone), their chains interleaved; rows over 16 KB go in column chunks. |
 | First conv (46) | 3-row L1 ring buffer (`ojzdl_first_mxu2`). Each kernel row is 9 contiguous HWC bytes, so it is the 1×1 scheme with rows as inputs. The Q31 requant is vectorised too: `DOTPS.w` widens even and odd outputs to words, then `ADD`, `MULQ.w`, `SRAR.w`, clamp, and `SHUFV` + `ORV` narrow. |
 | Heads (51) | 32-pixel strip-tiled `ojzdl_head4x4_mxu2` (`DOTPS.h`, then `DADDS.w` against a ones vector for an exact int32 sum, with hoisted controls, interleaved horizontal sums, and `nc == 1/2/3` unrolls), followed by vectorized float scale (`ojzdl_head_scale_mxu2`). |
-| Concat (71) | Vectorized strided row copy (`ojzdl_copy_rows_mxu2`, 16/32/64-byte `LU1Q`/`SU1Q` paths). |
+| Concat (71) | Vectorized strided row copy (`ojzdl_copy_rows_mxu2`, 16/32/64-byte `LU1Q`/`SU1Q` paths), for the inputs that are not written in place: a 1×1 or eltwise input whose only reader is the concat is written into the concat output by its producer. |
 | Pool (75), input | `MAXS.b`; the input's `rgb − 128` is `rgb XOR 0x80` (`XORIB`, 64 B/step unrolled in `ojzdl_input_mxu2`). |
 
-**Memory:** one arena holds every activation, with offsets planned at load from each blob's live range, plus one scratch buffer. Both are touched once at load time, so a frame does no allocation and takes no page faults. With 3-row ring buffers for depthwise/first-conv and 32-pixel strip tiling for heads, `yoloxn` uses a 910 KB arena and 10.4 KB of scratch (`VmHWM` **2.5 MB** on the camera).
+**Memory:** one arena holds every activation, with offsets planned at load from each blob's live range, plus one scratch buffer. A concat input written in place has no storage of its own. Both are touched once at load time, so a frame does no allocation and takes no page faults. With 3-row ring buffers for depthwise/first-conv and 32-pixel strip tiling for heads, `yoloxn` uses a 910 KB arena (918 KB since concat inputs are written in place) and 10.4 KB of scratch (`VmHWM` **2.5 MB** on the camera).
 
 Weights are held once. A 1×1 or depthwise layer that runs on the MXU2 kernels keeps only the MXU2 block layout; the C path reads that layout too (tail pixels, `OJZDL_SIMD=0`). Every other layer keeps only the natural layout. The first conv keeps both (a few KB). The model file is not kept: the requant arrays and head bias/scale are copied out at load. The layout is chosen before anything is allocated, so the load leaves no freed copies in the heap. For yoloxn_v1 (v4 file, 864 KB) on the T31 build this took the heap after one forward from 4.44 MB to 2.76 MB, with identical output.
 
@@ -221,6 +221,29 @@ So the in-order core mostly waited: ~81 cycles per 16-channel pixel for ~45 inst
 - `pref` on the next input rows: 9.7 ms.
 
 **Exactness:** `dwtest` (new): 1120 cases against the C arithmetic. `gate.sh` PASS.
+
+## Concat inputs written in place (2026-12-10)
+
+A concat used to copy every input into its output with `ojzdl_copy_rows_mxu2`, a few bytes per pixel and input: 4.4 ms of yoloxn3's forward, 5.9 of yolov5's.
+
+**Now:**
+- `plan_concat_in_place` places a concat input inside the concat's output, at its channel offset, when a 1×1 (53) or eltwise (78) layer produces it and the concat is its only reader.
+- Its producer writes it there with the concat's pixel stride, and the concat copies only its other inputs (upsample and split outputs in these models).
+- `plan_memory` starts the concat output's lifetime at the earliest such producer.
+- `ojzdl_pw_mxu2` takes a destination pixel stride. Eltwise gets `ojzdl_add_rows_mxu2` (strided, constants loaded once) and a strided C path.
+- It is off with `ojzdl_keep_blobs(n, 1)`, so probing still sees whole blobs. Without it, `ojzdl_blob` refuses an in-place input.
+
+**Results** (T31N, `S31raptor` stopped, `-t` sums):
+- **Concat:** 4.33 → 1.30 ms (yoloxn3), 4.32 → 1.27 (yoloxn), 5.90 → 1.99 (yolov5).
+- **The strided add** costs +0.2–0.3 ms.
+- **Arena:** yolov5 1690 → 1430 KB; yoloxn +8 KB, because the concat outputs live longer; yoloxn3 and persondet unchanged.
+- **persondet** has no eligible input, and its 1×1 layers come out ~1% slower. That's register allocation around the new stride argument, not code placement: it's the same with 32-byte aligned functions and loops.
+
+**Exactness:**
+- `pwtest` also writes with a wider stride, with the bytes between pixels checked (5488 cases).
+- `eltest` (new): the contiguous add over every input pair × bits, the strided one on random rows with the gaps between pixels checked.
+- Whole nets are identical on the MXU2, `OJZDL_SIMD=0` and host builds.
+- `gate.sh` PASS.
 
 ## Next
 

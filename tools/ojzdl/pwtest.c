@@ -2,7 +2,8 @@
  * the C path's arithmetic (ojzdl.c dot_pw + requant16), bit for bit, over shapes that take every
  * path: co % 32 == 0 and == 16, chunked (input > 16 KB, weights < 32 KB) and group-outer, partial
  * last chunks, npx % 4 != 0, bits 2..8, every shift 0..15, the full int16 mult range with forced
- * (acc + bias) = mult = -32768 corners, then timings at yoloxn3's 1x1 shapes.
+ * (acc + bias) = mult = -32768 corners, output pixel stride co and co + 48 (the bytes between
+ * pixels untouched), then timings at yoloxn3's 1x1 shapes.
  * Must print PASS under QEMU and on the camera. usage: pwtest.mips [quick]
  *
  * Copyright (C) 2026 Thingino Project
@@ -48,12 +49,12 @@ static void ref(const int8_t *x, size_t npx, int ci, const int8_t *wp, int co, c
 int main(int argc, char **argv)
 {
 	(void)argv;
-	enum { MAXX = 8320 * 32, MAXW = 256 * 272, MAXO = 8320 * 32 };
+	enum { MAXX = 8320 * 32, MAXW = 256 * 272, MAXO = 8320 * 32, MAXS = 520 * (256 + 48) };
 	static int8_t x[MAXX + 64] __attribute__((aligned(16))), w[MAXW + 64] __attribute__((aligned(16)));
-	static int8_t a[MAXO + 64] __attribute__((aligned(16))), r[MAXO + 64];
+	static int8_t a[MAXO + 64] __attribute__((aligned(16))), r[MAXO + 64], e[MAXS + 64];
 	static int16_t q[3 * 256] __attribute__((aligned(16)));
 	static const int cis[] = { 16, 32, 48, 64, 128, 144, 256, 272 }, cos_[] = { 16, 32, 48, 64, 80, 128, 256 };
-	static const size_t npxs[] = { 3, 4, 7, 32, 130, 133, 520 };
+	static const size_t npxs[] = { 3, 4, 7, 32, 130, 133, 520 }; /* MAXS covers 520 px at co 256 + 48 */
 	int bad = 0, cases = 0;
 	srand(7);
 	for (size_t i = 0; i < sizeof(x); i++) x[i] = (int8_t)rand();
@@ -80,14 +81,20 @@ int main(int argc, char **argv)
 						q[co + o] = -32768;
 						q[2 * co + o] = (int16_t)(k ? 15 : 0);
 					}
-					memset(a, 0x55, sizeof(a));
 					ref(x, npx & ~(size_t)3, ci, w, co, q, bits, r);
-					done = ojzdl_pw_mxu2(x, npx, ci, w, co, (const uint8_t *)q, (const uint8_t *)(q + co),
-					                     (const uint8_t *)(q + 2 * co), bits, a);
-					cases++;
-					if (done != (npx & ~(size_t)3) || memcmp(a, r, done * co) || a[done * co] != 0x55) {
-						bad++;
-						printf("MISMATCH ci %d co %d npx %zu bits %d\n", ci, co, npx, bits);
+					for (int sk = 0; sk < 2; sk++) { /* output pixel stride co, then co + 48 */
+						size_t ds = (size_t)co + (sk ? 48 : 0), nbytes = (npx & ~(size_t)3) * ds + 16;
+						memset(a, 0x55, nbytes);
+						memset(e, 0x55, nbytes);
+						for (size_t p = 0; p < (npx & ~(size_t)3); p++)
+							memcpy(e + p * ds, r + p * co, (size_t)co);
+						done = ojzdl_pw_mxu2(x, npx, ci, w, co, (const uint8_t *)q, (const uint8_t *)(q + co),
+						                     (const uint8_t *)(q + 2 * co), bits, a, ds);
+						cases++;
+						if (done != (npx & ~(size_t)3) || memcmp(a, e, nbytes)) {
+							bad++;
+							printf("MISMATCH ci %d co %d npx %zu bits %d stride %zu\n", ci, co, npx, bits, ds);
+						}
 					}
 				}
 	printf("%s: %d cases, %d mismatches\n", bad ? "FAIL" : "PASS", cases, bad);
@@ -112,7 +119,7 @@ int main(int argc, char **argv)
 			for (int k = 0; k < R; k++) {
 				t = now();
 				ojzdl_pw_mxu2(x, npx, ci, w, co, (const uint8_t *)q, (const uint8_t *)(q + co),
-				              (const uint8_t *)(q + 2 * co), 4, a);
+				              (const uint8_t *)(q + 2 * co), 4, a, (size_t)co);
 				t = now() - t;
 				if (t < best)
 					best = t;
