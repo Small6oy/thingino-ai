@@ -455,7 +455,7 @@
   },
   {
    "id": "ogx/detect-yolov9t-person-pet-vehicle-416x320/v1",
-   "name": "Person / pet / vehicle detector, open YOLOv9-T (MIT, COCO start, float fine-tune, EMA, no distillation; OGX int8, exact SiLU LUTs, T31 + T41; T31 speed not yet measured)",
+   "name": "Person / pet / vehicle detector, open YOLOv9-T (MIT, COCO start, float fine-tune, EMA, no distillation; OGX int8, exact SiLU LUTs, T31 + T41; ~470 ms on T31, ~240 ms on T41)",
    "task": "detect",
    "classes": [
     "person",
@@ -502,7 +502,7 @@
   },
   {
    "id": "ogx/detect-yolov9t-person-pet-vehicle-416x320/v2",
-   "name": "Person / pet / vehicle detector, open YOLOv9-T distilled from YOLOv9-M (MIT, COCO start, EMA; OGX int8, exact SiLU LUTs, T31 + T41; T31 speed not yet measured)",
+   "name": "Person / pet / vehicle detector, open YOLOv9-T distilled from YOLOv9-M (MIT, COCO start, EMA; OGX int8, exact SiLU LUTs, T31 + T41; ~470 ms on T31, ~240 ms on T41)",
    "task": "detect",
    "classes": [
     "person",
