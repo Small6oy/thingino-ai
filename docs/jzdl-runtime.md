@@ -77,13 +77,13 @@ libjzdl's code was only scanned to see which instructions it uses (`tools/ojzdl/
 |---|---|
 | 1×1 (53, 74) | 4 pixels × 32 outputs per block (two 16-output groups; a last group of 16 uses 4 × 16). Each weight block is loaded once per input pair; `REPI.h` broadcasts each pixel's input pair to 16 `DADDS.h`. When the input is over 16 KB, the weights are under 32 KB and co > 32, the pixels go in ~4 KB L1 chunks, and every output group sweeps a chunk before the next. Requant: `ADD`, `MULQ.h`, `SRAR.h`, clamp, `SHUFV` narrow, store. |
 | 1×1 + pool (74) | Fused: convolve two input rows into a small scratch buffer, then `MAXS.b` pools them into one output row. |
-| Depthwise (73) | 3-row L1 ring buffer (`ojzdl_dw_row_mxu2`); the 10 weight vectors stay in registers per 16 channels. Per pixel: 9 tap loads, `SHUFV` interleaves the tap pairs, then `DOTPS`/`DADDS` and the same requant. |
+| Depthwise (73) | 3-row L1 ring buffer (`ojzdl_dw_row_mxu2`); the 10 weight vectors stay in registers per 16 channels. Per pixel: 9 tap loads, `SHUFV` interleaves the tap pairs, then `DOTPS`/`DADDS` and the same requant. Two output pixels per `asm` block (an odd last pixel alone), their chains interleaved; rows over 16 KB go in column chunks. |
 | First conv (46) | 3-row L1 ring buffer (`ojzdl_first_mxu2`). Each kernel row is 9 contiguous HWC bytes, so it is the 1×1 scheme with rows as inputs. The Q31 requant is vectorised too: `DOTPS.w` widens even and odd outputs to words, then `ADD`, `MULQ.w`, `SRAR.w`, clamp, and `SHUFV` + `ORV` narrow. |
 | Heads (51) | 32-pixel strip-tiled `ojzdl_head4x4_mxu2` (`DOTPS.h`, then `DADDS.w` against a ones vector for an exact int32 sum, with hoisted controls, interleaved horizontal sums, and `nc == 1/2/3` unrolls), followed by vectorized float scale (`ojzdl_head_scale_mxu2`). |
-| Concat (71) | Vectorized strided row copy (`ojzdl_copy_rows_mxu2`, 16/32/64-byte `LU1Q`/`SU1Q` paths). |
+| Concat (71) | Vectorized strided row copy (`ojzdl_copy_rows_mxu2`, 16/32/64-byte `LU1Q`/`SU1Q` paths), for the inputs that are not written in place: a 1×1 or eltwise input whose only reader is the concat is written into the concat output by its producer. |
 | Pool (75), input | `MAXS.b`; the input's `rgb − 128` is `rgb XOR 0x80` (`XORIB`, 64 B/step unrolled in `ojzdl_input_mxu2`). |
 
-**Memory:** one arena holds every activation, with offsets planned at load from each blob's live range, plus one scratch buffer. Both are touched once at load time, so a frame does no allocation and takes no page faults. With 3-row ring buffers for depthwise/first-conv and 32-pixel strip tiling for heads, `yoloxn` uses a 910 KB arena and 10.4 KB of scratch (`VmHWM` **2.5 MB** on the camera).
+**Memory:** one arena holds every activation, with offsets planned at load from each blob's live range, plus one scratch buffer. A concat input written in place has no storage of its own. Both are 64-byte aligned and touched once at load time, so a frame does no allocation and takes no page faults. With 3-row ring buffers for depthwise/first-conv and 32-pixel strip tiling for heads, `yoloxn` uses a 910 KB arena (918 KB since concat inputs are written in place) and 10.4 KB of scratch (`VmHWM` **2.5 MB** on the camera).
 
 Weights are held once. A 1×1 or depthwise layer that runs on the MXU2 kernels keeps only the MXU2 block layout; the C path reads that layout too (tail pixels, `OJZDL_SIMD=0`). Every other layer keeps only the natural layout. The first conv keeps both (a few KB). The model file is not kept: the requant arrays and head bias/scale are copied out at load. The layout is chosen before anything is allocated, so the load leaves no freed copies in the heap. For yoloxn_v1 (v4 file, 864 KB) on the T31 build this took the heap after one forward from 4.44 MB to 2.76 MB, with identical output.
 
@@ -193,6 +193,71 @@ The old 1×1 step already issued back to back: 8 independent accumulators cover 
 
 **Still slow.** The ci = 16 layers at 104×80 stay at ~3.5–3.9 GMAC/s: with one 16-byte chunk per block, zeroing and requant dominate.
 
+## Depthwise: two pixels per block (2026-12-10)
+
+`ojzdl_dw_row_mxu2` ran one output pixel per `asm` block. A 16-channel pixel is:
+- 9 tap loads and 10 `SHUFV`;
+- per half, a 5-deep `DADDS.h` chain (5.8-cycle latency each);
+- a serial requant.
+
+So the in-order core mostly waited: ~81 cycles per 16-channel pixel for ~45 instructions.
+
+**Two pixels per block** (`DW2_ROW`):
+- Pixel A and the next output pixel B (accumulators v5/v6, taps v7/v30, temp v31) load their tap pair, then interleave and accumulate step by step, and run their requants side by side.
+- The second `SHUFV` of a pair writes over the tap it reads.
+- B is stored with the indexed store `SU1QX`, new in `mxu2.h` and checked in `mxu2test`.
+- An odd last pixel uses the one-pixel block.
+
+**Column chunks:** when the three rows are over 16 KB, every 16-channel group sweeps a chunk of output pixels while its rows are in L1. Before, each group re-read the whole rows, at ~4× the cycles per pixel.
+
+**Results:**
+- **Kernel alone** (`dwtest` at yoloxn3's shapes, rows in L1): 81 → 54 cycles per 16-channel pixel.
+- **Old vs new kernel, same binary** (c 16–512 × wo 13–104 × stride 1 and 2, 80 shapes, 0 mismatches): median 0.75, range 0.54–0.96. Largest win: 104 px, c 512, stride 2 went 18.2 → 9.9 ms.
+- **In the nets** (T31N, `S31raptor` stopped, `-t` sums): depthwise 11.1 → 8.8 ms (yoloxn3, yoloxn), 9.1 → 7.1 (persondet), 9.1 → 7.3 (yolov5).
+
+**Tried and rejected**, measured in the net on yoloxn3, depthwise 8.8 ms with the new kernel:
+- reading interior pixels straight from the input instead of the ring copy: 9.6 ms (the strided reads miss and stall the kernel, while the copy streams each row once);
+- the ring copy with `ojzdl_copy_rows_mxu2`: no change, since the copy is DRAM-bound;
+- `pref` on the next input rows: 9.7 ms.
+
+**Exactness:** `dwtest` (new): 1120 cases against the C arithmetic. `gate.sh` PASS.
+
+## Concat inputs written in place (2026-12-10)
+
+A concat used to copy every input into its output with `ojzdl_copy_rows_mxu2`, a few bytes per pixel and input: 4.4 ms of yoloxn3's forward, 5.9 of yolov5's.
+
+**Now:**
+- `plan_concat_in_place` places a concat input inside the concat's output, at its channel offset, when a 1×1 (53) or eltwise (78) layer produces it and the concat is its only reader.
+- Its producer writes it there with the concat's pixel stride, and the concat copies only its other inputs (upsample and split outputs in these models).
+- `plan_memory` starts the concat output's lifetime at the earliest such producer.
+- `ojzdl_pw_mxu2` takes a destination pixel stride. Eltwise gets `ojzdl_add_rows_mxu2` (strided, constants loaded once) and a strided C path.
+- It is off with `ojzdl_keep_blobs(n, 1)`, so probing still sees whole blobs. Without it, `ojzdl_blob` refuses an in-place input.
+
+**Results** (T31N, `S31raptor` stopped, `-t` sums):
+- **Concat:** 4.33 → 1.30 ms (yoloxn3), 4.32 → 1.27 (yoloxn), 5.90 → 1.99 (yolov5).
+- **The strided add** costs +0.2–0.3 ms.
+- **Arena:** yolov5 1690 → 1430 KB; yoloxn +8 KB, because the concat outputs live longer; yoloxn3 and persondet unchanged.
+- **persondet** has no eligible input, and its 1×1 layers come out ~1% slower. That's register allocation around the new stride argument, not code placement: it's the same with 32-byte aligned functions and loops.
+
+**Exactness:**
+- `pwtest` also writes with a wider stride, with the bytes between pixels checked (5488 cases).
+- `eltest` (new): the contiguous add over every input pair × bits, the strided one on random rows with the gaps between pixels checked.
+- Whole nets are identical on the MXU2, `OJZDL_SIMD=0` and host builds.
+- `gate.sh` PASS.
+
+## Aligned arena and scratch (2026-12-10)
+
+Scratch, which holds the depthwise and first-conv ring rows, came straight from `malloc`. It was 8-byte aligned, at an offset that moved with the binary's size. In one build it landed at 40 mod 64, and 16-byte tap loads split across 32-byte cache lines. The arena and scratch are now `posix_memalign(64)`: yolov5's forward goes 91.1 → 90.4 ms and persondet's 56.1 → 55.7; the others move by 0.2 ms or less.
+
+**The three changes together.** T31N, forward fastest of 20 (input + run), interleaved over 4 rounds (ojzdl per-round minima within 0.4 ms). `S31raptor` stopped, and in a second run streaming with detection off. Every output is identical to the previous ojzdl and to `OJZDL_SIMD=0`. libjzdl 5.4.0 ran in the same session:
+
+| model | stopped: before | after | streaming: before | after | libjzdl (stopped) |
+|---|---|---|---|---|---|
+| yoloxn3-v1 | 75.7 ms | **70.6 ms** | 93.4 ms | **87.2 ms** | 104.5 ms |
+| yoloxn-v1 | 81.2 | **76.2** | 99.6 | **92.8** | 107.1 |
+| Ingenic yolov5 | 95.8 | **90.4** | 119.6 | **109.6** | 134.6 |
+| Ingenic persondet | 57.3 | **55.7** | 68.0 | **65.6** | 68.2 |
+
 ## Next
 
 - **8-bit kernels.** Wyze Cam v3, 2026-11-25, forward only, fastest of 5–10, raptor running (rvd with JZDL detection, so both runtimes share the CPU with it):
@@ -210,6 +275,6 @@ The old 1×1 step already issued back to back: 8 independent accumulators cover 
 
 - **Upstream:** propose the raptor-hal backend and a Buildroot option to choose it.
 - **yolov5 speed:** about 13 ms behind libjzdl. Its many narrow 1×1 layers and the add (still C) are the candidates. On a T31N with raptor stopped (2026-12-09), ojzdl was already ahead before the 4 × 32 1×1 blocks: libjzdl 134.5, ojzdl 116.2 → 95.6 ms. The gap above was measured on the v3 with rvd running and hasn't been re-measured there.
-- **Speed:** after the 4 × 32 1×1 blocks, yoloxn3's 1×1 layers are 49 of ~75 ms (T31N, raptor stopped, `-t` sum).
-  - Depthwise (9–11 ms in these models) runs one pixel per `asm` block, so its 5-deep `DADDS.h` chain and the requant chain are serial. Interleaving two pixels is the next candidate.
+- **Speed:** yoloxn3's 1×1 layers are 49 of ~70 ms (T31N, raptor stopped, `-t` sum, 2026-12-10).
+  - Depthwise: two pixels per block since 2026-12-10 (above). The ring row copy left in it is DRAM fetch.
   - The ci = 16 1×1 layers could start their accumulators with the first step instead of zeroing them. That needs `DOTPS.h`'s wrap at (−128·−128)·2 checked first.

@@ -18,10 +18,11 @@
 #if OJZDL_HAVE_MXU2
 /* 1x1 conv on whole blocks of 4 pixels; returns the pixels done (npx & ~3).
  * Needs ci % 16 == 0, co % 16 == 0, every shift in 0..15. Weights: the
- * MXU2-blocked blob as stored in the model; bias/mult/shift: raw int16 blobs. */
+ * MXU2-blocked blob as stored in the model; bias/mult/shift: raw int16 blobs.
+ * Output pixel p at dst + p * dst_stride (co, or more to write into a wider blob). */
 size_t ojzdl_pw_mxu2(const int8_t *x, size_t npx, int ci, const int8_t *wp, int co,
                      const uint8_t *bias, const uint8_t *mult, const uint8_t *shift,
-                     int bits, int8_t *dst);
+                     int bits, int8_t *dst, size_t dst_stride);
 
 /* Depthwise 3x3, one output row from three pre-padded row pointers r0..r2
  * (stride 1 or 2). Needs c % 16 == 0, shifts 0..15, pad-slot weight 0.
@@ -53,6 +54,10 @@ void ojzdl_head4x4_mxu2(const int8_t *x, size_t npx, int ci, const int8_t *w, in
 
 /* type 78 eltwise, n % 16 == 0 part; needs bits_in <= 6; returns bytes done */
 size_t ojzdl_add_mxu2(const int8_t *a, const int8_t *b, size_t n, int bits_in, int bits_out, int8_t *dst);
+/* the same over npx pixels of c bytes (inputs contiguous), output pixel p at dst + p * dst_stride;
+ * returns the bytes done per pixel (c & ~15) */
+size_t ojzdl_add_rows_mxu2(const int8_t *a, const int8_t *b, size_t npx, size_t c, int bits_in, int bits_out,
+                           int8_t *dst, size_t dst_stride);
 
 /* dst = rgb - 128 for the first n & ~15 bytes; returns bytes done. */
 size_t ojzdl_input_mxu2(const uint8_t *rgb, size_t n, int8_t *dst);

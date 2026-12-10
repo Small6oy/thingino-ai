@@ -193,6 +193,27 @@ int main(void)
 			__asm__ volatile(LU1QX(5, 9, 10) SU1Q(5, 0, 8) : : "r"(pd), "r"(ps), "r"(ix) : "memory");
 			check("LU1QX", &d, &s, it);
 		}
+		/* SU1QX: store s at base + index, a non-zero and unaligned index (ojzdl_dw_row_mxu2
+		 * stores its second pixel at out + c); the bytes around it stay untouched */
+		{
+			uint8_t buf[64];
+			int off = 21 + (it & 7);
+			memset(buf, 0xa5, sizeof(buf)); /* before binding $8..$10: a call clobbers them */
+			{
+				register uint8_t *pb __asm__("$8") = buf;
+				register const v128 *ps __asm__("$9") = &s;
+				register int ix __asm__("$10") = off;
+				__asm__ volatile(LU1Q(5, 0, 9) SU1QX(5, 8, 10) : : "r"(pb), "r"(ps), "r"(ix) : "memory");
+			}
+			memcpy(&d, buf + off, 16);
+			check("SU1QX", &d, &s, it);
+			for (i = 0; i < 64; i++)
+				if ((i < off || i >= off + 16) && buf[i] != 0xa5) {
+					printf("FAIL SU1QX wrote byte %d (it %d)\n", i, it);
+					fails++;
+					break;
+				}
+		}
 
 		d = d0; RUN3(XORIB(1, 2, 0x80), &d, &s, &t, &r);
 		for (i = 0; i < 16; i++) w.u[i] = s.u[i] ^ 0x80;
