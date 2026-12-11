@@ -66,6 +66,7 @@ on an out-of-memory error lower `--teacher-bs`:
   - `DISTILL=yolox_s`: **`8h 05m`** total (`1m 09s` `--quick`) — Phase 0 ~312 img/s (30 ep), Phase 1 ~416 img/s (80 ep), Phase 2 QAT ~233 img/s (30 ep).
   - `DISTILL=yolox_m`: **`11h 22m`** total (`1m 23s` `--quick`) — Phase 0 ~164 img/s (30 ep), Phase 1 ~325 img/s (80 ep), Phase 2 QAT ~198 img/s (30 ep).
   - `DISTILL=yolov9_m` (RTX 3060 12 GB, `--teacher-bs 32`, `yolov9t` student): **`23h 17m`** total. Teacher ~59.6 img/s (30 ep, ~9.5 h, best AP50 0.782), student ~122 img/s (80 ep, ~13 h). Float AP50 stays 0.770, OGX int8 rises 0.695 -> 0.751 ([pretrained.md](pretrained.md)). The `yolov9_m` teacher stage runs eager: its `torch.compile` crashed on sm_86 / torch 2.11.
+  - `DISTILL=yolov9_m`, 384x224 (`INPUT=384x224`, r4, RTX 3060, `--teacher-bs 32`): **`8h 25m`** with the teacher stage skipped (the r3 `teacher_best.pt` was seeded into the new run directory; the teacher is fully convolutional and is only a frozen distillation source). Student 188 img/s (80 ep). Float AP50 0.739 (3k val), OGX int8 `pwl` 0.735 / `lut` 0.725 on 600 frames ([pretrained.md](pretrained.md)).
 
 ## Round 2 results (`yoloxn`, 3 classes: person / pet / vehicle)
 
