@@ -11,7 +11,7 @@ come from the PR #105 test runs on a T110 board and on Wyze Cam v3 (T31) and v4 
 | yoloxn v1 | release `model-yoloxn-v1` (float ONNX, 416x320, 0.354 GMAC, 4 classes, anchor heads) | Apache-2.0 | the reference package |
 | yoloxt v1 | `model-yoloxt-t41-v1` (float ONNX, ReLU) | not checked here | converts as is with `--strict` (84 convs) |
 | yolov9-t | `dbro/frigate-detector-edgetpu-yolo9` v2.2, 320x320 (SiLU, DFL decode) | unverified | test model for the SiLU path, not shipped |
-| yolov9t r2 / r3 | our trained `--arch yolov9t`, 416x320, person / pet / vehicle, 280 ops, 7.4 MB (`lut`) or 2.2 MB (`pwl`); r3 is distilled from YOLOv9-M ([pretrained.md](pretrained.md)) | MIT | `ogx/detect-yolov9t-person-pet-vehicle-416x320/v1` (r2), `/v2` (r3) |
+| yolov9t r2 / r3 / r4 | our trained `--arch yolov9t`, person / pet / vehicle, 280 ops, 7.4 MB (`lut`) or 2.2 MB (`pwl`); r2 / r3 at 416x320, r3 and r4 distilled from YOLOv9-M, r4 at 384x224 (0.80 GMAC) ([pretrained.md](pretrained.md)) | MIT | `ogx/detect-yolov9t-person-pet-vehicle-416x320/v1` (r2), `/v2` (r3), `ogx/detect-yolov9t-person-pet-vehicle-384x224/v1` (r4) |
 
 ## T41 (NNA), network time
 Repeat: `tools/ogx/ogxrun.sh` / `yoloxrun.sh` (`ogx-nna.mips -e nna -T -n 20`; `-c` checks every fused requant against the CPU one).
@@ -26,8 +26,11 @@ Repeat: `tools/ogx/ogxrun.sh` / `yoloxrun.sh` (`ogx-nna.mips -e nna -T -n 20`; `
 | yolov9-t (dbro), `pwl`, 320x320 | Wyze Cam v4 | **51.3–69.7** (0.79 GMAC; the 51.8 ms row above) | — | no `.bin` |
 | yolov9-t (dbro), `lut`, 320x320 | Wyze Cam v4 | **122.8–161.5** | — | no `.bin` |
 | yolov9t r2, `pwl` (trained, 416x320) | Wyze Cam v4 | **82–124** | — | no `.bin` (loses 20-30 AP50, see [pretrained.md](pretrained.md)) |
+| yolov9t r3, `pwl` (distilled, 416x320; re-exported from the r3 ONNX) | Wyze Cam v4 | **84–118** (three runs, 84.5 / 84.3 / 117.6) | — | no `.bin` |
+| yolov9t r4, `pwl` (distilled, 384x224, 0.80 GMAC) | Wyze Cam v4 | **54–71** (three runs, 54.1 / 56.1 / 71.5, interleaved with r3 `pwl`) | — | no `.bin` |
+| yolov9t r4, `lut` (distilled, 384x224) | Wyze Cam v4 | **125–157** (two runs, same session as `yoloxn` 69–72 and r2 `lut` 214–241) | — | no `.bin` |
 
-The trained yolov9t rows ran on a live Wyze Cam v4 with `rvd` stopped but the other raptor daemons (`rsd`, `rad`, `rhd`, `rod`) still running, 12 iterations per run, three runs interleaved with `yoloxn` (`yoloxn_q` 32.5–47.0 ms, `yoloxn` 51.4–67.7 ms in the same session), so the T41 figures are noisy; the ratio is stable: the `lut` yolov9t is ~5x `yoloxn`, and `r2` and `r3` are the same graph and time the same (237–252 ms vs 236–252 ms). `--act lut` (exact SiLU table) costs about 2.2-2.4x the `pwl` time here, on dbro's model as on ours; the graphs scale with MACs (ours 1.24 GMAC at 416x320 against dbro's 0.79 at 320x320: 1.6x the `pwl` time). A trained yolov9t at 384x224 has 0.80 GMAC, so about dbro's time. `-c`: 227 fused-requant checks against the CPU, 0 differ. The 51.8 ms row is the 208-op 320x320 proof-of-concept on a T110, so it is not comparable.
+The trained yolov9t rows ran on a live Wyze Cam v4 with `rvd` stopped but the other raptor daemons (`rsd`, `rad`, `rhd`, `rod`) still running, 12 iterations per run, three runs interleaved with `yoloxn` (`yoloxn_q` 32.5–47.0 ms, `yoloxn` 51.4–67.7 ms in the same session), so the T41 figures are noisy; the ratio is stable: the `lut` yolov9t is ~5x `yoloxn`, and `r2` and `r3` are the same graph and time the same (237–252 ms vs 236–252 ms). `--act lut` (exact SiLU table) costs about 2.2-2.4x the `pwl` time here, on dbro's model as on ours; the graphs scale with MACs (ours 1.24 GMAC at 416x320 against dbro's 0.79 at 320x320: 1.6x the `pwl` time). A trained yolov9t at 384x224 has 0.80 GMAC, so about dbro's time, and the distilled r4 measured exactly that: `pwl` 54-71 ms against dbro's 51-70, `lut` 125-157 ms against 123-161. `-c`: 227 fused-requant checks against the CPU, 0 differ. The 51.8 ms row is the 208-op 320x320 proof-of-concept on a T110, so it is not comparable.
 
 One process, yoloxn on the T110 (`pipeline -e nna`: NV12 640x360 -> RGB 416x320 `ojzdl_resize_nv12` 3.3 ms + `nn_run` + decode 2.1 ms):
 **37.5 ms median per frame** (was 55.5 ms before QSUM became the default).
@@ -50,6 +53,7 @@ Repeat: `ogx-t31.mips -e mxu2 -T -n 12 model.ogx input.rgb out` (`-TT` per op) a
 | yoloxn v1 (QSUM, 8-bit) | **134.1–135.2 ms mean** (133.2 ms min steady; 136.3 ms w/o concat alias) | **93.7 min / 94.7 avg** (was 101.3 / 102.8) | **1.42–1.43x** |
 | yoloxn v1 (`act 3`, 8-bit) | **139.5 ms mean** (142.0 ms w/o concat alias) | | |
 | yolov9t r3 / r2, `lut` (trained, 416x320, 280 ops) | **469–471 ms mean** (r3 470.3–479.1, r2 469.1–471.8; `pwl` 431–435) | not measured | **3.5x** `yoloxn` QSUM (133.0–133.8 ms, same minute) |
+| yolov9t r4 (distilled, 384x224, 0.80 GMAC) | `pwl` **271–273 ms mean** (three runs, interleaved with r3 `pwl` 429–432); `lut` **299–300 ms** (r2 `lut` 471–472, `yoloxn` 139–140, same session) | not measured | **1.95x** `yoloxn` (`pwl`), so no yolov9t reaches 100 ms on the T31 |
 | yolov9-t (SiLU) | **280.9–284.1 ms mean** (A/B concat alias `282.7–284.1` vs `280.7–282.8 ms`; concat `5.17 -> 4.08 ms`, arena `800 -> 772 KB`) | not measured (whether ojzdl can run it is unverified) | |
 
 *(Unvectorized QSUM ran 350–400 ms before `qs_fit_rcp`.)*
