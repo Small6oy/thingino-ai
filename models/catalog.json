@@ -540,6 +540,59 @@
     }
    },
    "alternates": []
+  },
+  {
+   "id": "ogx/detect-yolov9t-person-pet-vehicle-384x224/v1",
+   "name": "Person / pet / vehicle detector, open YOLOv9-T 384x224 distilled from YOLOv9-M (MIT, EMA; OGX int8, pwl SiLU, T31 + T41; ~54-70 ms on T41, ~272 ms on T31)",
+   "task": "detect",
+   "classes": [
+    "person",
+    "pet",
+    "vehicle"
+   ],
+   "status": "candidate",
+   "soc": [
+    "T31",
+    "T41"
+   ],
+   "runtime": "ogx",
+   "input": "384x224",
+   "file": "ogx/detect-yolov9t-person-pet-vehicle-384x224/v1/model.ogx",
+   "bytes": 2226496,
+   "md5": "c0e86f423b3c668300618e305fc68782",
+   "ap50": {
+    "float_3k_val": {
+     "person": 0.688,
+     "pet": 0.881,
+     "vehicle": 0.647,
+     "mean": 0.739
+    },
+    "float_600val": {
+     "person": 0.697,
+     "pet": 0.933,
+     "vehicle": 0.688,
+     "mean": 0.773
+    },
+    "ogx_int8_600val": {
+     "person": 0.696,
+     "pet": 0.867,
+     "vehicle": 0.643,
+     "mean": 0.735
+    }
+   },
+   "alternates": [
+    {
+     "path": "ogx/detect-yolov9t-person-pet-vehicle-384x224/v1/runs/lut",
+     "md5": "e2f8adc989304039823e63b356bc1c49",
+     "machine": "RTX 3060 12 GB, same checkpoint, --ogx-act lut (7,423,552 B; passes convert.py --strict; ~125-157 ms on T41, ~299 ms on T31)",
+     "ap50": {
+      "person": 0.693,
+      "pet": 0.845,
+      "vehicle": 0.639,
+      "mean": 0.725
+     }
+    }
+   ]
   }
  ]
 }
