@@ -462,7 +462,7 @@
     "pet",
     "vehicle"
    ],
-   "status": "experimental",
+   "status": "deprecated",
    "soc": [
     "T31",
     "T41"
