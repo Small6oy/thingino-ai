@@ -462,7 +462,7 @@
     "pet",
     "vehicle"
    ],
-   "status": "candidate",
+   "status": "experimental",
    "soc": [
     "T31",
     "T41"
@@ -509,7 +509,7 @@
     "pet",
     "vehicle"
    ],
-   "status": "candidate",
+   "status": "experimental",
    "soc": [
     "T31",
     "T41"
