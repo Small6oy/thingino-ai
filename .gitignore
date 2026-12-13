@@ -4,6 +4,7 @@ __pycache__/
 *.swp
 build/
 out/
+.venv*/
 
 # Ingenic vendor/runtime binaries and anything derived from Ingenic weights —
 # never commit to the public mirror (licensing). Tools reference them by path.
@@ -46,3 +47,4 @@ tools/onna/onnaq
 tools/onna/test_cpu
 # the NNA oracle is generated from GPL-licensed QEMU source and is never committed
 tools/onna/oracle/nnaoracle.*
+.kilo/

@@ -25,6 +25,8 @@ try:
     _HAS_TRITON = True
 except ImportError:
     _HAS_TRITON = False
+if _HAS_TRITON and getattr(torch.version, 'hip', None):
+    _HAS_TRITON = False         # the colour-jitter kernels use CUDA's __nv_rintf, which Triton's AMD backend rejects: torch fallback
 
 
 def _is_cuda(dev):
@@ -690,8 +692,9 @@ def yolon_template_path():
 
 
 ARCHS = {'persondet': ('persondet', 'scratch'), 'yolon': ('persondet',), 'yoloxn': ('yolox', 'scratch'),
-         'yoloxt': ('yolox', 'scratch'), 'mnv4n': ('mnv4', 'scratch'), 'yolov9t': ('yolov9', 'scratch')}
-OGX_ARCHS = ('yolov9t',)
+         'yoloxt': ('yolox', 'scratch'), 'mnv4n': ('mnv4', 'scratch'), 'yolov9t': ('yolov9', 'scratch'),
+         'yolov9n': ('scratch',)}      # yolov9n: native YOLOv9-style ReLU net sized for the T31 (yolov9.py variant n_d)
+OGX_ARCHS = ('yolov9t', 'yolov9n')
 
 
 def is_ogx_arch(arch):
@@ -720,6 +723,9 @@ def calib_images(root, n=32, split='train'):
 def float_start_net(arch, init, root=None):
     """The float network (BatchNorm on, quantisation off) the float stage starts from. root: the
     dataset, for archs whose start needs calibration images (mnv4n's offsets)."""
+    if arch == 'yolov9n':
+        import yolov9
+        return yolov9.scratch_float(CLASSES, H, W, variant=yolov9.T31_VARIANT)
     if arch == 'yolov9t':
         import yolov9
         if init == 'yolov9':
@@ -1233,6 +1239,161 @@ def train_float_ogx(root, out, epochs=80, bs=16, lr=1e-3, limit=None, workers=6,
         if use_cuda:
             torch.cuda.empty_cache()
     return history, best
+
+
+def train_qat_ogx(root, out, epochs=30, bs=16, lr=5e-4, limit=None, workers=6, dev=None, pkg_weight=4.0,
+                  progress=None, teacher=None, kd_w=1.0, float_ck=None, arch='yolov9n', init='scratch',
+                  qmax=63, calib_batches=16, use_ema=True, tag='qat'):
+    """Fake-quant QAT of an OGX-only net (e.g. yolov9n): BN-fold surgery + per-tensor activation
+    calibration on the training split (qsum.py, T31 6-bit QSUM semantics), then AdamW fine-tuning
+    with straight-through fake-quant. Starts from the float stage's best checkpoint (`float_ck`,
+    saved with BN on) or resumes from `out/<tag>_last.pt`. Returns (history, best, net) with the
+    QAT disabled again (the net is float-ONNX-ready)."""
+    import yolov9
+    import qsum
+    os.makedirs(out, exist_ok=True)
+    dev = pick_device(dev)
+    use_cuda = _is_cuda(dev)
+    use_bf16 = _bf16_ok(dev)
+    ck_path = os.path.join(out, '%s_last.pt' % tag)
+    best_path = os.path.join(out, '%s_best.pt' % tag)
+    ck = fck = None
+    if os.path.exists(ck_path):
+        ck = torch.load(ck_path, map_location='cpu', weights_only=True)
+    elif float_ck and os.path.exists(float_ck):
+        fck = torch.load(float_ck, map_location='cpu', weights_only=True)
+    else:
+        raise SystemExit('train_qat_ogx: neither %s nor a float checkpoint (%s) exists' % (ck_path, float_ck))
+    net = float_start_net(arch, init, root)          # BN on, float form
+    if fck is not None:
+        net.load_state_dict(fck['net'])              # the float stage's best weights (EMA), BN on
+    net, fq = qsum.make_qat_net(net, qmax=qmax)      # surgery: BN folded, layers 0..22 quantised
+    if ck is not None:
+        check_resume(ck, net, ck_path)
+        net.load_state_dict(ck['net'])
+    tds, tr, va = _loaders(root, bs, limit, workers, dev, pkg_weight)
+    if ck is None:                                   # fresh: calibrate scales from float forwards
+        net = net.to(dev)
+        net.eval()
+        batches = []
+        with torch.no_grad():
+            for k, (x, _t) in enumerate(tr):
+                batches.append((x.to(dev), _t))
+                if k + 1 >= calib_batches:
+                    break
+        qsum.calibrate(net, fq, batches, qmax=qmax, device=dev)
+        net.train()
+    qsum.enable_qat(net, fq)
+    start = ck['epoch'] + 1 if ck is not None else 0
+    best = float(ck.get('best', -1.0)) if ck is not None else -1.0
+    history = ck.get('history', []) if ck is not None else []
+    if start >= epochs:
+        return history, best, net
+    opt = sched = run_net = run_teacher = run_kd = ema = None
+    try:
+        if use_cuda:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
+        net = net.to(dev, memory_format=torch.channels_last if use_cuda else torch.preserve_format)
+        ema = ModelEMA(net) if use_ema else None
+        if ck is not None and 'ema' in ck:
+            ema.ema.load_state_dict(ck['ema'])
+            ema.updates = int(ck.get('ema_updates', 0))
+        opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=5e-4, fused=use_cuda)
+        steps = max(1, epochs * len(tr))
+        sched = torch.optim.lr_scheduler.LambdaLR(
+            opt, lambda k: 0.5 * (1 + math.cos(math.pi * min(1, k / steps))) * min(1, (k + 1) / 1000))
+        if ck is not None and 'opt' in ck:
+            opt.load_state_dict(ck['opt'])
+            sched.load_state_dict(ck['sched'])
+            for g in opt.param_groups:
+                g['fused'] = use_cuda
+        run_teacher = run_kd = None
+        if teacher is not None:
+            teacher = prepare_teacher(teacher, dev, channels_last=use_cuda)
+            run_teacher = torch.compile(teacher) if (use_cuda and steps >= 1000) else teacher
+            run_kd = torch.compile(yolov9.kd_loss_dfl) if (use_cuda and steps >= 1000) else yolov9.kd_loss_dfl
+        amp_ctx = (lambda: torch.amp.autocast('cuda', dtype=torch.bfloat16)) if use_bf16 else contextlib.nullcontext
+        run_net = torch.compile(net) if (use_cuda and steps >= 1000) else net
+        with open(os.path.join(out, 'log.txt'), 'a') as log:
+            say = lambda m: print(m, file=log, flush=True)
+            say('%s ogx qat (fake-quant %d codes, %d calib batches): %d imgs, val %d, device %s, bs %d, lr %g, epochs %d, start %d, ema=%s%s'
+                % (tag, qmax, 0 if ck is not None else calib_batches, len(tds), len(va.dataset), dev, bs, lr, epochs, start, use_ema,
+                   (', distill from %s x %g' % (getattr(teacher, 'source', 'teacher'), kd_w)) if teacher is not None else ''))
+            for ep in range(start, epochs):
+                net.train()
+                t0 = time.time()
+                for k, (x, t) in enumerate(tr):
+                    x = _gpu_color_aug(x.to(dev, non_blocking=True), channels_last=use_cuda)
+                    t = t.to(dev, non_blocking=True)
+                    with amp_ctx():
+                        raw = run_net(x)
+                    loss, _ = yolov9.yolov9_loss(raw, t, NC, min_box=MIN_BOX_TRAIN[0],
+                                                 reg_max=net.reg_max, strides=net.strides)
+                    if teacher is not None:
+                        kd, _ = run_kd(raw, teacher_outs_raw(run_teacher, x, use_bf16), NC, net.reg_max)
+                        loss = loss + kd_w * kd
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(net.parameters(), 10.0)
+                    opt.step()
+                    sched.step()
+                    if ema is not None:
+                        ema.update(net)
+                    if progress and (k % 20 == 0 or k == len(tr) - 1):
+                        progress(dict(epochs=epochs, iters=len(tr), bs=bs, device=dev, history=history, best=best,
+                                      stage=tag, epoch=ep, it=k + 1,
+                                      img_s=(k + 1) * bs / (time.time() - t0),
+                                      loss=loss.item(), t_epoch=time.time() - t0))
+                    if k % 200 == 0:
+                        say('%s ep %d it %d/%d loss %.4f %.1f img/s'
+                            % (tag, ep, k, len(tr), loss.item(), (k + 1) * bs / (time.time() - t0)))
+                t_train = time.time() - t0
+                if progress:
+                    progress(dict(epochs=epochs, iters=len(tr), bs=bs, device=dev, history=history, best=best,
+                                  stage='eval', epoch=ep, it=len(tr), t_epoch=t_train))
+                eval_net = ema.ema if ema is not None else net
+                aps = evaluate(eval_net, va, dev, amp_bf16=use_bf16, channels_last=use_cuda)
+                mean = float(np.nanmean(aps))
+                say('%s epoch %d AP50 %s  mean %.3f  (%.0f s)'
+                    % (tag, ep, ' '.join('%s %.3f' % (c, v) for c, v in zip(CLASSES, aps)), mean, time.time() - t0))
+                history.append(dict(epoch=ep, ap=dict(zip(CLASSES, [float(v) for v in aps])), mean=mean,
+                                    seconds=round(time.time() - t0),
+                                    ap_sized={k_: {ck_: float(cv_) for ck_, cv_ in v_.items()}
+                                              for k_, v_ in LAST_EVAL.items()}))
+                say('         AP50 objects >= 32 px: %s'
+                    % ' '.join('%s %.3f' % kv for kv in LAST_EVAL['medium_large'].items()))
+                sd_cpu = {k_: v_.detach().cpu().contiguous() for k_, v_ in net.state_dict().items()}
+                eval_sd = {k_: v_.detach().cpu().contiguous() for k_, v_ in eval_net.state_dict().items()}
+                if mean > best:
+                    best = mean
+                    torch.save({'net': eval_sd, 'epoch': ep, 'mean': mean, 'init': init, 'arch': arch,
+                                'classes': CLASSES}, best_path + '.tmp')
+                    os.replace(best_path + '.tmp', best_path)
+                ck_obj = {'net': sd_cpu, 'opt': opt.state_dict(), 'sched': sched.state_dict(), 'epoch': ep,
+                          'best': best, 'history': history}
+                if ema is not None:
+                    ck_obj['ema'] = eval_sd
+                    ck_obj['ema_updates'] = ema.updates
+                torch.save(ck_obj, ck_path + '.tmp')
+                os.replace(ck_path + '.tmp', ck_path)
+                if progress:
+                    progress(dict(epochs=epochs, iters=len(tr), bs=bs, device=dev, history=history, best=best,
+                                  stage='epoch_done', epoch=ep, it=len(tr), t_epoch=time.time() - t0))
+    finally:
+        setup_exact_math()
+        if teacher is not None:
+            teacher.to('cpu')
+        if ema is not None:
+            ema.ema.to('cpu')
+        net = net.to('cpu', memory_format=torch.contiguous_format)
+        qsum.disable_qat(net, fq)
+        del opt, sched, run_net, run_teacher, run_kd, ema
+        gc.collect()
+        if use_cuda:
+            torch.cuda.empty_cache()
+    return history, best, net
 
 
 def main(a):
