@@ -510,6 +510,35 @@ next:
 	return bad;
 }
 
+/* the 5x5/1 pad 2 max pool against nna_maxpool5, unsigned extremes included (the vector path biases bytes by 0x80) */
+static int mp_test(int cases)
+{
+	int bad = 0, done = 0;
+
+	for (int n = 0; n < cases; n++) {
+		static const int cs[] = { 16, 32, 48, 64, 128 };
+		int C = cs[rnd() % 5], H = 1 + rnd() % 14, W = 1 + rnd() % 14, mode = rnd() % 4;
+		size_t sz = (size_t)H * W * C;
+		uint8_t *x0 = malloc(sz + 32), *y0 = malloc(sz + 32), *r = malloc(sz), *tmp = malloc(sz);
+		uint8_t *x = (uint8_t *)(((uintptr_t)x0 + 15) & ~(uintptr_t)15), *y = (uint8_t *)(((uintptr_t)y0 + 15) & ~(uintptr_t)15);
+
+		for (size_t i = 0; i < sz; i++)
+			x[i] = mode == 0 ? (uint8_t)rnd() : mode == 1 ? (rnd() & 1 ? 255 : 0) : mode == 2 ? (uint8_t)(127 + rnd() % 3) : (uint8_t)(rnd() % 2 ? 128 : 127);
+		nna_maxpool5(x, H, W, C, r);
+		memset(y, 0x55, sz);
+		if (mx2_maxpool5(x, H, W, C, tmp, y) == 0) {
+			done++;
+			if (memcmp(y, r, sz)) {
+				printf("DIFF maxpool5 C %d on %dx%d mode %d\n", C, H, W, mode);
+				bad++;
+			}
+		}
+		free(x0), free(y0), free(r), free(tmp);
+	}
+	printf("mx2test: maxpool5 %d cases (%d on the vector path), %d differ\n", cases, done, bad);
+	return bad;
+}
+
 /* elementwise add (AVERU / AVEU / DOTPS.w + V_TRUNC) against nna_add_ref over all 65,536 byte pairs + odd lengths */
 static int add_test(void)
 {
@@ -809,6 +838,7 @@ int main(int argc, char **argv)
 	bad += qsum_test(cases);
 	bad += fit_test();
 	bad += ap_test(cases);
+	bad += mp_test(cases);
 	bad += add_test();
 	bad += silu_vec_test();
 	{	/* explicit 3x3 ring-buffer & zero-copy dot checks (stem ic=3, ic=16, ic=24, ic=32, ic=64, odd widths including OW > 32) */

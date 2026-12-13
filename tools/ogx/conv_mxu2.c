@@ -5,7 +5,6 @@
  * SPDX-License-Identifier: MIT
  */
 #include <math.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "conv_mxu2.h"
@@ -613,15 +612,6 @@ static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int p
 	float *rcp = (float *)(void *)(bf + co);		/* act 6: 1 / T per channel */
 	const float *rcp_use = rcp;
 
-	{
-		static int dbg1 = -1;
-
-		if (dbg1 < 0)
-			dbg1 = getenv("OGX_DBG1") != NULL;
-		if (dbg1 && kh == 1 && kw == 1)
-			fprintf(stderr, "ogx: dbg1 1x1 oc %d ic %d npx %ld ps %d direct %d dadds %d\n", oc, ic, npx,
-				ps, direct, rq && rq->qs ? rq->qs->dadds_ok : -1);
-	}
 	if (qs_fit_ok(rq, q, qps, oc)) {	/* r2 = 4 acc + (B + 128 * T + 4 fold), exact float rcp */
 		for (int o = 0; o < oc; o++)
 			bf[o] = (int32_t)((uint32_t)rq->qs->b128[o] + 4u * (uint32_t)c->fold[o]);
@@ -1373,34 +1363,21 @@ static int qs_fit_rcp(int32_t T, int hi, float *out_rcp)
 	return 0;
 }
 
-/* Exact accumulation range of one output channel over n = taps*ic int8 weights with x in
- * [x_lo, x_hi]: [smin, smax] for the whole sum, plus sp/sn, the largest magnitudes of the
- * nonnegative and negative weight parts (attainable extremes for x >= 0; the two uint16
- * accumulators of a sign-split int16 path each hold one part exactly when sp, sn <= 65535). */
-static void qs_chan_span(const int8_t *w, int o, int n, int x_lo, int x_hi,
-			 int64_t *smin, int64_t *smax, int64_t *sp, int64_t *sn)
+/* Exact accumulation range [smin, smax] of one output channel over n = taps*ic int8 weights with x in [x_lo, x_hi]. */
+static void qs_chan_span(const int8_t *w, int o, int n, int x_lo, int x_hi, int64_t *smin, int64_t *smax)
 {
-	int64_t lo = 0, hi = 0, p = 0, q = 0;
+	int64_t lo = 0, hi = 0;
 
 	for (int i = 0; i < n; i++) {
 		int64_t wv = w[(long)o * n + i];
 
-		if (wv >= 0) {
-			lo += wv * x_lo;
-			hi += wv * x_hi;
-			p += wv * x_hi;
-		} else {
-			lo += wv * x_hi;
-			hi += wv * x_lo;
-			q += -(int64_t)wv * x_hi;
-		}
+		if (wv >= 0)
+			lo += wv * x_lo, hi += wv * x_hi;
+		else
+			lo += wv * x_hi, hi += wv * x_lo;
 	}
 	*smin = lo;
 	*smax = hi;
-	if (sp)
-		*sp = p;
-	if (sn)
-		*sn = q;
 }
 
 int mx2_qsum_prepare(struct mx2qs *qs, const int8_t *w, int taps, int oc, int ic, const int32_t *B, const int32_t *T, const uint8_t *post,
@@ -1429,22 +1406,16 @@ int mx2_qsum_prepare(struct mx2qs *qs, const int8_t *w, int taps, int oc, int ic
 	if (taps == 1 && (ic & 15) == 0 && (oc & 15) == 0 && x_lo >= 0 && x_hi <= 127 && x_lo <= x_hi) {
 		int64_t *mid = malloc(sizeof(int64_t) * (size_t)oc);
 		int fit16 = mid != NULL;
-		int64_t worst = 0;
 
 		for (int o = 0; fit16 && o < oc; o++) {
 			int64_t smin, smax;
 
-			qs_chan_span(w, o, ic, x_lo, x_hi, &smin, &smax, NULL, NULL);
-			if (smax - smin > worst)
-				worst = smax - smin;
+			qs_chan_span(w, o, ic, x_lo, x_hi, &smin, &smax);
 			if (smax - smin > 65535)
 				fit16 = 0;
 			else
 				mid[o] = (smin + smax + 1) >> 1;
 		}
-		if (getenv("OGX_DBG1"))
-			fprintf(stderr, "ogx: dbg1 qs1 oc %d ic %d x [%d,%d] worst %lld fit16 %d\n", oc, ic, x_lo,
-				x_hi, (long long)worst, fit16);
 		if (fit16) {
 			void *wp = NULL;
 
@@ -1478,32 +1449,6 @@ int mx2_qsum_prepare(struct mx2qs *qs, const int8_t *w, int taps, int oc, int ic
 			qs->dadds_ok = 1;
 		}
 		free(mid);
-	} else if (taps == 9 && getenv("OGX_I16")) {
-		/* diagnostic: would a dense-3x3 DADDS int16 path fit this conv? (no kernel yet).
-		 * Also the sign-split figures: x >= 0, so the w >= 0 taps sum to [0, S+] and the
-		 * w < 0 taps to [S-, 0]; two uint16 accumulators hold both exactly if each fits. */
-		int fit16 = 1, split = 1;
-		int64_t worst = 0, worst_p = 0, worst_n = 0;
-
-		for (int o = 0; o < oc; o++) {
-			int64_t smin, smax, sp, sn;
-
-			qs_chan_span(w, o, 9 * ic, x_lo, x_hi, &smin, &smax, &sp, &sn);
-			if (smax - smin > worst)
-				worst = smax - smin;
-			if (sp > worst_p)
-				worst_p = sp;
-			if (sn > worst_n)
-				worst_n = sn;
-			if (smax - smin > 65535)
-				fit16 = 0;
-			if (sp > 65535 || sn > 65535)
-				split = 0;
-		}
-		fprintf(stderr, "mxu2: 3x3 qsum oc %3d ic %3d x [%d, %d]: span %6lld %s; split S+ %6lld S- %6lld %s\n",
-			oc, ic, x_lo, x_hi, (long long)worst, fit16 ? "fits" : "over", (long long)worst_p,
-			(long long)worst_n,
-			split ? "split-fits" : "split-over");
 	}
 	return 0;
 }
@@ -2917,13 +2862,12 @@ int mx2_avgpool(const uint8_t *x, int H, int W, int C, int kh, int kw, int strid
  * MAXS.b compares bytes signed, so the column pass XORs every input byte with 0x80 (a monotone
  * map of the unsigned range onto the signed one) and stores the biased rowmax; the row pass
  * unbiases the final result. */
-int mx2_maxpool5(const uint8_t *x, int H, int W, int C, uint8_t *y)
+int mx2_maxpool5(const uint8_t *x, int H, int W, int C, uint8_t *rowmax, uint8_t *y)
 {
-	uint8_t *rowmax = malloc((size_t)H * W * C);
 	int nch = C / 16;
 
 	if (C % 16 || H < 1 || W < 1 || ((uintptr_t)x & 15) || ((uintptr_t)y & 15) || !rowmax)
-		return free(rowmax), -1;
+		return -1;
 	for (int yy = 0; yy < H; yy++)
 		for (int xx = 0; xx < W; xx++) {
 			uint8_t *o = rowmax + ((long)yy * W + xx) * C;
@@ -2963,12 +2907,12 @@ int mx2_maxpool5(const uint8_t *x, int H, int W, int C, uint8_t *y)
 				                 : : "r"(s0), "r"(s1), "r"(s2), "r"(s3), "r"(s4), "r"(q) : "memory");
 			}
 		}
-	return free(rowmax), 0;
+	return 0;
 }
 #else
-int mx2_maxpool5(const uint8_t *x, int H, int W, int C, uint8_t *y)
+int mx2_maxpool5(const uint8_t *x, int H, int W, int C, uint8_t *rowmax, uint8_t *y)
 {
-	(void)x, (void)H, (void)W, (void)C, (void)y;
+	(void)x, (void)H, (void)W, (void)C, (void)rowmax, (void)y;
 	return -1;
 }
 #endif

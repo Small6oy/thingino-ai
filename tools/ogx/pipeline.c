@@ -1,7 +1,9 @@
 /*
  * pipeline: the whole camera-side chain in ONE process, timed per stage: NV12 640x360 -> RGB 416x320 (ojzdl_resize_nv12),
  * nn_run (OGX yoloxn), anchor decode + NMS (ogxdec5). The first real consumer of nn.h.
- *   pipeline [-e cpu|nna|oracle] [-n frames] [-r fps] [-p secs] model.ogx frames.nv12 anchors8 anchors16 anchors32
+ *   pipeline [-e cpu|nna|oracle] [-n frames] [-r fps] [-p secs] [-u] [--conf c] model.ogx frames.nv12 anchors8 anchors16 anchors32
+ *   pipeline ... -d dfl [--conf c] model.ogx frames.nv12      the YOLOv9 DFL heads (box8 cls8 box16 cls16 box32 cls32, ogxdec.c)
+ * --conf: score threshold of either decode (default 0.2).
  * -r paces the frames (a detector's rate, as a detector daemon would run it; default: back to back); -p prints a report every
  * secs seconds: frames, per-stage median / worst over that interval, VmRSS / VmHWM, detections (a soak).
  * The class count comes from the heads: 3 anchors x (5 + classes) channels. -u unlinks model and frames once they are
@@ -181,7 +183,7 @@ int main(int argc, char **argv)
 		}
 		for (int l = 0; l < 3; l++)
 			if (!heads[l] || !cls0[l])
-				return fprintf(stderr, "dfl mode: outputs box%d cls%d cls%d missing\n", stride[0], stride[1], stride[2]), 1;
+				return fprintf(stderr, "dfl mode: output box%d or cls%d missing\n", stride[l], stride[l]), 1;
 		for (int l = 0; l < 3; l++)
 			if (W / hw[l][1] != stride[l] || H / hw[l][0] != stride[l])
 				return fprintf(stderr, "dfl mode: stride-%d level grid %dx%d does not divide %dx%d\n", stride[l], hw[l][0], hw[l][1], H, W), 1;
@@ -209,7 +211,7 @@ int main(int argc, char **argv)
 			return fprintf(stderr, "nn_run failed\n"), 1;
 		t2 = now_ms();
 		if (!dfl)
-			nd = ogx_decode5_nms((const float *const *)heads, hw, (const float (*)[6])anc, 3, nc, W, H, 0.2f, 0.45f, 100, dets, 1000);
+			nd = ogx_decode5_nms((const float *const *)heads, hw, (const float (*)[6])anc, 3, nc, W, H, conf, 0.45f, 100, dets, 1000);
 		else {
 			const float *const *box = (const float *const *)heads;
 			const float *const *cls = (const float *const *)cls0;
@@ -251,14 +253,13 @@ int main(int argc, char **argv)
 	}
 	int n = nfr - 1;
 	static const char *nm[NSTAGE] = { "preprocess (NV12 -> RGB, resize)", "nn_run", "decode + NMS", "total" };
-	if (dfl)
-		printf("dfl mode: 3 levels stride 8/16/32, %d classes (conf %.2f, iou 0.45)\n", nc, conf);
+	printf("%s decode: 3 levels stride 8/16/32, %d classes (conf %.2f, iou 0.45)\n", dfl ? "dfl" : "anchor", nc, conf);
 
 	long rss, hwm;
 
 	memkb(&rss, &hwm);
 	printf("engine %s, %d frames, %d classes (frame 0, cold: %.1f ms; last frame %d detections at conf %g); rss %ld hwm %ld KB\n",
-	       eng, nfr, nc, first, nd, dfl ? conf : 0.2, rss, hwm);
+	       eng, nfr, nc, first, nd, conf, rss, hwm);
 	for (int s = 0; s < NSTAGE; s++) {
 		qsort(t[s], (size_t)n, sizeof(double), cmpd);
 		printf("  %-34s median %6.2f  p95 %6.2f  worst %6.2f ms\n", nm[s], t[s][n / 2], t[s][n * 95 / 100], t[s][n - 1]);
