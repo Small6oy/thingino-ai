@@ -74,6 +74,13 @@ Full chain (`pipeline-t31.mips -e mxu2 -n 20 -d dfl`, NV12 input): nn_run median
 86.9 -> **85.0 ms**, p95 92-107 -> 90-92 ms. Per-op category totals: conv 77.2 ms (93.2%), concat 2.6, avgpool 1.4,
 slice 0.7, add 0.7, resize 0.2, maxpool 0.1.
 
+## Decoder: threshold before decode (2026-12-13)
+`ogxdec5.c` and `ogxdec.c` now compare in the logit domain first, so an anchor that cannot reach the threshold costs no
+`expf`; detections are unchanged. Wyze Cam v3, `pipeline-t31.mips -e mxu2`,
+yoloxn, raptor streaming, 4 interleaved old / new rounds of 80 frames: decode + NMS median 2.56–2.65 -> **0.35–0.40 ms**.
+The per-frame total (old 180.5–181.6, new 178.3–180.6 ms) is too noisy under raptor to resolve it. The camera software
+is unaffected: `rvd` decodes in raptor-hal.
+
 ## Tried and dropped, other kernels (all bit-exact, none worth keeping)
 - T41 stem im2col in 4-row bands, and a CPU byte table for the 1x1 depthwise ops: within noise or slower.
 - T31 scalar integer requant (64-bit fixed point with a proven error bound and a float fallback near ties): bit-exact, but 59 against 49 ns per element for the float clamp plus `cvt.w.s`, because the 64-bit multiply costs more than this FPU's convert. The fix was SIMD, not a different scalar formulation.

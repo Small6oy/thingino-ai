@@ -28,7 +28,7 @@ Repeat: `tools/ogx/ogxrun.sh` / `yoloxrun.sh` (`ogx-nna.mips -e nna -T -n 20`; `
 | yolov9t r4, `lut` (distilled, 384x224) | Wyze Cam v4 | **125–157** (two runs, same session as `yoloxn` 69–72 and r2 `lut` 214–241) | — | no `.bin` |
 | yolov9n r2 QAT (384x224, 129 convs, `lut`) | Wyze Cam v4 | **36.8 ms** mean (`-T -n 12`); full chain `pipeline -e nna -d dfl` **40.9 ms** median (nn_run 36.9, resize 3.7, decode 0.3) | — | no `.bin` |
 
-One process, yoloxn on the T110 (`pipeline -e nna`: NV12 640x360 -> RGB 416x320 `ojzdl_resize_nv12` 3.3 ms + `nn_run` + decode 2.1 ms):
+One process, yoloxn on the T110 (`pipeline -e nna`: NV12 640x360 -> RGB 416x320 `ojzdl_resize_nv12` 3.3 ms + `nn_run` + decode 2.1 ms, measured before the decoder skipped below-threshold anchors, see [experiments/ogx-kernels.md](experiments/ogx-kernels.md)):
 **37.5 ms median per frame** (was 55.5 ms before QSUM became the default).
 
 ReLU and linear convs now always emit QSUM (`act 6`, [ogx-format.md](ogx-format.md)), letting the T41 NNA requantize inside the engine
