@@ -1158,15 +1158,9 @@ static int run_copy(struct ogx *m, int i, const struct nna_be *be, int check)
 	} else if (o->type == T_CONCAT) {
 		int off = 0;
 
-		if (getenv("OGX_DBG1"))
-			fprintf(stderr, "ogx: dbg1 concat: out %d ch, %ld px\n", YC, npx);
 		for (uint32_t k = 0; k < o->nin; k++) {
 			const struct otensor *x = &m->t[o->in[k]];
 			int XC = dimc(x);
-
-			if (getenv("OGX_DBG1"))
-				fprintf(stderr, "ogx: dbg1   in%u: %d ch at %d, aliased %d\n", k, XC, off,
-					x->view_parent == (int)o->out[0] && x->view_ch_off == (uint32_t)off);
 
 			if (tpx(x) != npx || off + XC > YC)
 				BAD("concat input %u (%d channels at %d of %d)", k, XC, off, YC);
@@ -1226,10 +1220,18 @@ static int run_copy(struct ogx *m, int i, const struct nna_be *be, int check)
 
 		if (o->kh != 5 || o->kw != 5 || o->stride != 1 || o->pad != 2 || x->bytes != y->bytes)
 			BAD("maxpool %ux%u s%u p%u (only 5x5/1 pad 2)", o->kh, o->kw, o->stride, o->pad);
-		if (getenv("OGX_DBG1"))
-			fprintf(stderr, "ogx: dbg1 maxpool5: %dx%d C %d\n", dimh(x), dimw(x), dimc(x));
-		if (g_mxu2 && !mx2_maxpool5(x->data, dimh(x), dimw(x), dimc(x), y->data))
-			return 0;
+		if (g_mxu2) {	/* the column pass goes through the model's conv scratch (no conv runs during a pool) */
+			size_t need = x->bytes;
+
+			if (need > m->mx_bytes) {
+				void *p = realloc(m->mx_scratch, need);
+
+				if (p)
+					m->mx_scratch = p, m->mx_bytes = need;
+			}
+			if (need <= m->mx_bytes && !mx2_maxpool5(x->data, dimh(x), dimw(x), dimc(x), m->mx_scratch, y->data))
+				return 0;
+		}
 		nna_maxpool5(x->data, dimh(x), dimw(x), dimc(x), y->data);
 	} else if (o->type == T_RESIZE) {	/* nearest x2 (asymmetric, floor) */
 		const struct otensor *x = &m->t[o->in[0]];
@@ -1249,15 +1251,8 @@ static int run_copy(struct ogx *m, int i, const struct nna_be *be, int check)
 
 		int acc[1024];
 
-		if (g_mxu2) {
-			int r = mx2_avgpool(x->data, H, W, C, k, (int)o->kw, s, y->data);
-
-			if (getenv("OGX_DBG1"))
-				fprintf(stderr, "ogx: dbg1 avgpool %dx%d C %d k %dx%d s %d: mxu2 %d\n", H, W, C, k,
-					(int)o->kw, s, r);
-			if (!r)
-				return 0;
-		}
+		if (g_mxu2 && !mx2_avgpool(x->data, H, W, C, k, (int)o->kw, s, y->data))
+			return 0;
 		if (C > 1024)
 			BAD("avgpool with %d channels (max 1024)", C);
 		for (int oy = 0; oy < OH; oy++)

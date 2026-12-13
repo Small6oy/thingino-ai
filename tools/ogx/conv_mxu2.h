@@ -100,7 +100,9 @@ int mx2_qsum_safe(const int8_t *w, int taps, int oc, int ic, const int32_t *B, c
 /* average pool, no padding: y = (sum + n / 2) >> log2(n) for a power-of-two n = kh * kw <= 16, 16 | C, x and y 16-byte aligned.
  * Returns 0 when done, -1 when the shapes do not qualify (the caller runs its scalar loop). Byte-equal to that loop (mx2test). */
 int mx2_avgpool(const uint8_t *x, int H, int W, int C, int kh, int kw, int stride, uint8_t *y);
-int mx2_maxpool5(const uint8_t *x, int H, int W, int C, uint8_t *y);
+/* 5x5 stride 1 pad 2 max pool, byte-equal to nna_maxpool5; tmp = H * W * C scratch bytes (caller-owned, reused across calls).
+ * Returns 0 when done, -1 when the shapes do not qualify (16 | C, x and y 16-byte aligned) or without MXU2. */
+int mx2_maxpool5(const uint8_t *x, int H, int W, int C, uint8_t *tmp, uint8_t *y);
 void mx2_copy_rows(uint8_t *dst, int dst_stride, const uint8_t *src, int src_stride, int row_bytes, long nrows);
 void mx2_head(const int32_t *S, int npx, int noc, const int32_t *B, const float *Fl, float *out);
 
