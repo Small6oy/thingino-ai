@@ -19,6 +19,8 @@ float ONNX + calibration images --tools/onnx2ogx/convert.py--> model.ogx --tools
 | Model package (manifest, licence, golden vectors) | `tools/onnx2ogx/mkpackage.py` | [ogx-package.md](ogx-package.md) |
 | Measurements and limits | | [ogx-results.md](ogx-results.md) |
 
+Training an OGX model (which `--arch` for which chip, which command): [training-guide.md](training-guide.md).
+
 ## What it supports
 Conv (1x1, 3x3, strided, depthwise, grouped, asymmetric pad) fused with SiLU, ReLU, ReLU6 / clamp chains, Sigmoid or no activation;
 BatchNorm folded into its Conv; Add, Concat, Slice, MaxPool, AveragePool, nearest x2 Resize (and the all-ones ConvTranspose that means the same);

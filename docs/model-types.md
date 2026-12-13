@@ -1,5 +1,8 @@
 # Model types
 
+> Choosing what to train for a chip? Start at [training-guide.md](training-guide.md). This page compares the building blocks.
+> Not in the columns below: `yolov9n` (`--arch yolov9n`, `train/qat/yolov9.py`), a native-ReLU GELAN net with DFL heads for the T31 and T41 via OGX; see [pretrained.md](pretrained.md).
+
 The detector graphs we train (`train/build_model.py --arch ...`), how they differ, and what runs them.
 All are single-pass detectors: a backbone that shrinks the image, a short neck that mixes scales, and
 heads that predict boxes on a grid. They differ in their building blocks and in how many scales they

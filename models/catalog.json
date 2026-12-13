@@ -593,6 +593,67 @@
      }
     }
    ]
+  },
+  {
+   "id": "ogx/detect-yolov9n-person-pet-vehicle-384x224/v1",
+   "name": "Person / pet / vehicle detector, open YOLOv9-N distilled from YOLOv9-M (MIT, EMA, native ReLU, QAT; OGX int8, T31 + T41; ~93 ms on T31, ~41 ms end-to-end on T41)",
+   "task": "detect",
+   "classes": [
+    "person",
+    "pet",
+    "vehicle"
+   ],
+   "status": "candidate",
+   "soc": [
+    "T31",
+    "T41"
+   ],
+   "runtime": "ogx",
+   "input": "384x224",
+   "file": "ogx/detect-yolov9n-person-pet-vehicle-384x224/v1/model.ogx",
+   "bytes": 816960,
+   "md5": "ec3dc29c99649a0c39d690197a53dfca",
+   "ap50": {
+    "float_3k_val": {
+     "person": 0.58,
+     "pet": 0.796,
+     "vehicle": 0.521,
+     "mean": 0.632
+    },
+    "float_600val": {
+     "person": 0.611,
+     "pet": 0.843,
+     "vehicle": 0.577,
+     "mean": 0.677
+    },
+    "ogx_int8_600val": {
+     "person": 0.616,
+     "pet": 0.824,
+     "vehicle": 0.568,
+     "mean": 0.669
+    },
+    "float_full_val": {
+     "person": 0.572,
+     "pet": 0.823,
+     "vehicle": 0.508,
+     "mean": 0.634
+    },
+    "ogx_int8_full_val": {
+     "person": 0.568,
+     "pet": 0.798,
+     "vehicle": 0.501,
+     "mean": 0.622
+    },
+    "cosine_full_val": {
+     "box8": 0.989,
+     "cls8": 0.9988,
+     "box16": 0.9911,
+     "cls16": 0.9978,
+     "box32": 0.9948,
+     "cls32": 0.9976
+    }
+   },
+   "alternates": []
   }
  ]
 }
