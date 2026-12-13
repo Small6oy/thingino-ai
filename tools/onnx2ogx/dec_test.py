@@ -65,12 +65,50 @@ with tempfile.TemporaryDirectory() as w:
         worst_box = max(worst_box, float(np.abs(full[:4] - ref[:4]).max()))
         worst_cls = max(worst_cls, float(np.abs(full[4:] - ref[4:]).max()))
         cd = np.array(open(f'{w}/dets.txt').read().split(), float).reshape(-1, 6)
-        pb, ps, pc = evalsim.decode(ref[None], 0.6, 0.4)
+        pb, ps, pc = evalsim.decode(ref[None], 0.6, 0.4, per_class=True)
         ndet += len(ps)
         if len(cd) != len(ps) or (len(ps) and (np.abs(cd[:, :4] - pb).max() > 1e-3 or np.abs(cd[:, 4] - ps).max() > 1e-5
                                                 or (cd[:, 5].astype(int) != pc).any())):
             nmismatch += 1
             print(f'  image {k}: C {len(cd)} dets vs Python {len(ps)}')
+# NMS is per class, which real images rarely exercise: two neighbouring stride-8 anchors with (almost) the same box must
+# both survive when their classes differ, and the weaker one must go when they share a class
+with tempfile.TemporaryDirectory() as w:
+    for cls2, want in ((1, 2), (0, 1)):
+        files = []
+        for s in strides:
+            g = SIZE // s
+            box = np.zeros((g, g, 64), '<f4')
+            box[..., 10::16] = 30                              # every side 10 cells
+            cls = np.full((g, g, NC), -20, '<f4')
+            if s == 8:
+                cls[5, 5, 0], cls[5, 6, cls2] = 3, 2
+            for name, a in (('box', box), ('cls', cls)):
+                files.append(f'{w}/{name}{s}.bin')
+                a.tofile(files[-1])
+        r = subprocess.run([exe, '-m', 'dfl', str(SIZE), str(NC), '0.6', '0.4', f'{w}/full.bin', f'{w}/dets.txt'] + files, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        got = len(open(f'{w}/dets.txt').read().split()) // 6
+        assert got == want, f'per-class NMS: {got} detections, want {want}'
+# at most 100 per class: 120 empty boxes (IoU 0) of one class and one weaker box of another
+with tempfile.TemporaryDirectory() as w:
+    files = []
+    for s in strides:
+        g = SIZE // s
+        box = np.zeros((g, g, 64), '<f4')
+        box[..., 0::16] = 30                                   # every side 0 cells
+        cls = np.full((g, g, NC), -20, '<f4')
+        if s == 8:
+            cls.reshape(-1, NC)[:120, 0] = 3
+            cls.reshape(-1, NC)[120, 1] = 2
+        for name, a in (('box', box), ('cls', cls)):
+            files.append(f'{w}/{name}{s}.bin')
+            a.tofile(files[-1])
+    r = subprocess.run([exe, '-m', 'dfl', str(SIZE), str(NC), '0.6', '0.4', f'{w}/full.bin', f'{w}/dets.txt'] + files, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    got = len(open(f'{w}/dets.txt').read().split()) // 6
+    assert got == 101, f'per-class cap: {got} detections, want 101'
+print('per-class NMS: overlapping boxes of two classes both kept, of one class suppressed')
 print(f'{len(imgs)} images: full decode worst |C - ORT|: boxes {worst_box:.2e} px, scores {worst_cls:.2e}; '
       f'NMS detections C vs Python: {ndet} dets, {nmismatch} images differ')
 assert worst_box <= 5e-4 and worst_cls <= 1e-6 and nmismatch == 0

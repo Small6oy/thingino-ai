@@ -9,6 +9,7 @@
 #include "ogxdec.h"
 
 #define REG 16
+#define PER_CLASS 100	/* kept per class, as the anchor decoder and the trainer eval */
 
 /* l, t, r, b: sum_b b * softmax over the 16 bins of each side */
 static void dfl(const float *logit, float d[4])
@@ -144,11 +145,14 @@ int ogx_decode_nms(const float *const box[], const float *const cls[], const int
 			}
 	qsort(cs, (size_t)nc_, sizeof(*cs), cmp);
 	for (long i = 0; i < nc_ && nd < max; i++) {
-		int keep = 1;
+		int keep = 1, same = 0;
 
 		for (int j = 0; j < nd && keep; j++)
-			keep = iou_of(&cs[i].d, &dets[j]) <= iou;
-		if (keep)
+			if (dets[j].cls == cs[i].d.cls) {
+				same++;
+				keep = iou_of(&cs[i].d, &dets[j]) <= iou;
+			}
+		if (keep && same < PER_CLASS)
 			dets[nd++] = cs[i].d;
 	}
 	free(cs);
