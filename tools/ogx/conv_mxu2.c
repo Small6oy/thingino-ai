@@ -1501,7 +1501,8 @@ int mx2_qsum_prepare(struct mx2qs *qs, const int8_t *w, int taps, int oc, int ic
 				split = 0;
 		}
 		fprintf(stderr, "mxu2: 3x3 qsum oc %3d ic %3d x [%d, %d]: span %6lld %s; split S+ %6lld S- %6lld %s\n",
-			oc, ic, x_lo, x_hi, worst, fit16 ? "fits" : "over", worst_p, worst_n,
+			oc, ic, x_lo, x_hi, (long long)worst, fit16 ? "fits" : "over", (long long)worst_p,
+			(long long)worst_n,
 			split ? "split-fits" : "split-over");
 	}
 	return 0;
