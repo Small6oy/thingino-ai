@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "nn.h"
+#include "ogxdec.h"
 #include "ogxdec5.h"
 #include "../ojzdl/ojzdl.h"
 
@@ -51,10 +52,19 @@ static void memkb(long *rss, long *hwm)
 
 static int cmpd(const void *a, const void *b) { return (*(const double *)a > *(const double *)b) - (*(const double *)a < *(const double *)b); }
 
+/* 64-byte aligned (the NNA/MXU3 word lanes): NULL on out of memory */
+static void *alloc64(size_t n)
+{
+	void *p;
+
+	return posix_memalign(&p, 64, n) ? NULL : p;
+}
+
 int main(int argc, char **argv)
 {
 	const char *eng = "cpu";
-	int ai = 1, nfr = 60, unl = 0;
+	int ai = 1, nfr = 60, unl = 0, dfl = 0;
+	float conf = 0.2f;
 	double fps = 0, every = 0;
 
 	for (; ai < argc && argv[ai][0] == '-'; ai++)
@@ -68,10 +78,24 @@ int main(int argc, char **argv)
 			every = atof(argv[++ai]);
 		else if (!strcmp(argv[ai], "-u"))
 			unl = 1;
+		else if (!strcmp(argv[ai], "-d") && ai + 1 < argc) {
+			const char *m = argv[++ai];
+
+			if (strcmp(m, "dfl") && strcmp(m, "anchor"))
+				return fprintf(stderr, "pipeline: -d wants anchor or dfl\n"), 2;
+			dfl = m[0] == 'd';
+		}
+		else if (!strcmp(argv[ai], "--conf") && ai + 1 < argc)
+			conf = (float)atof(argv[++ai]);
 		else
 			break;
-	if (argc - ai != 5 || nfr < 2 || nn_engine_open(eng))
-		return fprintf(stderr, "usage: pipeline [-e engine] [-n frames] [-r fps] [-p secs] [-u] model.ogx frames.nv12 a8 a16 a32\n"), 2;
+	if (nfr < 2 || nn_engine_open(eng))
+		return fprintf(stderr, "usage: pipeline [-e engine] [-n frames] [-r fps] [-p secs] [-u] [-d anchor|dfl] [--conf float] model.ogx frames.nv12 [a8 a16 a32]\n"), 2;
+	if (dfl) {
+		if (argc - ai != 2)
+			return fprintf(stderr, "usage: pipeline [-e engine] [-n frames] [-r fps] [-p secs] [-u] [-d dfl] [--conf float] model.ogx frames.nv12\n"), 2;
+	} else if (argc - ai != 5)
+		return fprintf(stderr, "usage: pipeline [-e engine] [-n frames] [-r fps] [-p secs] [-u] [-d anchor] [--conf float] model.ogx frames.nv12 a8 a16 a32\n"), 2;
 	struct nn *h = nn_load(argv[ai]);
 	struct nn_tensor in, out[8];
 	float anc[3][6];
@@ -82,11 +106,18 @@ int main(int argc, char **argv)
 		return fprintf(stderr, "cannot load model or frames\n"), 1;
 	int no = nn_outputs(h, out, 8), W = in.dims[in.rank - 2], H = in.dims[in.rank - 3];
 
-	if (no != 3)
-		return fprintf(stderr, "need 3 head outputs\n"), 1;
-	for (int l = 0; l < 3; l++)
-		if (sscanf(argv[ai + 2 + l], "%f,%f,%f,%f,%f,%f", &anc[l][0], &anc[l][1], &anc[l][2], &anc[l][3], &anc[l][4], &anc[l][5]) != 6)
-			return 2;
+	if (no != 3 && no != 6)
+		return fprintf(stderr, "need 3 anchor heads (anchor mode) or 6 DFL head outputs (dfl mode)\n"), 1;
+	if (!dfl) {
+		if (no != 3)
+			return fprintf(stderr, "anchor mode: need 3 head outputs\n"), 1;
+		for (int l = 0; l < 3; l++)
+			if (sscanf(argv[ai + 2 + l], "%f,%f,%f,%f,%f,%f", &anc[l][0], &anc[l][1], &anc[l][2], &anc[l][3], &anc[l][4], &anc[l][5]) != 6)
+				return 2;
+	} else {
+		if (no != 6)
+			return fprintf(stderr, "dfl mode: need 6 outputs (box8 cls8 box16 cls16 box32 cls32)\n"), 1;
+	}
 	fseek(ff, 0, SEEK_END);
 	int K = (int)(ftell(ff) / (long)(fsz - 2));
 
@@ -99,28 +130,67 @@ int main(int argc, char **argv)
 	fclose(ff);
 	if (unl)
 		unlink(argv[ai]), unlink(argv[ai + 1]);
-	/* heads by grid size, large to small = strides 8, 16, 32 */
-	int ord[3] = { 0, 1, 2 };
+	float *heads[3] = { NULL, NULL, NULL }, *cls0[3] = { NULL, NULL, NULL };
+	void *outs[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+	int hw[3][2] = { { 0, 0 }, { 0, 0 }, { 0, 0 } }, stride[3] = { 8, 16, 32 }, nc = 0;
 
-	for (int i = 0; i < 3; i++)
-		for (int j = i + 1; j < 3; j++)
-			if (out[ord[j]].dims[out[ord[j]].rank - 3] > out[ord[i]].dims[out[ord[i]].rank - 3])
-				ord[i] ^= ord[j], ord[j] ^= ord[i], ord[i] ^= ord[j];
-	float *heads[3];
-	void *outs[3];
-	int hw[3][2];
+	if (!dfl) {
+		/* heads by grid size, large to small = strides 8, 16, 32 */
+		int ord[3] = { 0, 1, 2 };
 
-	for (int i = 0; i < 3; i++) {
-		const struct nn_tensor *t = &out[ord[i]];
+		for (int i = 0; i < 3; i++)
+			for (int j = i + 1; j < 3; j++)
+				if (out[ord[j]].dims[out[ord[j]].rank - 3] > out[ord[i]].dims[out[ord[i]].rank - 3])
+					ord[i] ^= ord[j], ord[j] ^= ord[i], ord[i] ^= ord[j];
 
-		outs[ord[i]] = heads[i] = malloc(t->bytes);
-		hw[i][0] = t->dims[t->rank - 3], hw[i][1] = t->dims[t->rank - 2];
+		for (int i = 0; i < 3; i++) {
+			const struct nn_tensor *t = &out[ord[i]];
+
+			if (!(outs[ord[i]] = heads[i] = alloc64(t->bytes)))
+				return fprintf(stderr, "out of memory\n"), 1;
+			hw[i][0] = t->dims[t->rank - 3], hw[i][1] = t->dims[t->rank - 2];
+		}
+		int C8 = out[ord[0]].dims[out[ord[0]].rank - 1];
+
+		nc = C8 / 3 - 5;
+		if (C8 % 3 || nc < 1)
+			return fprintf(stderr, "stride-8 head has %d channels: not 3 x (5 + classes)\n", C8), 1;
+	} else {
+		/* box8 cls8 box16 cls16 box32 cls32: group outputs by name prefix, stride from the name */
+		for (int i = 0; i < no; i++) {
+			if (strncmp(out[i].name, "box", 3) == 0 || strncmp(out[i].name, "cls", 3) == 0) {
+				int s = atoi(out[i].name + 3);
+
+				for (int l = 0; l < 3; l++)
+					if (stride[l] == s) {
+						if (strncmp(out[i].name, "box", 3) == 0) {
+							if (!(heads[l] = alloc64(out[i].bytes)))
+								return fprintf(stderr, "out of memory\n"), 1;
+							outs[i] = heads[l];
+						} else {
+							if (!(cls0[l] = alloc64(out[i].bytes)))
+								return fprintf(stderr, "out of memory\n"), 1;
+							outs[i] = cls0[l];
+							nc = out[i].dims[out[i].rank - 1];
+						}
+						hw[l][0] = out[i].dims[out[i].rank - 3];
+						hw[l][1] = out[i].dims[out[i].rank - 2];
+						break;
+					}
+			}
+		}
+		for (int l = 0; l < 3; l++)
+			if (!heads[l] || !cls0[l])
+				return fprintf(stderr, "dfl mode: outputs box%d cls%d cls%d missing\n", stride[0], stride[1], stride[2]), 1;
+		for (int l = 0; l < 3; l++)
+			if (W / hw[l][1] != stride[l] || H / hw[l][0] != stride[l])
+				return fprintf(stderr, "dfl mode: stride-%d level grid %dx%d does not divide %dx%d\n", stride[l], hw[l][0], hw[l][1], H, W), 1;
 	}
-	int C8 = out[ord[0]].dims[out[ord[0]].rank - 1], nc = C8 / 3 - 5;
 
-	if (C8 % 3 || nc < 1)
-		return fprintf(stderr, "stride-8 head has %d channels: not 3 x (5 + classes)\n", C8), 1;
-	uint8_t *rgb = malloc(in.bytes);
+	uint8_t *rgb = alloc64(in.bytes);
+
+	if (!rgb)
+		return fprintf(stderr, "out of memory\n"), 1;
 	ojzdl_resize *rs = ojzdl_resize_create(SW, SH, W, H);
 	static struct ogx_det dets[1000];
 	double *t[NSTAGE], first = 0, start = now_ms(), last_rep = start;
@@ -138,7 +208,14 @@ int main(int argc, char **argv)
 		if (nn_run(h, inp, outs))
 			return fprintf(stderr, "nn_run failed\n"), 1;
 		t2 = now_ms();
-		nd = ogx_decode5_nms((const float *const *)heads, hw, (const float (*)[6])anc, 3, nc, W, H, 0.2f, 0.45f, 100, dets, 1000);
+		if (!dfl)
+			nd = ogx_decode5_nms((const float *const *)heads, hw, (const float (*)[6])anc, 3, nc, W, H, 0.2f, 0.45f, 100, dets, 1000);
+		else {
+			const float *const *box = (const float *const *)heads;
+			const float *const *cls = (const float *const *)cls0;
+
+			nd = ogx_decode_nms(box, cls, hw, stride, 3, nc, conf, 0.45f, dets, 300);
+		}
 		t3 = now_ms();
 		if (f == 0)
 			first = t3 - t0;
@@ -174,12 +251,14 @@ int main(int argc, char **argv)
 	}
 	int n = nfr - 1;
 	static const char *nm[NSTAGE] = { "preprocess (NV12 -> RGB, resize)", "nn_run", "decode + NMS", "total" };
+	if (dfl)
+		printf("dfl mode: 3 levels stride 8/16/32, %d classes (conf %.2f, iou 0.45)\n", nc, conf);
 
 	long rss, hwm;
 
 	memkb(&rss, &hwm);
-	printf("engine %s, %d frames, %d classes (frame 0, cold: %.1f ms; last frame %d detections at conf 0.2); rss %ld hwm %ld KB\n",
-	       eng, nfr, nc, first, nd, rss, hwm);
+	printf("engine %s, %d frames, %d classes (frame 0, cold: %.1f ms; last frame %d detections at conf %g); rss %ld hwm %ld KB\n",
+	       eng, nfr, nc, first, nd, dfl ? conf : 0.2, rss, hwm);
 	for (int s = 0; s < NSTAGE; s++) {
 		qsort(t[s], (size_t)n, sizeof(double), cmpd);
 		printf("  %-34s median %6.2f  p95 %6.2f  worst %6.2f ms\n", nm[s], t[s][n / 2], t[s][n * 95 / 100], t[s][n - 1]);

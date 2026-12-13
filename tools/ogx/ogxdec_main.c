@@ -1,6 +1,6 @@
 /*
  * ogxdec: test driver for both head decoders (one binary).
- *   ogxdec -m dfl    size nc thr iou out_full.bin out_dets.txt box0 cls0 box1 cls1 box2 cls2
+ *   ogxdec -m dfl    size|WxH nc thr iou out_full.bin out_dets.txt box0 cls0 box1 cls1 box2 cls2
  *       the YOLOv9 DFL heads (ogxdec.c): six float32 head files, HWC, strides 8/16/32; writes the full [4 + nc][N] decode and the NMS detections
  *   ogxdec -m anchor W H nc conf iou out_dets.txt anchors8 anchors16 anchors32 h0 h1 h2
  *       the anchor heads of yoloxn (ogxdec5.c): anchors "w,h,w,h,w,h"; h*: float32 head files, HWC, strides 8/16/32
@@ -29,7 +29,7 @@ static float *slurp(const char *p, long want)
 
 static int main_dfl(int argc, char **argv)
 {
-	int size, nc, stride[3] = { 8, 16, 32 }, hw[3][2];
+	int size, W = 0, H = 0, nc, stride[3] = { 8, 16, 32 }, hw[3][2];
 	float thr, iou, *box[3], *cls[3], *full;
 	struct ogx_det dets[300];
 	long N = 0;
@@ -41,8 +41,12 @@ static int main_dfl(int argc, char **argv)
 		return 2;
 	}
 	size = atoi(argv[1]), nc = atoi(argv[2]), thr = (float)atof(argv[3]), iou = (float)atof(argv[4]);
+	if (strchr(argv[1], 'x'))
+		sscanf(argv[1], "%dx%d", &W, &H);	/* non-square input: WxH */
+	else
+		W = H = size;
 	for (int l = 0; l < 3; l++) {
-		hw[l][0] = hw[l][1] = size / stride[l];
+		hw[l][1] = W / stride[l], hw[l][0] = H / stride[l];
 		N += (long)hw[l][0] * hw[l][1];
 		box[l] = slurp(argv[7 + 2 * l], 4L * hw[l][0] * hw[l][1] * 64);
 		cls[l] = slurp(argv[8 + 2 * l], 4L * hw[l][0] * hw[l][1] * nc);

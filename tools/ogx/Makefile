@@ -64,7 +64,7 @@ nntest.mips: nntest.c ogx.c conv_mxu2.c nn.c nn.h $(ONNA)/nnaeng.c $(ONNA)/nnacp
 	$(MIPSCC) $(INC) $(CFLAGS) $(WARN) $(FP) -march=mips32r2 -DONNA_MXU3 -static -o $@ nntest.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c $(ONNA)/be_mxu3.c -pthread -lm
 
 # pipeline: preprocess (ojzdl_resize_nv12) + nn_run + decode in one process, timed per stage (host or MIPS)
-PLSRC = pipeline.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c ogxdec5.c $(OJZDL)/ojzdl_resize.c
+PLSRC = pipeline.c ogx.c conv_mxu2.c nn.c $(ONNA)/nnaeng.c $(ONNA)/nnacpu.c ogxdec5.c ogxdec.c $(OJZDL)/ojzdl_resize.c
 pipeline: $(PLSRC) nn.h ogx.h ogxdec5.h
 	$(CC) $(INC) $(CFLAGS) $(WARN) $(FP) -o $@ $(PLSRC) -pthread -lm
 
