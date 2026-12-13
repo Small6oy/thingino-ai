@@ -39,8 +39,10 @@ Options:
                       3 heads, strides 8/16/32; qat/yoloxn.py), yoloxt (YOLOX-Tiny: width 0.375, dense
                       3x3, T41-oriented; qat/yoloxn.py), mnv4n (MobileNetV4-conv-small-0.5
                       backbone + YOLOX-Nano neck/heads; qat/mnv4.py; heavy on the T31's slow conv path),
-                      or yolov9t (MIT WongKinYiu / MultimediaTechLab v9-t: float -> ONNX -> OGX;
-                      qat/yolov9.py, tools/onnx2ogx/convert.py)
+                      yolov9t (MIT WongKinYiu / MultimediaTechLab v9-t, SiLU: float -> ONNX -> OGX;
+                      qat/yolov9.py, tools/onnx2ogx/convert.py), or yolov9n (native-ReLU GELAN net
+                      for the T31, from scratch, use --distill yolov9_m; OGX --target t31).
+                      Which one fits which chip: docs/training-guide.md
     --init I          persondet / yolon: persondet (default: fine-tune Ingenic's weights; models stay
                       private) or, persondet only, scratch (random start, float pre-training then QAT).
                       yoloxn / yoloxt: yolox (default: Megvii's Apache-2.0 COCO weights, float fine-tune
@@ -61,13 +63,24 @@ Options:
                                  heads: first trained in float on our classes (teacher stage), then it
                                  teaches both the float stage and QAT. qat/teacher.py. GPU memory: see
                                  docs/distillation.md (16 GB: yolox_s; 32 GB+ or unified memory: yolox_m / l)
-                      yolov9_s | yolov9_m | yolov9_c  (yolov9t only)
+                      yolov9_s | yolov9_m | yolov9_c  (yolov9t, or yoloxn / yoloxt / mnv4n via an anchor-head adapter)
                                  a bigger MIT YOLOv9 (MultimediaTechLab/YOLO v1.0-alpha) fine-tuned in
                                  float on our classes first, then teaching yolov9t via DFL KL + class BCE
+    --teacher-ckpt P  yolov9_* teacher (any student): load this fine-tuned teacher_best.pt instead of
+                      training the teacher (phase 0)
     --kd W            weight of the distillation loss (default 1.0)
     --no-ema          disable ModelEMA during yolov9t float training (enabled by default)
     --teacher-epochs N  teacher stage epochs (default 30)
     --teacher-bs N --teacher-lr X  teacher stage batch size / learning rate (default: --bs / 1e-3)
+    --qat            fake-quant QAT stage for OGX-only archs (yolov9n): after the float stage, fold
+                     BN, calibrate T31 6-bit activation scales on the training split and fine-tune
+                     with straight-through fake-quant (qat/qsum.py). The ONNX/OGX export then comes
+                     from the QAT best checkpoint. Options: --qat-epochs N (default 30),
+                     --qat-lr X (default 5e-4), --qat-bs N (default --bs),
+                     --qat-calib-batches N (default 16)
+     --qat-from P     start the QAT stage from a float checkpoint (e.g. a previous round's
+                      checkpoint.pt): phase 1 is skipped, P is copied to the run's best.pt and QAT
+                      fine-tunes from it (the ONNX/OGX export folds it the same way)
     --float-lr X      float pre-training learning rate (default 2e-3 on CUDA/XPU, 1e-3 otherwise)
 
 Status: a live line in the terminal, plus WORK/runs/NAME/status.json (stage, epoch, speed,
@@ -898,14 +911,18 @@ def export_ogx_stage(a, net, onnx_path, data_root, out, dev, limit):
     base_cmd = [sys.executable, conv_py, onnx_path, ogx_out + '.tmp',
                 '--cal', cal_dir, '--eval', eval_dir, '--scales', scales_path,
                 '--kmax', '5', '--zp', 'fit', '--act', ogx_act, '--check', '3']
+    if getattr(net, 'act', 'silu') == 'relu':      # ReLU net: the T31 6-bit / QSUM path (docs/ogx-results.md)
+        base_cmd += ['--target', 't31']
     env = dict(os.environ)
     if arg(a, '--calib', None):
         env['OGX_NOGRAY'] = '1'
     print('  converting ONNX -> OGX (%d calibration frames from %s, act=%s)' % (len(frames), src, ogx_act))
     strict_ok = True
     r = subprocess.run(base_cmd + ['--strict'], env=env, capture_output=True, text=True)
-    if r.returncode and ogx_act == 'pwl' and 'per-layer assertions failed' in (r.stderr or ''):
-        print('  note: --act pwl exceeded convert.py --strict 1.05 LSB bound; retrying without --strict (try --ogx-act lut for exact SiLU LUTs)')
+    relu_t31 = getattr(net, 'act', 'silu') == 'relu'
+    if r.returncode and (ogx_act == 'pwl' or relu_t31) and 'per-layer assertions failed' in (r.stderr or ''):
+        print('  note: %s exceeded convert.py --strict 1.05 LSB bound; retrying without --strict%s'
+              % ('--target t31' if relu_t31 else '--act pwl', '' if relu_t31 else ' (try --ogx-act lut for exact SiLU LUTs)'))
         strict_ok = False
         r = subprocess.run(base_cmd, env=env, capture_output=True, text=True)
     if r.stdout:
@@ -955,15 +972,15 @@ def main(a):
     if '--classes' in a:                        # read by qat/train.py at import: set it before that
         os.environ['THINGINO_AI_CLASSES'] = arg(a, '--classes', None)
     if '--input' in a:
-        if arch not in ('yoloxn', 'yoloxt', 'mnv4n', 'yolov9t'):
-            raise SystemExit('--input needs --arch yoloxn, yoloxt, mnv4n or yolov9t (persondet and yolon are fixed 416x320 graphs)')
+        if arch not in ('yoloxn', 'yoloxt', 'mnv4n', 'yolov9t', 'yolov9n'):
+            raise SystemExit('--input needs --arch yoloxn, yoloxt, mnv4n, yolov9t or yolov9n (persondet and yolon are fixed 416x320 graphs)')
         os.environ['THINGINO_AI_INPUT'] = arg(a, '--input', None)
     from train import ARCHS, needs_float_stage, is_ogx_arch, CLASSES as selected
     CLASSES[:] = selected
     if arch not in ARCHS:
         raise SystemExit('--arch must be one of %s' % ', '.join(ARCHS))
-    if arch in ('yoloxn', 'yoloxt', 'mnv4n', 'yolov9t') and '--init' not in a:
-        init = {'yoloxn': 'yolox', 'yoloxt': 'yolox', 'mnv4n': 'mnv4', 'yolov9t': 'yolov9'}[arch]
+    if arch in ('yoloxn', 'yoloxt', 'mnv4n', 'yolov9t', 'yolov9n') and '--init' not in a:
+        init = {'yoloxn': 'yolox', 'yoloxt': 'yolox', 'mnv4n': 'mnv4', 'yolov9t': 'yolov9', 'yolov9n': 'scratch'}[arch]
     if init not in ARCHS[arch]:
         raise SystemExit('--arch %s takes --init %s' % (arch, ' or '.join(ARCHS[arch])))
     ogx_only = is_ogx_arch(arch)
@@ -984,9 +1001,13 @@ def main(a):
                 distill, arch, ', '.join(V9_TEACHERS)))
         if '--t41-from' in a:
             raise SystemExit('--t41-from is not used with --arch %s (float -> OGX only)' % arch)
-    else:
-        if distill in V9_TEACHERS:
-            raise SystemExit('--distill %s needs --arch yolov9t' % distill)
+    if '--qat' in a and not ogx_only:
+        raise SystemExit('--qat is only supported for OGX-only archs (yolov9n: float -> fake-quant QAT -> OGX)')
+    if '--qat-from' in a and ('--qat' not in a or not ogx_only):
+        raise SystemExit('--qat-from needs --qat and an OGX-only arch (yolov9n)')
+    if not ogx_only:
+        if distill in V9_TEACHERS and arch not in ('yoloxn', 'yoloxt', 'mnv4n'):
+            raise SystemExit('--distill %s needs --arch yolov9t, yoloxn, yoloxt or mnv4n' % distill)
         if t41_from(a) == 'float' and not needs_float_stage(arch, init):
             raise SystemExit('--t41-from float needs a float stage (--init yolox, mnv4 or scratch)')
         if distill == 'float' and not needs_float_stage(arch, init):
@@ -1076,29 +1097,76 @@ def main(a):
         from train import train_float_ogx, float_start_net, model_conf
         tnet = None
         if distill in V9_TEACHERS:
-            print('  phase 0: teacher %s, float fine-tune on our classes, %d epochs' % (distill, te))
             tnet = yolov9.build_teacher(distill, CLASSES, train_mod.H, train_mod.W)
-            train_float_ogx(data_root, run_dir, epochs=te, bs=arg(a, '--teacher-bs', bs),
-                            lr=arg(a, '--teacher-lr', 1e-3), limit=limit, workers=workers, dev=dev,
-                            progress=make_progress(status, te), arch=arch, init='yolov9',
-                            start_net=tnet, tag='teacher', use_ema=use_ema)
-            status.done()
-            tb_path = os.path.join(run_dir, 'teacher_best.pt')
-            tl_path = os.path.join(run_dir, 'teacher_last.pt')
-            tck = torch.load(tb_path if os.path.exists(tb_path) else tl_path, map_location='cpu', weights_only=True)
-            tnet.load_state_dict(tck['net'] if os.path.exists(tb_path) else tck.get('ema', tck['net']))
+            ck_arg = arg(a, '--teacher-ckpt', None)
+            if ck_arg:                          # a teacher already fine-tuned on our classes: skip phase 0
+                print('  phase 0: teacher %s loaded from %s (no teacher training)' % (distill, ck_arg))
+                tck = torch.load(ck_arg, map_location='cpu', weights_only=True)
+                tnet.load_state_dict(tck['net'] if 'best' in os.path.basename(ck_arg) else tck.get('ema', tck['net']))
+            else:
+                print('  phase 0: teacher %s, float fine-tune on our classes, %d epochs' % (distill, te))
+                train_float_ogx(data_root, run_dir, epochs=te, bs=arg(a, '--teacher-bs', bs),
+                                lr=arg(a, '--teacher-lr', 1e-3), limit=limit, workers=workers, dev=dev,
+                                progress=make_progress(status, te), arch=arch, init='yolov9',
+                                start_net=tnet, tag='teacher', use_ema=use_ema)
+                status.done()
+                tb_path = os.path.join(run_dir, 'teacher_best.pt')
+                tl_path = os.path.join(run_dir, 'teacher_last.pt')
+                tck = torch.load(tb_path if os.path.exists(tb_path) else tl_path, map_location='cpu', weights_only=True)
+                tnet.load_state_dict(tck['net'] if os.path.exists(tb_path) else tck.get('ema', tck['net']))
             tnet.source = distill
-        if tnet is not None:
-            print('  phase 1: student %s, %d epochs, distilled from %s (kd=%g)' % (arch, epochs, distill, kd_w))
-        history, best = train_float_ogx(data_root, run_dir, epochs=epochs, bs=bs, lr=lr, limit=limit,
-                                        workers=workers, dev=dev, progress=make_progress(status, epochs),
-                                        arch=arch, init=init, teacher=tnet, kd_w=kd_w, use_ema=use_ema)
+        qat = '--qat' in a
+        qat_from = os.path.abspath(arg(a, '--qat-from', None)) if qat else None
+        if qat_from:
+            if not os.path.exists(qat_from):
+                raise SystemExit('--qat-from: %s does not exist' % qat_from)
+            dst = os.path.join(run_dir, 'best.pt')
+            if not os.path.exists(dst):
+                shutil.copy(qat_from, dst)
+            fck = torch.load(dst, map_location='cpu', weights_only=True)
+            history, best = [], float(fck.get('mean', fck.get('best', -1.0)))
+            print('  phase 1: skipped (--qat-from %s, float mean AP50 %.3f); QAT fine-tunes from it'
+                  % (qat_from, best))
+        else:
+            if tnet is not None:
+                print('  phase 1: student %s, %d epochs, distilled from %s (kd=%g)' % (arch, epochs, distill, kd_w))
+            history, best = train_float_ogx(data_root, run_dir, epochs=epochs, bs=bs, lr=lr, limit=limit,
+                                            workers=workers, dev=dev, progress=make_progress(status, epochs),
+                                            arch=arch, init=init, teacher=tnet, kd_w=kd_w, use_ema=use_ema)
+
+        if qat:
+            from train import train_qat_ogx
+            qa_epochs = arg(a, '--qat-epochs', 1 if quick else 30)
+            qa_lr = arg(a, '--qat-lr', 5e-4)
+            qa_bs = arg(a, '--qat-bs', bs)
+            print('  phase 1b: fake-quant QAT, %d epochs, lr %g, bs %d (T31 6-bit semantics, qat/qsum.py)'
+                  % (qa_epochs, qa_lr, qa_bs))
+            qhist, qbest, _ = train_qat_ogx(data_root, run_dir, epochs=qa_epochs, bs=qa_bs, lr=qa_lr,
+                                            limit=limit, workers=workers, dev=dev,
+                                            progress=make_progress(status, qa_epochs),
+                                            teacher=tnet, kd_w=kd_w,
+                                            float_ck=os.path.join(run_dir, 'best.pt'),
+                                            arch=arch, init=init,
+                                            calib_batches=arg(a, '--qat-calib-batches', 16),
+                                            use_ema=use_ema)
+            status.done()
+            print('  QAT best mean AP50 %.3f (float stage: %.3f)' % (qbest, best))
 
         step(6, total, 'ONNX export: float ONNX from best checkpoint')
         status.update(force=True, stage='export_onnx')
-        ck = torch.load(os.path.join(run_dir, 'best.pt'), map_location='cpu', weights_only=True)
-        net = float_start_net(arch, 'scratch')
-        net.load_state_dict(ck['net'])
+        ck = torch.load(os.path.join(run_dir, 'qat_best.pt' if qat else 'best.pt'),
+                        map_location='cpu', weights_only=True)
+        if qat:
+            import qsum
+            net = float_start_net(arch, 'scratch')          # float form (BN on) to fold from
+            net.load_state_dict(torch.load(os.path.join(run_dir, 'best.pt'),
+                                           map_location='cpu', weights_only=True)['net'])
+            net, fq = qsum.make_qat_net(net, qmax=63)
+            net.load_state_dict(ck['net'])                   # QAT-trained weights + calibrated scales
+            qsum.disable_qat(net, fq)
+        else:
+            net = float_start_net(arch, 'scratch')
+            net.load_state_dict(ck['net'])
         net.eval()
         out = os.path.join(HERE, 'out', name)
         os.makedirs(out, exist_ok=True)
@@ -1117,7 +1185,8 @@ def main(a):
         with open(os.path.join(out, 'model.conf'), 'w') as f:
             f.write(model_conf(net))
         shutil.copy(os.path.join(run_dir, 'log.txt'), os.path.join(out, 'log.txt'))
-        shutil.copy(os.path.join(run_dir, 'best.pt'), os.path.join(out, 'checkpoint.pt'))
+        shutil.copy(os.path.join(run_dir, 'qat_best.pt' if qat else 'best.pt'),
+                    os.path.join(out, 'checkpoint.pt'))
 
         step(7, total, 'OGX export: int8 conversion via tools/onnx2ogx/convert.py')
         status.update(force=True, stage='export_ogx')
@@ -1132,25 +1201,30 @@ def main(a):
             settings=dict(epochs=epochs, bs=bs, lr=lr, workers=workers, limit=limit, init=init, arch=arch,
                           input='%dx%d' % (train_mod.W, train_mod.H), min_box=arg(a, '--min-box', 12),
                           distill=distill, kd=kd_w if distill != 'none' else 0,
-                          teacher_epochs=te if distill in V9_TEACHERS else 0, ema=use_ema,
-                          ogx_act=ogx_act, ogx_eval=ogx_eval),
+                          teacher_epochs=te if (distill in V9_TEACHERS and not arg(a, '--teacher-ckpt', None)) else 0, ema=use_ema,
+                          ogx_act=ogx_act, ogx_eval=ogx_eval,
+                          qat=qat, qat_epochs=arg(a, '--qat-epochs', 30) if qat else 0,
+                          qat_lr=arg(a, '--qat-lr', 5e-4) if qat else 0,
+                          qat_calib_batches=arg(a, '--qat-calib-batches', 16) if qat else 0),
             classes=CLASSES,
             dataset=counts, selftest=st,
-            best=dict(epoch=ck['epoch'], mean_ap50=round(best, 4),
+            best=dict(epoch=ck['epoch'], mean_ap50=round(qbest if qat else best, 4),
+                      float_mean_ap50=round(best, 4),
                       onnx_bytes=onnx_rep['onnx_bytes'],
                       onnx_md5=hashlib.md5(open(onnx_out, 'rb').read()).hexdigest(),
                       onnx_vs_torch_max_diff=d,
                       ogx_bytes=ogx_rep['ogx_bytes'], ogx_md5=ogx_rep['ogx_md5']),
-            ogx=ogx_rep, history=history)
+            ogx=ogx_rep, history=(qhist if qat else history))
         rep_path = os.path.join(out, 'report.json')
         with open(rep_path + '.tmp', 'w') as f:
             json.dump(clean(report), f, indent=1)
         os.replace(rep_path + '.tmp', rep_path)
         status.update(force=True, stage='done', out=out)
-        b = history[[h['epoch'] for h in history].index(ck['epoch'])]['ap']
+        hist = qhist if qat else history
+        b = hist[[h['epoch'] for h in hist].index(ck['epoch'])]['ap']
         print('\nDone in %s. Best epoch %d, AP50:' % (fmt_t(time.time() - t0), ck['epoch'] + 1))
-        print('  Float PyTorch      %s' % aps_str(b))
-        bs_ = history[[h['epoch'] for h in history].index(ck['epoch'])].get('ap_sized', {}).get('medium_large')
+        print('  %s PyTorch      %s' % ('QAT (fake-quant)' if qat else 'Float', aps_str(b)))
+        bs_ = hist[[h['epoch'] for h in hist].index(ck['epoch'])].get('ap_sized', {}).get('medium_large')
         if bs_:
             print('    objects >= 32 px %s   (what a camera alert usually cares about)' % aps_str(bs_))
         q = (ogx_rep.get('int8_eval') or {}).get('ap50', {}).get('ogx_int8')
@@ -1179,6 +1253,31 @@ def main(a):
     fe = arg(a, '--float-epochs', 1 if quick else (120 if init == 'scratch' else 80))
     te = arg(a, '--teacher-epochs', 1 if quick else 30)
     tnet = qteacher = None
+    if distill in V9_TEACHERS:                  # phase 0: a YOLOv9 teacher (DFL heads) for the anchor-head student
+        import torch, yolov9
+        import train as train_mod
+        from graphnet import STOCK_ANCHORS
+        from train import train_float_ogx
+        v9 = yolov9.build_teacher(distill, CLASSES, train_mod.H, train_mod.W)
+        ck_arg = arg(a, '--teacher-ckpt', None)
+        if ck_arg:                              # reuse a teacher already fine-tuned on our classes (skips phase 0)
+            print('  phase 0: teacher %s loaded from %s (no teacher training)' % (distill, ck_arg))
+            tck = torch.load(ck_arg, map_location='cpu', weights_only=True)
+            v9.load_state_dict(tck['net'] if 'best' in os.path.basename(ck_arg) else tck.get('ema', tck['net']))
+        else:
+            print('  phase 0: teacher %s, float fine-tune on our classes, %d epochs' % (distill, te))
+            train_float_ogx(data_root, run_dir, epochs=te, bs=arg(a, '--teacher-bs', bs),
+                            lr=arg(a, '--teacher-lr', 1e-3), limit=limit, workers=workers, dev=dev,
+                            progress=make_progress(status, te), arch='yolov9t', init='yolov9',
+                            start_net=v9, tag='teacher', use_ema=True)
+            status.done()
+            tb_path = os.path.join(run_dir, 'teacher_best.pt')
+            tl_path = os.path.join(run_dir, 'teacher_last.pt')
+            tck = torch.load(tb_path if os.path.exists(tb_path) else tl_path, map_location='cpu', weights_only=True)
+            v9.load_state_dict(tck['net'] if os.path.exists(tb_path) else tck.get('ema', tck['net']))
+        v9.source = distill
+        tnet = yolov9.AnchorTeacher(v9, STOCK_ANCHORS, len(CLASSES))
+        qteacher = tnet
     if distill in TEACHERS:                     # phase 0: the teacher learns our classes (float), then is frozen
         import teacher as teacher_mod
         from graphnet import STOCK_ANCHORS
@@ -1260,7 +1359,7 @@ def main(a):
                       input='%dx%d' % (train_mod.W, train_mod.H), min_box=arg(a, '--min-box', 12),
                       float_epochs=fe if needs_float_stage(arch, init) else 0,
                       distill=distill, kd=kd_w if distill != 'none' else 0, t41_from=t41_from(a),
-                      teacher_epochs=te if distill in TEACHERS else 0),
+                      teacher_epochs=te if (distill in TEACHERS or (distill in V9_TEACHERS and not arg(a, '--teacher-ckpt', None))) else 0),
         classes=CLASSES,
         dataset=counts, selftest=st,
         best=dict(epoch=ck['epoch'], mean_ap50=round(best, 4), model_md5=hashlib.md5(data).hexdigest(),

@@ -147,13 +147,16 @@ persondet's file to write the `.bin`: the graph is built from the network defini
 `--arch yolon` uses `qat/graphnet.py`, a trainable twin of any JZDL graph. It is bit-exact against
 the integer reference, and Ingenic's own libjzdl runs its exports bit-identically.
 
+Not sure which architecture fits your chip? See [docs/training-guide.md](../docs/training-guide.md).
+
 For **publishable open models** (no Ingenic weights), use `--arch yoloxn` (YOLOX-Nano, Apache-2.0),
 `--arch yoloxt` (YOLOX-Tiny, Apache-2.0), `--arch mnv4n` (MobileNetV4-small-0.5 + YOLOX-Nano neck/heads,
-Apache-2.0), or `--arch yolov9t` (YOLOv9-T, MIT, float ONNX -> `.ogx` via `tools/onnx2ogx/convert.py`
-instead of JZDL/magik QAT) — see [docs/pretrained.md](../docs/pretrained.md) and
+Apache-2.0), `--arch yolov9t` (YOLOv9-T, MIT, float ONNX -> `.ogx` via `tools/onnx2ogx/convert.py`
+instead of JZDL/magik QAT), or `--arch yolov9n` (small native-ReLU YOLOv9-style net for the T31; train it distilled with
+`DISTILL=yolov9_m`, then `--qat` for the QAT round) — see [docs/pretrained.md](../docs/pretrained.md) and
 `scripts/train-open-3class.sh`. For knowledge distillation from a larger YOLOX teacher
 (`--distill yolox_s|yolox_m|float`, anchor architectures) or YOLOv9 teacher
-(`--distill yolov9_s|yolov9_m|yolov9_c` for `yolov9t`), see [docs/distillation.md](../docs/distillation.md).
+(`--distill yolov9_s|yolov9_m|yolov9_c`, for `yolov9t`, `yolov9n` and the anchor architectures; `--teacher-ckpt` reuses an already fine-tuned teacher), see [docs/distillation.md](../docs/distillation.md).
 
 ## When it finishes
 
@@ -169,13 +172,13 @@ It prints the folder with the results, `out/full/`:
 | `checkpoint.pt` | the trained PyTorch weights (best epoch). Both exports are made from it, so with it we can re-export later (e.g. the T41 model if your machine couldn't convert) |
 | `t41/` | converter input (`magik_t41.cfg`, `calib/`), `convert.log`, and `model_t41_quant.mgk` (the int8 model for Ingenic's PC executor) |
 
-When running `--arch yolov9t`, `out/full/` produces `model.onnx` (float export),
+When running `--arch yolov9t` or `yolov9n`, `out/full/` produces `model.onnx` (float export),
 `model.ogx` (quantized OGX model via `tools/onnx2ogx/convert.py`), `model.conf`
 (`decode = dfl`), `report.json`, `log.txt`, `checkpoint.pt`, and `ogx/`
 (calibration/eval frames in `calib/` and `eval/`, plus `scales.json`).
 
 Send `model_t31.bin`, `model_t41.onnx`, `model_t41.bin` (if present), `report.json`, `log.txt` and
-`checkpoint.pt` back to the person who asked you to run this (about 9 MB). For `--arch yolov9t`
+`checkpoint.pt` back to the person who asked you to run this (about 9 MB). For `--arch yolov9t` / `yolov9n`
 send `model.onnx`, `model.ogx`, `model.conf`, `report.json`, `log.txt` and `checkpoint.pt` instead
 (the run prints this list at the end).
 **Don't publish the models or the checkpoint** (no commit, release or upload): they are derived from Ingenic's
@@ -206,7 +209,9 @@ persondet weights.
 | `qat/train.py` | data loading, YOLO loss, AP50 evaluation, the training loop |
 | `qat/export.py` | T31 export: trained model → JZDL `.bin` |
 | `qat/export_t41.py` | T41 export: trained model → float ONNX for Ingenic's converter |
-| `qat/yolov9.py` | YOLOv9-T (`--arch yolov9t`): float model, DFL/TAL loss, and OGX-ready ONNX export |
+| `qat/yolov9.py` | YOLOv9-T and YOLOv9-N (`--arch yolov9t` / `yolov9n`): float model, DFL/TAL loss, the YOLOv9 teacher, and OGX-ready ONNX export |
+| `qat/qsum.py` | T31 6-bit QSUM fake quantisation (mirrors `convert.py --target t31`) for the QAT round of the ReLU `yolov9n` |
+| `eval_full.py` | AP50 over the whole val split for a finished `yolov9n` run: float and OGX int8 (writes `full_val_eval.json`) |
 | `t41/Dockerfile` | the converter image (downloads Ingenic's converter and PC executor from the public magik-toolkit mirror, md5-pinned) |
 | `t41/mgkrun.cc` | batch runner on Ingenic's PC executor: int8 simulation of the converted model |
 | `qat/init_persondet.py` | starting weights from persondet, with the heads widened from 1 class to the manifest's classes |

@@ -68,6 +68,14 @@ def fold_conv_bn(conv, bn, double=False):
 
 
 # ------------------------------------------------------------------ building blocks
+T31_VARIANT = 'n_d'      # the arch 'yolov9n' (build_model.py --arch yolov9n): ReLU, T31 6-bit path
+_ACT = ['silu']          # activation of the blocks built next: set by YOLOv9.__init__ from the variant's config
+
+
+def _new_act():
+    return nn.ReLU(inplace=True) if _ACT[0] == 'relu' else nn.SiLU(inplace=True)
+
+
 class Conv(nn.Module):
     """Conv2d (no bias) + BatchNorm2d + SiLU (or Identity when activation=False)."""
 
@@ -77,7 +85,7 @@ class Conv(nn.Module):
             padding = (kernel_size - 1) // 2 if isinstance(kernel_size, int) else tuple((k - 1) // 2 for k in kernel_size)
         self.conv = nn.Conv2d(in_channels, out_channels, kernel_size, stride=stride, padding=padding, groups=groups, bias=False)
         self.bn = nn.BatchNorm2d(out_channels, eps=BN_EPS, momentum=BN_MOM)
-        self.act = nn.SiLU(inplace=True) if activation else nn.Identity()
+        self.act = _new_act() if activation else nn.Identity()
         self.has_act = bool(activation)
 
     def forward(self, x):
@@ -92,7 +100,7 @@ class RepConv(nn.Module):
 
     def __init__(self, in_channels, out_channels, kernel_size=3):
         super().__init__()
-        self.act = nn.SiLU(inplace=True)
+        self.act = _new_act()
         self.conv1 = Conv(in_channels, out_channels, kernel_size, padding=1, activation=False)
         self.conv2 = Conv(in_channels, out_channels, 1, padding=0, activation=False)
 
@@ -124,9 +132,11 @@ class Bottleneck(nn.Module):
 class RepNCSP(nn.Module):
     """CSP block with RepConv bottlenecks."""
 
-    def __init__(self, in_channels, out_channels, repeat_num=3, csp_expand=0.5):
+    def __init__(self, in_channels, out_channels, repeat_num=3, csp_expand=0.5, align16=False):
         super().__init__()
         neck_channels = int(out_channels * csp_expand)
+        if align16:                      # the T31 engine pads channels to 16 lanes: 8-wide convs cost as much as 16-wide
+            neck_channels = max(16, (neck_channels + 15) // 16 * 16)
         self.conv1 = Conv(in_channels, neck_channels, 1, padding=0)
         self.conv2 = Conv(in_channels, neck_channels, 1, padding=0)
         self.conv3 = Conv(2 * neck_channels, out_channels, 1, padding=0)
@@ -161,18 +171,18 @@ class ELAN(nn.Module):
 class RepNCSPELAN(nn.Module):
     """RepNCSPELAN block: 1x1 split -> two RepNCSP+Conv branches -> concat -> 1x1."""
 
-    def __init__(self, in_channels, out_channels, part_channels, process_channels=None, repeat_num=3):
+    def __init__(self, in_channels, out_channels, part_channels, process_channels=None, repeat_num=3, align16=False):
         super().__init__()
         if process_channels is None:
             process_channels = part_channels // 2
         self.part_channels = part_channels
         self.conv1 = Conv(in_channels, part_channels, 1, padding=0)
         self.conv2 = nn.Sequential(
-            RepNCSP(part_channels // 2, process_channels, repeat_num=repeat_num),
+            RepNCSP(part_channels // 2, process_channels, repeat_num=repeat_num, align16=align16),
             Conv(process_channels, process_channels, 3, padding=1),
         )
         self.conv3 = nn.Sequential(
-            RepNCSP(process_channels, process_channels, repeat_num=repeat_num),
+            RepNCSP(process_channels, process_channels, repeat_num=repeat_num, align16=align16),
             Conv(process_channels, process_channels, 3, padding=1),
         )
         self.conv4 = Conv(part_channels + 2 * process_channels, out_channels, 1, padding=0)
@@ -277,18 +287,19 @@ class Concat(nn.Module):
 class Detection(nn.Module):
     """Single-level YOLOv9 DFL head returning raw (box_logits [B, 4*reg_max, H, W], cls_logits [B, nc, H, W])."""
 
-    def __init__(self, in_channels, num_classes, reg_max=16, anchor_neck=64, class_neck=80):
+    def __init__(self, in_channels, num_classes, reg_max=16, anchor_neck=64, class_neck=80, light=False):
         super().__init__()
-        groups = 4
+        groups = 1 if light else 4       # light (T31): the second conv is a 1x1 and nothing is grouped
+        k2 = 1 if light else 3
         anchor_channels = 4 * reg_max
         self.anchor_conv = nn.Sequential(
             Conv(in_channels, anchor_neck, 3, padding=1),
-            Conv(anchor_neck, anchor_neck, 3, padding=1, groups=groups),
+            Conv(anchor_neck, anchor_neck, k2, padding=k2 // 2, groups=groups),
             nn.Conv2d(anchor_neck, anchor_channels, 1, groups=groups),
         )
         self.class_conv = nn.Sequential(
             Conv(in_channels, class_neck, 3, padding=1),
-            Conv(class_neck, class_neck, 3, padding=1),
+            Conv(class_neck, class_neck, k2, padding=k2 // 2),
             nn.Conv2d(class_neck, num_classes, 1),
         )
         self.anchor_conv[-1].bias.data.fill_(1.0)
@@ -301,13 +312,14 @@ class Detection(nn.Module):
 class MultiheadDetection(nn.Module):
     """3-scale Detection heads outputting flat [box8, cls8, box16, cls16, box32, cls32]."""
 
-    def __init__(self, in_channels, num_classes, reg_max=16, class_neck=None):
+    def __init__(self, in_channels, num_classes, reg_max=16, class_neck=None, anchor_neck=None, light=False):
         super().__init__()
-        anchor_neck = max(((in_channels[0] // 4 + 3) // 4) * 4, 4 * reg_max, reg_max)
+        if anchor_neck is None:
+            anchor_neck = max(((in_channels[0] // 4 + 3) // 4) * 4, 4 * reg_max, reg_max)
         if class_neck is None:
             class_neck = max(in_channels[0], 80)
         self.heads = nn.ModuleList(
-            [Detection(c, num_classes, reg_max=reg_max, anchor_neck=anchor_neck, class_neck=class_neck) for c in in_channels]
+            [Detection(c, num_classes, reg_max=reg_max, anchor_neck=anchor_neck, class_neck=class_neck, light=light) for c in in_channels]
         )
 
     def forward(self, x_list):
@@ -324,6 +336,21 @@ _V9_CFG = {
               b=(64, 96, 128), d_up=(48, 64), cb=False),
     's': dict(c0=32, c1=64, c2=64, c2p=64, elan2=True, down=AConv, rep=3,
               b=(128, 192, 256), d_up=(96, 128), cb=False),
+    # T31 candidates: ReLU (the 6-bit QSUM path), narrower, 1 repeat, slimmer heads (hn = anchor / class neck)
+    'n_a': dict(c0=16, c1=32, c2=32, c2p=32, elan2=True, down=AConv, rep=1, act='relu', hn=(32, 32),
+                b=(32, 64, 96), d_up=(32, 48), cb=False),
+    'n_b': dict(c0=16, c1=32, c2=32, c2p=32, elan2=True, down=AConv, rep=1, act='relu', hn=(48, 48),
+                b=(48, 80, 112), d_up=(40, 56), cb=False),
+    'n_c': dict(c0=16, c1=32, c2=32, c2p=32, elan2=True, down=AConv, rep=1, act='relu', hn=(48, 48),
+                b=(64, 96, 128), d_up=(48, 64), cb=False),
+    'n_d': dict(c0=16, c1=32, c2=32, c2p=32, elan2=True, down=AConv, rep=1, act='relu', hn=(32, 32), light=True, align16=True,
+                b=(32, 64, 96), d_up=(32, 48), cb=False),
+    'n_e': dict(c0=16, c1=32, c2=32, c2p=32, elan2=True, down=AConv, rep=1, act='relu', hn=(32, 32), light=True, align16=True,
+                b=(32, 96, 128), d_up=(32, 64), cb=False),
+    'n_f': dict(c0=16, c1=32, c2=32, c2p=32, elan2=True, down=AConv, rep=1, act='relu', hn=(48, 48), light=True, align16=True,
+                b=(64, 96, 128), d_up=(48, 64), cb=False),
+    't_relu': dict(c0=16, c1=32, c2=32, c2p=32, elan2=True, down=AConv, rep=3, act='relu',
+                   b=(64, 96, 128), d_up=(48, 64), cb=False),
     'm': dict(c0=32, c1=64, c2=128, c2p=128, elan2=False, down=AConv, rep=1,
               b=(240, 360, 480), d_up=(184, 240), cb=True, aux=(240, 360, 480), auxp=(240, 360, 480)),
     'c': dict(c0=64, c1=128, c2=256, c2p=128, elan2=False, down=ADown, rep=1,
@@ -344,11 +371,21 @@ class YOLOv9(nn.Module):
         if variant not in _V9_CFG:
             raise ValueError('unknown YOLOv9 variant %r' % variant)
         cfg = _V9_CFG[variant]
+        self.act = cfg.get('act', 'silu')
+        _ACT[0] = self.act
+        try:
+            self._build(num_classes, in_h, in_w, reg_max, use_aux, variant, cfg)
+        finally:
+            _ACT[0] = 'silu'
+
+    def _build(self, num_classes, in_h, in_w, reg_max, use_aux, variant, cfg):
         b3, b4, b5 = cfg['b']
         p3_out = cfg.get('p3', b3)
         p3_part = cfg.get('p3p', b3)
         d34, d45 = cfg['d_up']
         down, rep = cfg['down'], cfg['rep']
+        hn = dict(anchor_neck=cfg['hn'][0], class_neck=cfg['hn'][1], light=cfg.get('light', False)) if 'hn' in cfg else {}
+        al = cfg.get('align16', False)
 
         self.num_classes = num_classes
         self.in_h = in_h
@@ -362,42 +399,42 @@ class YOLOv9(nn.Module):
         self.aux_head_idx = 38 if self.has_cb_aux else 30
 
         l2 = (ELAN(cfg['c1'], cfg['c2'], part_channels=cfg['c2p']) if cfg['elan2']
-              else RepNCSPELAN(cfg['c1'], cfg['c2'], part_channels=cfg['c2p'], repeat_num=rep))
+              else RepNCSPELAN(cfg['c1'], cfg['c2'], part_channels=cfg['c2p'], repeat_num=rep, align16=al))
         layers = [
             Conv(3, cfg['c0'], 3, stride=2, padding=1),                               # 0
             Conv(cfg['c0'], cfg['c1'], 3, stride=2, padding=1),                       # 1
             l2,                                                                       # 2
             down(cfg['c2'], p3_out),                                                  # 3
-            RepNCSPELAN(p3_out, b3, part_channels=b3 if variant != 'c' else 256, repeat_num=rep),  # 4 (B3)
+            RepNCSPELAN(p3_out, b3, part_channels=b3 if variant != 'c' else 256, repeat_num=rep, align16=al),  # 4 (B3)
             down(b3, b4),                                                             # 5
-            RepNCSPELAN(b4, b4, part_channels=b4, repeat_num=rep),                    # 6 (B4)
+            RepNCSPELAN(b4, b4, part_channels=b4, repeat_num=rep, align16=al),                    # 6 (B4)
             down(b4, b5),                                                             # 7
-            RepNCSPELAN(b5, b5, part_channels=b5, repeat_num=rep),                    # 8 (B5)
+            RepNCSPELAN(b5, b5, part_channels=b5, repeat_num=rep, align16=al),                    # 8 (B5)
             SPPELAN(b5, b5),                                                          # 9 (N3)
             UpSample(2, 'nearest'),                                                   # 10
             Concat(1),                                                                # 11 ([10, 6])
-            RepNCSPELAN(b5 + b4, b4, part_channels=b4, repeat_num=rep),               # 12 (N4)
+            RepNCSPELAN(b5 + b4, b4, part_channels=b4, repeat_num=rep, align16=al),               # 12 (N4)
             UpSample(2, 'nearest'),                                                   # 13
             Concat(1),                                                                # 14 ([13, 4])
-            RepNCSPELAN(b4 + b3, p3_out, part_channels=p3_part, repeat_num=rep),      # 15 (P3)
+            RepNCSPELAN(b4 + b3, p3_out, part_channels=p3_part, repeat_num=rep, align16=al),      # 15 (P3)
             down(p3_out, d34),                                                        # 16
             Concat(1),                                                                # 17 ([16, 12])
-            RepNCSPELAN(d34 + b4, b4, part_channels=b4, repeat_num=rep),              # 18 (P4)
+            RepNCSPELAN(d34 + b4, b4, part_channels=b4, repeat_num=rep, align16=al),              # 18 (P4)
             down(b4, d45),                                                            # 19
             Concat(1),                                                                # 20 ([19, 9])
-            RepNCSPELAN(d45 + b5, b5, part_channels=b5, repeat_num=rep),              # 21 (P5)
-            MultiheadDetection([p3_out, b4, b5], num_classes, reg_max=reg_max),       # 22 (Main)
+            RepNCSPELAN(d45 + b5, b5, part_channels=b5, repeat_num=rep, align16=al),              # 21 (P5)
+            MultiheadDetection([p3_out, b4, b5], num_classes, reg_max=reg_max, **hn),    # 22 (Main)
         ]
         if not self.has_cb_aux:
             layers.extend([
                 SPPELAN(b5, b5),                                                      # 23 (A5)
                 UpSample(2, 'nearest'),                                               # 24
                 Concat(1),                                                            # 25 ([24, 6])
-                RepNCSPELAN(b5 + b4, b4, part_channels=b4, repeat_num=rep),           # 26 (A4)
+                RepNCSPELAN(b5 + b4, b4, part_channels=b4, repeat_num=rep, align16=al),           # 26 (A4)
                 UpSample(2, 'nearest'),                                               # 27
                 Concat(1),                                                            # 28 ([27, 4])
-                RepNCSPELAN(b4 + b3, p3_out, part_channels=p3_part, repeat_num=rep),  # 29 (A3)
-                MultiheadDetection([p3_out, b4, b5], num_classes, reg_max=reg_max),   # 30 (AUX)
+                RepNCSPELAN(b4 + b3, p3_out, part_channels=p3_part, repeat_num=rep, align16=al),  # 29 (A3)
+                MultiheadDetection([p3_out, b4, b5], num_classes, reg_max=reg_max, **hn),   # 30 (AUX)
             ])
         else:
             a3, a4, a5 = cfg['aux']
@@ -408,17 +445,17 @@ class YOLOv9(nn.Module):
                 CBLinear(b5, [p3_out, b4, b5]),                                       # 25 (R5)
                 Conv(3, cfg['c0'], 3, stride=2, padding=1),                           # 26
                 Conv(cfg['c0'], cfg['c1'], 3, stride=2, padding=1),                   # 27
-                RepNCSPELAN(cfg['c1'], cfg['c2'], part_channels=cfg['c2p'], repeat_num=rep),  # 28
+                RepNCSPELAN(cfg['c1'], cfg['c2'], part_channels=cfg['c2p'], repeat_num=rep, align16=al),  # 28
                 down(cfg['c2'], p3_out),                                              # 29
                 CBFuse([0, 0, 0]),                                                    # 30
-                RepNCSPELAN(p3_out, a3, part_channels=ap3, repeat_num=rep),           # 31 (A3)
+                RepNCSPELAN(p3_out, a3, part_channels=ap3, repeat_num=rep, align16=al),           # 31 (A3)
                 down(a3, b4),                                                         # 32
                 CBFuse([1, 1]),                                                       # 33
-                RepNCSPELAN(b4, a4, part_channels=ap4, repeat_num=rep),               # 34 (A4)
+                RepNCSPELAN(b4, a4, part_channels=ap4, repeat_num=rep, align16=al),               # 34 (A4)
                 down(a4, b5),                                                         # 35
                 CBFuse([2]),                                                          # 36
-                RepNCSPELAN(b5, a5, part_channels=ap5, repeat_num=rep),               # 37 (A5)
-                MultiheadDetection([a3, a4, a5], num_classes, reg_max=reg_max),       # 38 (AUX)
+                RepNCSPELAN(b5, a5, part_channels=ap5, repeat_num=rep, align16=al),               # 37 (A5)
+                MultiheadDetection([a3, a4, a5], num_classes, reg_max=reg_max, **hn),       # 38 (AUX)
             ])
         self.model = nn.ModuleList(layers)
 
@@ -868,13 +905,75 @@ def kd_loss_dfl(outs, touts, nc=None, reg_max=16, T=2.0, aux_w=0.25):
     return l_dfl + l_cls, torch.stack((l_dfl.detach(), l_cls.detach()))
 
 
+# ------------------------------------------------------------------ YOLOv9 teacher for anchor-head students
+def v9_to_anchor_heads(outs, anchors, nc, reg_max=16, strides=(8, 16, 32)):
+    """YOLOv9 raw heads [box8, cls8, box16, cls16, box32, cls32] -> {stride: (N, 3*(5+nc), gh, gw)} logits in the
+    YOLOv5/YOLOX anchor parameterisation of train.decode, so train.kd_loss can distil them into an anchor-based
+    student (yoloxn, yoloxt, mnv4n) unchanged.
+      box:   the teacher's DFL box (expected ltrb distances), re-expressed per anchor as the student's sigmoid
+             outputs (x, y: offset in the cell; w, h: sqrt(size / anchor) / 2), clamped to the range the student can reach.
+      obj:   the teacher has no objectness; its best class probability stands in, for the anchors whose size
+             is within 4x of the teacher box (the YOLOv5 assignment rule), else 0.
+      class: p_c / max p, so the student's obj x cls product reproduces the teacher's class score."""
+    heads = {}
+    for l, s in enumerate(strides):
+        box = outs[2 * l].float()
+        cls = outs[2 * l + 1].float()
+        n, _, gh, gw = cls.shape
+        dist = (F.softmax(box.view(n, 4, reg_max, gh, gw), dim=2)
+                * torch.arange(reg_max, device=box.device, dtype=box.dtype).view(1, 1, -1, 1, 1)).sum(2) * s
+        gy, gx = torch.meshgrid(torch.arange(gh, device=box.device, dtype=box.dtype),
+                                torch.arange(gw, device=box.device, dtype=box.dtype), indexing='ij')
+        x1 = (gx + 0.5) * s - dist[:, 0]; y1 = (gy + 0.5) * s - dist[:, 1]
+        x2 = (gx + 0.5) * s + dist[:, 2]; y2 = (gy + 0.5) * s + dist[:, 3]
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        bw, bh = (x2 - x1).clamp_min(1e-3), (y2 - y1).clamp_min(1e-3)
+        p = cls.sigmoid()
+        pmax = p.max(1, keepdim=True).values                                  # N,1,gh,gw
+        cprob = p / pmax.clamp_min(1e-6)
+        sx = ((cx / s - gx + 0.5) / 2).clamp(0, 1).unsqueeze(1)
+        sy = ((cy / s - gy + 0.5) / 2).clamp(0, 1).unsqueeze(1)
+        per_anchor = []
+        for aw, ah in anchors[s]:
+            rw, rh = bw / aw, bh / ah
+            match = ((rw < 4) & (rw > 0.25) & (rh < 4) & (rh > 0.25)).unsqueeze(1).to(p.dtype)
+            sw = (rw.sqrt() / 2).clamp(0, 1).unsqueeze(1)
+            sh = (rh.sqrt() / 2).clamp(0, 1).unsqueeze(1)
+            t = torch.cat((sx, sy, sw, sh, pmax * match, cprob), dim=1)       # N,5+nc,gh,gw as probabilities
+            per_anchor.append(torch.logit(t.clamp(1e-6, 1 - 1e-6)))
+        heads[s] = torch.stack(per_anchor, dim=1).reshape(n, 3 * (5 + nc), gh, gw)
+    return heads
+
+
+class AnchorTeacher(nn.Module):
+    """A YOLOv9 net as a distillation teacher for an anchor-head student: forward gives the three head tensors
+    of v9_to_anchor_heads in stride order, so train.head_dict / teacher_outs / kd_loss treat it like a YOLOX teacher."""
+
+    def __init__(self, net, anchors, nc):
+        super().__init__()
+        self.net = net
+        self.anchors = {int(s): [tuple(a) for a in v] for s, v in anchors.items()}
+        self.nc = nc
+        self.strides = list(net.strides)
+        self.reg_max = net.reg_max
+        self.source = getattr(net, 'source', 'yolov9')
+
+    def forward(self, x):
+        outs = self.net(x)
+        if isinstance(outs, tuple):
+            outs = outs[0]
+        h = v9_to_anchor_heads(outs, self.anchors, self.nc, self.reg_max, self.strides)
+        return [h[s] for s in self.strides]
+
+
 # ------------------------------------------------------------------ ONNX export (OGX-safe)
 def build_onnx_yolov9(net, in_h, in_w):
     """Build float ONNX (layers 0..22) with fused RepConv & BN and only OGX-supported ops."""
     import onnx
     from onnx import helper, numpy_helper, shape_inference, TensorProto
 
-    assert getattr(net, 'variant', 't') in ('t', 's'), 'ONNX export supports yolov9t / yolov9s only'
+    assert getattr(net, 'variant', 't') in ('t', 's', 'n_a', 'n_b', 'n_c', 'n_d', 'n_e', 'n_f', 't_relu'), 'ONNX export supports yolov9t / yolov9s / the ReLU n variants only'
+    relu = getattr(net, 'act', 'silu') == 'relu'
 
     net = net.eval().cpu()
     nodes, inits = [], []
@@ -901,6 +1000,10 @@ def build_onnx_yolov9(net, in_h, in_w):
         ))
         if not act:
             return conv_out
+        if relu:
+            relu_out = out_name or (tag + '.act')
+            nodes.append(helper.make_node('Relu', [conv_out], [relu_out], name=tag + '_relu'))
+            return relu_out
         sig_out = tag + '.sig'
         mul_out = out_name or (tag + '.act')
         nodes.append(helper.make_node('Sigmoid', [conv_out], [sig_out], name=tag + '_sig'))

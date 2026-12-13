@@ -111,6 +111,18 @@ YOLOX-Nano's neck and heads (Megvii's weights). Features: stride 8 (32 ch), 16 (
 T31's slow type 46 path (~0.6 GMAC/s, so ~135 ms for those alone). Expect it to be slower than YOLO-N
 on the T31; it suits the T41's NNA better.
 
+## YOLOv9-N for OGX (`train/qat/yolov9.py`, `--arch yolov9n`)
+
+`yolov9n` (GELAN + `RepNCSPELAN` + `AConv` + `SPPELAN`, 0.94M params, 129 OGX convs), native ReLU so every conv takes the
+QSUM path, 384x224, 3 classes (person / pet / vehicle). Trained from scratch, distilled from `yolov9_m`
+(`DISTILL=yolov9_m scripts/train-open-3class.sh yolov9n`), then a 30-epoch QAT round (`TAG=r2 --qat`). Exported with
+`--target t31` (6-bit) and passes `--strict`.
+
+Result, full 6,223-image val (`train/eval_full.py`), mean AP50: float **0.634**, OGX int8 **0.622** (r1 without QAT: 0.625 / 0.593).
+Time per frame: T31 ~93 ms, T41 ~41 ms through `pipeline -e nna -d dfl`, about 1.4x faster than the r4 yolov9t `pwl`.
+Per-class numbers, cosines and md5 are in [`models/catalog.json`](../models/catalog.json); timing and the kernel work behind it in
+[ogx-results.md](ogx-results.md); the round-by-round log in [experiments/yolov9n.md](experiments/yolov9n.md).
+
 ## YOLOv9-T for OGX (`train/qat/yolov9.py`, `--arch yolov9t`)
 
 MIT-licensed `MultimediaTechLab/YOLO` `v9-t` architecture (2.02M eval params, 1.25 GMACs at

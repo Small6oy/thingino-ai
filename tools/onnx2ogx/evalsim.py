@@ -134,7 +134,7 @@ def session(model_proto, extra=()):
     return ort.InferenceSession(mm.SerializeToString(), so)
 
 
-def decode(out, thr=0.6, iou=0.4):
+def decode(out, thr=0.6, iou=0.4, per_class=False):
     p = out[0].T                                          # [N, 22]
     box, sc = p[:, :4], p[:, 4:]
     cid, ms = sc.argmax(1), sc.max(1)
@@ -152,7 +152,12 @@ def decode(out, thr=0.6, iou=0.4):
         ih = np.clip(np.minimum(xy[i, 3], xy[r, 3]) - np.maximum(xy[i, 1], xy[r, 1]), 0, None)
         inter = iw * ih
         u = (xy[i, 2] - xy[i, 0]) * (xy[i, 3] - xy[i, 1]) + (xy[r, 2] - xy[r, 0]) * (xy[r, 3] - xy[r, 1]) - inter
-        order = r[inter / np.maximum(u, 1e-9) <= iou]
+        ok = inter / np.maximum(u, 1e-9) <= iou
+        if per_class:
+            ok |= cid[r] != cid[i]
+        order = r[ok]
+    if per_class:                                       # at most 100 per class, as the C decode
+        keep = [i for n, i in enumerate(keep) if (cid[keep[:n]] == cid[i]).sum() < 100]
     return xy[keep], ms[keep], cid[keep]
 
 

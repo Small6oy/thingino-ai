@@ -761,6 +761,8 @@ static int conv_mx(struct ogx *m, struct oop *o, const uint8_t *in, int H, int W
 			return -1;
 		m->mx_scratch = p, m->mx_bytes = need;
 	}
+	if (fused_q && o->act == A_HEAD && !o->mx.wi16)
+		fused_q = NULL;		/* head fuse not executable: fall through to the sums + mx2_head path */
 	if (fused_q) {		/* the table requant fused into the strip loop: no S through memory */
 		if (qsum && !o->qs_v_ok) {
 			int xlo, xhi;
@@ -774,6 +776,7 @@ static int conv_mx(struct ogx *m, struct oop *o, const uint8_t *in, int H, int W
 			o->act == A_SILU ? o->lutc_amul : 0.0f, o->lutc_anc,
 			(o->act == A_SILU && o->silu_v_ok) ? &o->silu_v : NULL,
 			(qsum && o->qs_v_ok) ? &o->qs_v : NULL,
+			o->act == A_HEAD,
 		};
 
 		mx2_conv_lut(&o->mx, (int)o->kh, (int)o->kw, (int)o->stride, (int)o->pad, o->attr[0], o->padval, (int)o->oc, (int)o->ic, in, H,
@@ -1009,6 +1012,10 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 			if (!o->qs_state)
 				o->qs_state = mx2_qsum_safe((const int8_t *)o->w, (int)(o->kh * o->kw), (int)o->oc, o->groups > 1 ? 1 : (int)o->ic, o->B, o->T) ? 1 : -1;
 			qsum = o->qs_state > 0, fuse_ok = qsum;
+		} else if (o->act == A_HEAD && o->groups == 1 && !yqps && (o->oc % 16) == 0 &&
+			   o->kh == 1 && o->kw == 1 && o->stride == 1 && o->pad == 0 &&
+			   xps == (int)o->ic && (o->ic % 16) == 0) {
+			fuse_ok = 1;		/* the f32 head output straight from the registers: no sums through memory */
 		}
 		if (fuse_ok && !y->ps)
 			fq = y->data;
@@ -1056,15 +1063,27 @@ static int run_conv(struct ogx *m, int i, const struct nna_be *be, int check)
 			if (!ref || !rq8)
 				return free(ref), free(rq8), -1;
 			conv_cpu(o, x->data, H, W, xps, ref);
-			if (o->act == A_QSUM)
-				nna_requant_qsum_ref(ref, (int)npx, (int)o->oc, o->B, o->T, o->post, rq8);
-			else if (o->act == A_SILU_LUT)
-				nna_requant_lut(ref, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, rq8);
-			else
-				nna_requant_silu(ref, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, rq8);
-			for (long p = 0; p < npx; p++)
-				for (uint32_t c = 0; c < o->oc; c++)
-					bad += rq8[p * (long)o->oc + c] != y->data[p * qs + c];
+			if (o->act == A_HEAD) {	/* the f32 output: compare elementwise against the portable head */
+				float *f = malloc(sizeof(float) * (size_t)(npx * o->oc));
+				long badf = 0;
+
+				if (!f)
+					return free(ref), free(rq8), -1;
+				nna_head(ref, (int)npx, (int)o->oc, o->B, o->Fl, f);
+				for (long k = 0; k < npx * (long)o->oc; k++)
+					badf += f[k] != ((float *)(void *)y->data)[k];
+				free(f), bad += badf;
+			} else {
+				if (o->act == A_QSUM)
+					nna_requant_qsum_ref(ref, (int)npx, (int)o->oc, o->B, o->T, o->post, rq8);
+				else if (o->act == A_SILU_LUT)
+					nna_requant_lut(ref, (int)npx, (int)o->oc, o->B, o->Fl, o->lut, rq8);
+				else
+					nna_requant_silu(ref, (int)npx, (int)o->oc, o->B, o->Fl, &o->tb, rq8);
+				for (long p = 0; p < npx; p++)
+					for (uint32_t c = 0; c < o->oc; c++)
+						bad += rq8[p * (long)o->oc + c] != y->data[p * qs + c];
+			}
 			free(ref), free(rq8);
 			fprintf(stderr, "ogx: op %d: conv %dx%d/%u %d->%u (%dx%d): mxu2 fused conv+requant vs CPU: %ld of %ld bytes differ\n", i,
 				o->kh, o->kw, o->stride, C, o->oc, H, W, bad, npx * (long)o->oc);
@@ -1139,9 +1158,15 @@ static int run_copy(struct ogx *m, int i, const struct nna_be *be, int check)
 	} else if (o->type == T_CONCAT) {
 		int off = 0;
 
+		if (getenv("OGX_DBG1"))
+			fprintf(stderr, "ogx: dbg1 concat: out %d ch, %ld px\n", YC, npx);
 		for (uint32_t k = 0; k < o->nin; k++) {
 			const struct otensor *x = &m->t[o->in[k]];
 			int XC = dimc(x);
+
+			if (getenv("OGX_DBG1"))
+				fprintf(stderr, "ogx: dbg1   in%u: %d ch at %d, aliased %d\n", k, XC, off,
+					x->view_parent == (int)o->out[0] && x->view_ch_off == (uint32_t)off);
 
 			if (tpx(x) != npx || off + XC > YC)
 				BAD("concat input %u (%d channels at %d of %d)", k, XC, off, YC);
@@ -1201,6 +1226,10 @@ static int run_copy(struct ogx *m, int i, const struct nna_be *be, int check)
 
 		if (o->kh != 5 || o->kw != 5 || o->stride != 1 || o->pad != 2 || x->bytes != y->bytes)
 			BAD("maxpool %ux%u s%u p%u (only 5x5/1 pad 2)", o->kh, o->kw, o->stride, o->pad);
+		if (getenv("OGX_DBG1"))
+			fprintf(stderr, "ogx: dbg1 maxpool5: %dx%d C %d\n", dimh(x), dimw(x), dimc(x));
+		if (g_mxu2 && !mx2_maxpool5(x->data, dimh(x), dimw(x), dimc(x), y->data))
+			return 0;
 		nna_maxpool5(x->data, dimh(x), dimw(x), dimc(x), y->data);
 	} else if (o->type == T_RESIZE) {	/* nearest x2 (asymmetric, floor) */
 		const struct otensor *x = &m->t[o->in[0]];
@@ -1220,8 +1249,15 @@ static int run_copy(struct ogx *m, int i, const struct nna_be *be, int check)
 
 		int acc[1024];
 
-		if (g_mxu2 && !mx2_avgpool(x->data, H, W, C, k, (int)o->kw, s, y->data))
-			return 0;
+		if (g_mxu2) {
+			int r = mx2_avgpool(x->data, H, W, C, k, (int)o->kw, s, y->data);
+
+			if (getenv("OGX_DBG1"))
+				fprintf(stderr, "ogx: dbg1 avgpool %dx%d C %d k %dx%d s %d: mxu2 %d\n", H, W, C, k,
+					(int)o->kw, s, r);
+			if (!r)
+				return 0;
+		}
 		if (C > 1024)
 			BAD("avgpool with %d channels (max 1024)", C);
 		for (int oy = 0; oy < OH; oy++)

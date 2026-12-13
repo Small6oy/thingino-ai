@@ -37,6 +37,17 @@ cell, class BCE against its class probabilities, and a box term, both weighted b
 (`kd_loss`, `teacher_outs`); check: `python3 qat/teacher.py --check` (YOLOX-Nano teacher features ==
 `yoloxn.yolox_forward`, max diff 0).
 
+### YOLOv9 teacher for the anchor-head students (`yoloxn`, `yoloxt`, `mnv4n`)
+
+`--distill yolov9_s|m|c` also works with the anchor-head students. YOLOv9 has DFL boxes and no objectness, so
+`yolov9.AnchorTeacher` (`v9_to_anchor_heads`) re-expresses its output in the student's parameterisation and `train.kd_loss` is
+used unchanged: box = the DFL box turned into the student's sigmoid x / y / w / h per anchor (clamped to what the student can
+reach); objectness = the best class probability, kept only on anchors within 4x of the teacher box's size (the YOLOv5 rule),
+else 0; classes = p_c / max p, so obj x cls gives back the teacher's class score. Checked on a synthetic teacher box:
+`train.decode` of the converted heads returns the exact box and score. `--teacher-ckpt PATH/teacher_best.pt` loads a YOLOv9
+already fine-tuned on our classes (e.g. the `yolov9_m` teacher of a yolov9t run, AP50 0.782) and skips the 9.5 h teacher stage.
+The teacher needs the student's input size (`--input`). Not yet trained on a GPU: no result to report.
+
 Licence: every YOLOX teacher is Apache-2.0 and every YOLOv9 teacher (`yolov9_s`, `yolov9_m`, `yolov9_c`) is MIT, trained on the same open data, so a distilled model stays publishable exactly like the plain one.
 
 ## Size, GPU memory and speed

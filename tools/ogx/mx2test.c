@@ -91,7 +91,7 @@ static int dadds_pw_case(int ic, int oc, int npx, int x_lo, int x_hi, int lo, in
 		exit(1);
 	}
 	void *sc = malloc(mx2_scratch_bytes(&mc, oc));
-	struct mx2rq rq = { B, NULL, NULL, 1, T, pt, 0.0f, 0, NULL, &qs };
+	struct mx2rq rq = { B, NULL, NULL, 1, T, pt, 0.0f, 0, NULL, &qs, 0 };
 
 	mx2_conv(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, S, sc);
 	nna_requant_qsum_ref(S, npx, oc, B, T, pt, qa);
@@ -636,7 +636,7 @@ static int silu_vec_test(void)
 						for (int o = 0; o < oc; o++)
 							x2[p * oc + o] = (uint8_t)p;
 					struct mx2conv c2;
-					struct mx2rq rq2 = { B1, F1, sv_lut, 0, NULL, NULL, 0.0f, 0, &sv, NULL };
+					struct mx2rq rq2 = { B1, F1, sv_lut, 0, NULL, NULL, 0.0f, 0, &sv, NULL, 0 };
 
 					if (mx2_prepare(&c2, w, 1, 1, oc, oc))
 						return 1;
@@ -655,7 +655,7 @@ static int silu_vec_test(void)
 				free(B1), free(F1), free(x2), free(S2), free(qa2), free(qb2);
 			}
 			struct mx2conv c;
-			struct mx2rq rq = { B, Fl, sv_lut, 0, NULL, NULL, 0.0f, 0, &sv, NULL };
+			struct mx2rq rq = { B, Fl, sv_lut, 0, NULL, NULL, 0.0f, 0, &sv, NULL, 0 };
 
 			if (mx2_prepare(&c, w, 1, 1, oc, oc))
 				return 1;
@@ -748,7 +748,7 @@ int main(int argc, char **argv)
 				lut[i] = (uint8_t)rnd();
 			for (int o = 0; o < oc; o++)
 				Bq[o] = (int32_t)(rnd() % 20000) - 10000, Fq[o] = (float)(1 + rnd() % 1000) / 1000.0f * mag;
-			struct mx2rq rq = { Bq, Fq, lut, 0, NULL, NULL, 0.0f, 0, NULL, NULL };
+			struct mx2rq rq = { Bq, Fq, lut, 0, NULL, NULL, 0.0f, 0, NULL, NULL, 0 };
 
 			mx2_requant_lut(S, OH * OW, oc, Bq, Fq, lut, qa);
 			mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rq, qb, 0, sc);
@@ -766,7 +766,7 @@ int main(int argc, char **argv)
 					tb.dy[i] = (int16_t)dy, tb.y[i] = (int16_t)(dy * i);
 				nna_silu_lut(&tb, flut);
 				float amul = mx2_fit_requant(flut, dy, &anc);
-				struct mx2rq rqf = { Bq, Fq, flut, 0, NULL, NULL, amul, anc, NULL, NULL };
+				struct mx2rq rqf = { Bq, Fq, flut, 0, NULL, NULL, amul, anc, NULL, NULL, 0 };
 
 				mx2_requant_lut(S, OH * OW, oc, Bq, Fq, flut, qa);
 				mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rqf, qf, 0, sc);
@@ -790,7 +790,7 @@ int main(int argc, char **argv)
 				Tq[o] = 1 + (int32_t)(rnd() % (1u << sh)), Bq[o] = (int32_t)(rnd() % 2000000) - 1000000;
 			}
 			if (mx2_qsum_safe(w, kh * kw, oc, ic, Bq, Tq)) {
-				struct mx2rq rq = { Bq, NULL, NULL, 1, Tq, n & 1 ? post : NULL, 0.0f, 0, NULL, NULL };
+				struct mx2rq rq = { Bq, NULL, NULL, 1, Tq, n & 1 ? post : NULL, 0.0f, 0, NULL, NULL, 0 };
 
 				nna_requant_qsum_ref(S, OH * OW, oc, Bq, Tq, rq.post, qa);
 				mx2_conv_lut(&c, kh, kw, stride, pad, px, padval, oc, ic, x, H, W, ps, &rq, qb, 0, sc);
@@ -906,7 +906,7 @@ int main(int argc, char **argv)
 					if (mx2_prepare(&mc, w, 1, 1, oc, ic))
 						return 1;
 					void *sc = malloc(mx2_scratch_bytes(&mc, oc));
-					struct mx2rq rq = { B, Fl, flut, 0, NULL, NULL, amul, anc, NULL, NULL };
+					struct mx2rq rq = { B, Fl, flut, 0, NULL, NULL, amul, anc, NULL, NULL, 0 };
 
 					mx2_conv(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, S, sc);
 					mx2_requant_lut(S, npx, oc, B, Fl, flut, qa);
@@ -990,7 +990,7 @@ int main(int argc, char **argv)
 						printf("qsum general post should not claim clamp_only\n");
 						bad++;
 					}
-					struct mx2rq rq = { B, NULL, NULL, 1, T, pt, 0.0f, 0, NULL, &qs };
+					struct mx2rq rq = { B, NULL, NULL, 1, T, pt, 0.0f, 0, NULL, &qs, 0 };
 
 					nna_requant_qsum_ref(S, npx, oc, B, T, pt, qa);
 					mx2_conv_lut(&mc, k, k, 1, pad, 0, 128, oc, ic, x, H, W, ic, &rq, qb, 0, sc);
@@ -1133,7 +1133,7 @@ int main(int argc, char **argv)
 						if (mx2_prepare(&mc, w, 1, 1, oc, ic))
 							return 1;
 						void *sc = malloc(mx2_scratch_bytes(&mc, oc));
-						struct mx2rq rq = { B, Fl, sv_lut, 0, NULL, NULL, 0.0f, 0, &sv, NULL };
+						struct mx2rq rq = { B, Fl, sv_lut, 0, NULL, NULL, 0.0f, 0, &sv, NULL, 0 };
 
 						mx2_conv(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, S, sc);
 						nna_requant_silu(S, npx, oc, B, Fl, &tb, qa);
@@ -1256,7 +1256,7 @@ int main(int argc, char **argv)
 				mx2_conv(&mc, k, k, st, pad, 0, 128, oc, ic, x, H, W, ic, S, sc);
 				for (int mode = 0; mode < 3; mode++) {
 					struct mx2qs qs;
-					struct mx2rq rq = { B, Fl, flut, 0, NULL, NULL, amul, anc, NULL, NULL };
+					struct mx2rq rq = { B, Fl, flut, 0, NULL, NULL, amul, anc, NULL, NULL, 0 };
 
 					if (mode == 1) {
 						rq.silu = &sv, rq.amul = 0.0f, rq.anc = 0;
@@ -1264,7 +1264,7 @@ int main(int argc, char **argv)
 					} else if (mode == 2) {
 						if (mx2_qsum_prepare(&qs, w, k * k, oc, ic, B, T, post, 0, 255))
 							return 1;
-						rq = (struct mx2rq){ B, NULL, NULL, 1, T, post, 0.0f, 0, NULL, &qs };
+						rq = (struct mx2rq){ B, NULL, NULL, 1, T, post, 0.0f, 0, NULL, &qs, 0 };
 						nna_requant_qsum_ref(S, (int)npx, oc, B, T, post, qa);
 					} else {
 						mx2_requant_lut(S, (int)npx, oc, B, Fl, flut, qa);
@@ -1419,7 +1419,7 @@ next_qps_dw:
 							mx2_conv(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, S, sc);
 							nna_requant_qsum_ref(S, npx, oc, B, T, pt, qa);
 							memset(qb, 0xa5, (size_t)npx * out_s);
-							struct mx2rq rq = { B, NULL, NULL, 1, T, pt, 0.0f, 0, NULL, &qs };
+							struct mx2rq rq = { B, NULL, NULL, 1, T, pt, 0.0f, 0, NULL, &qs, 0 };
 							mx2_conv_lut(&mc, 1, 1, 1, 0, 0, 0, oc, ic, x, 1, npx, ic, &rq,
 							             qb + (qps ? ch_off : 0), qps, sc);
 							for (int p = 0; p < npx; p++) {

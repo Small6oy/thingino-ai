@@ -9,6 +9,7 @@
 #include "ogxdec.h"
 
 #define REG 16
+#define PER_CLASS 100	/* kept per class, as the anchor decoder and the trainer eval */
 
 /* l, t, r, b: sum_b b * softmax over the 16 bins of each side */
 static void dfl(const float *logit, float d[4])
@@ -31,6 +32,15 @@ static void dfl(const float *logit, float d[4])
 }
 
 static float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+/* a logit below this cannot reach probability p: the margin (1e-6 in p) is well above the rounding of the float
+ * sigmoid, so the exact test on the sigmoid still decides every boundary case. -inf: nothing can be skipped */
+static float logit_floor(float p)
+{
+	float q = p - 1e-6f;
+
+	return q > 0.0f && q < 1.0f ? logf(q / (1.0f - q)) : -INFINITY;
+}
 
 /* centre/size in pixels of the anchor at (x, y) */
 static void box_of(const float *logit, int x, int y, int stride, float c[4])
@@ -98,6 +108,7 @@ int ogx_decode_nms(const float *const box[], const float *const cls[], const int
 	long cap = 256, nc_ = 0, n = 0;
 	struct cand *cs = malloc(sizeof(*cs) * (size_t)cap);
 	int nd = 0;
+	float lo = logit_floor(thr);
 	/* only candidates at or above thr get the DFL decode (the filter uses the same float sigmoid
 	 * compare as the reference, so the boundary cases agree) */
 
@@ -114,7 +125,7 @@ int ogx_decode_nms(const float *const box[], const float *const cls[], const int
 				for (int k = 1; k < nc; k++)
 					if (lg[k] > lg[best])
 						best = k;
-				if (sigmoidf(lg[best]) < thr)
+				if (lg[best] < lo || sigmoidf(lg[best]) < thr)
 					continue;
 				if (nc_ == cap) {
 					struct cand *t;
@@ -134,11 +145,14 @@ int ogx_decode_nms(const float *const box[], const float *const cls[], const int
 			}
 	qsort(cs, (size_t)nc_, sizeof(*cs), cmp);
 	for (long i = 0; i < nc_ && nd < max; i++) {
-		int keep = 1;
+		int keep = 1, same = 0;
 
 		for (int j = 0; j < nd && keep; j++)
-			keep = iou_of(&cs[i].d, &dets[j]) <= iou;
-		if (keep)
+			if (dets[j].cls == cs[i].d.cls) {
+				same++;
+				keep = iou_of(&cs[i].d, &dets[j]) <= iou;
+			}
+		if (keep && same < PER_CLASS)
 			dets[nd++] = cs[i].d;
 	}
 	free(cs);

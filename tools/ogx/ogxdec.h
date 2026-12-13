@@ -23,8 +23,8 @@ struct ogx_det {
 void ogx_decode_full(const float *const box[], const float *const cls[], const int hw[][2], const int stride[],
 		     int nlevels, int nc, float *out);
 
-/* detections with score >= thr after class-agnostic greedy NMS (suppress IoU > iou, stable by score
- * then anchor index), best first; only candidates above thr are decoded. Returns the count (<= max). */
+/* detections with score >= thr after greedy NMS per class (suppress IoU > iou within a class, stable
+ * by score then anchor index), at most 100 per class, best first; only candidates above thr are decoded. Returns the count (<= max). */
 int ogx_decode_nms(const float *const box[], const float *const cls[], const int hw[][2], const int stride[],
 		   int nlevels, int nc, float thr, float iou, struct ogx_det *dets, int max);
 #endif

@@ -83,6 +83,7 @@ struct mx2rq {
 	int anc;	/* the fit also proves every clamp of the vector stages redundant (mx2_fit_requant): the shorter instruction sequence */
 	const struct mx2silu *silu;	/* exact vector 32-segment nna_silu (used when amul == 0 and oc % 8 == 0) */
 	const struct mx2qs *qs;		/* exact vector QSUM parameters (made by mx2_qsum_prepare) */
+	int head;			/* act 4: the fused kernel writes (acc + B) * Fl as f32 to q */
 };
 
 /* amul such that clamp(rint(f32(t) * amul), 0, 255) == lut[t + 1] for every t in -1 .. 32767 (checked exhaustively), or 0 if there is none.
@@ -99,6 +100,7 @@ int mx2_qsum_safe(const int8_t *w, int taps, int oc, int ic, const int32_t *B, c
 /* average pool, no padding: y = (sum + n / 2) >> log2(n) for a power-of-two n = kh * kw <= 16, 16 | C, x and y 16-byte aligned.
  * Returns 0 when done, -1 when the shapes do not qualify (the caller runs its scalar loop). Byte-equal to that loop (mx2test). */
 int mx2_avgpool(const uint8_t *x, int H, int W, int C, int kh, int kw, int stride, uint8_t *y);
+int mx2_maxpool5(const uint8_t *x, int H, int W, int C, uint8_t *y);
 void mx2_copy_rows(uint8_t *dst, int dst_stride, const uint8_t *src, int src_stride, int row_bytes, long nrows);
 void mx2_head(const int32_t *S, int npx, int noc, const int32_t *B, const float *Fl, float *out);
 
