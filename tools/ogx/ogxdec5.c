@@ -15,6 +15,15 @@ struct cand {
 
 static float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+/* a logit below this cannot reach probability p: the margin (1e-6 in p) is well above the rounding of the float
+ * sigmoid, so the exact test on the sigmoid still decides every boundary case. -inf: nothing can be skipped */
+static float logit_floor(float p)
+{
+	float q = p - 1e-6f;
+
+	return q > 0.0f && q < 1.0f ? logf(q / (1.0f - q)) : -INFINITY;
+}
+
 static int cmp(const void *a, const void *b)
 {
 	const struct cand *x = a, *y = b;
@@ -41,6 +50,7 @@ int ogx_decode5_nms(const float *const h[], const int hw[][2], const float ancho
 	long cap = 256, n = 0, ncand = 0;
 	struct cand *cs = malloc(sizeof(*cs) * (size_t)cap), *out;
 	int nd = 0, no = 5 + nc;
+	float lo = logit_floor(conf);
 
 	if (!cs)
 		return -1;
@@ -49,9 +59,13 @@ int ogx_decode5_nms(const float *const h[], const int hw[][2], const float ancho
 			for (int x = 0; x < hw[l][1]; x++)
 				for (int a = 0; a < 3; a++, n++) {
 					const float *p = h[l] + (((long)y * hw[l][1] + x) * 3 + a) * no;
-					float obj = sigmoidf(p[4]), best = p[5], score, cx, cy, bw, bh, s0, s1, s2, s3;
+					float obj, best = p[5], score, cx, cy, bw, bh, s0, s1, s2, s3;
 					int bc = 0;
 
+					/* score = obj * class <= obj */
+					if (p[4] < lo)
+						continue;
+					obj = sigmoidf(p[4]);
 					for (int k = 1; k < nc; k++)
 						if (p[5 + k] > best)
 							best = p[5 + k], bc = k;
