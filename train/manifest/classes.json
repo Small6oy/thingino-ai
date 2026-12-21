@@ -7,37 +7,37 @@
   "vehicle"
  ],
  "class_sources": {
-  "person": "COCO person, OI Person",
+  "person": "COCO person, OI Person/Man/Woman/Boy/Girl",
   "pet": "COCO cat+dog, OI Cat+Dog + Roboflow CatoCam (home CCTV)",
   "package": "OI Box + Roboflow Universe parcel sets (see data/fetch_roboflow.py, bundle ATTRIBUTION.md)",
-  "vehicle": "COCO car/truck/bus/motorcycle, OI Car/Truck/Bus/Van/Motorcycle"
+  "vehicle": "COCO car/truck/bus/motorcycle, OI Car/Limousine/Van/Truck/Bus/Motorcycle"
  },
  "stats": {
   "train": {
-   "images": 61135,
+   "images": 61114,
    "boxes": {
-    "person": 96575,
-    "pet": 25391,
-    "package": 4148,
-    "vehicle": 65650
+    "person": 103422,
+    "pet": 25384,
+    "package": 4109,
+    "vehicle": 65948
    },
    "images_with": {
-    "person": 28804,
+    "person": 30986,
     "pet": 20258,
-    "package": 1957,
-    "vehicle": 20988
+    "package": 1936,
+    "vehicle": 20974
    }
   },
   "val": {
    "images": 4501,
    "boxes": {
-    "person": 7998,
-    "pet": 1114,
+    "person": 8079,
+    "pet": 1112,
     "package": 106,
-    "vehicle": 3138
+    "vehicle": 3250
    },
    "images_with": {
-    "person": 2556,
+    "person": 2571,
     "pet": 943,
     "package": 64,
     "vehicle": 1121
