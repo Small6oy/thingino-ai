@@ -20,7 +20,9 @@ from urllib.request import urlopen
 
 CLASSES = ['person', 'pet', 'package']
 COCO_MAP = {1: 0, 17: 1, 18: 1}                       # person, cat, dog
-OI_MAP = {'/m/01g317': 0, '/m/01yrx': 1, '/m/0bt9lr': 1, '/m/025dyy': 2}   # Person, Cat, Dog, Box
+# Person and its subcategories Man, Woman, Boy, Girl (#120; the v1 set was picked before this fix), Cat, Dog, Box
+OI_MAP = {'/m/01g317': 0, '/m/04yx4': 0, '/m/03bt1vf': 0, '/m/01bl7v': 0, '/m/05r655': 0,
+          '/m/01yrx': 1, '/m/0bt9lr': 1, '/m/025dyy': 2}
 OI_BBOX = {'train': 'https://storage.googleapis.com/openimages/v6/oidv6-train-annotations-bbox.csv',
            'val': 'https://storage.googleapis.com/openimages/v5/validation-annotations-bbox.csv'}
 OI_IMG = {'train': 'https://open-images-dataset.s3.amazonaws.com/train/%s.jpg',
@@ -83,16 +85,18 @@ def oi_items(root, split, n_box, rng):
     if not os.path.exists(path):
         subprocess.run(['curl', '-sSfL', '-o', path + '.part', OI_BBOX[split]], check=True)
         os.replace(path + '.part', path)
-    boxes, with_box = {}, set()
+    boxes, with_box, bad = {}, set(), set()
     with open(path) as f:
         for r in csv.DictReader(f):
             c = OI_MAP.get(r['LabelName'])
-            if c is None or r.get('IsGroupOf') == '1':
+            if c is None:
                 continue
+            if r.get('IsGroupOf') == '1':
+                bad.add(r['ImageID']); continue           # a group box can't be labelled box by box: skip the image
             boxes.setdefault(r['ImageID'], []).append((c, float(r['XMin']), float(r['YMin']), float(r['XMax']), float(r['YMax'])))
             if c == 2:
                 with_box.add(r['ImageID'])
-    ids = sorted(with_box); rng.shuffle(ids)
+    ids = sorted(with_box - bad); rng.shuffle(ids)
     return [(OI_IMG[split] % i, 'oi_%s' % i, boxes[i]) for i in ids[:n_box]]
 
 

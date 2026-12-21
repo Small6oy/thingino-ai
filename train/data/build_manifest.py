@@ -10,8 +10,11 @@ SRC holds the public annotation files (downloaded once, ~3 GB):
 Output: manifest/{train,val}.tsv.gz, one image per line: `name<TAB>cls cx cy w h|...`
 (YOLO, normalised to the full image), and manifest/classes.json. No images are downloaded here.
 
-Every chosen image is labelled for ALL classes its source annotates, so no person, pet, package
-or vehicle sits in an image unlabelled (an unlabelled object teaches the model "background").
+Every chosen image is labelled for ALL classes its source annotates (an unlabelled object teaches
+the model "background"). COCO boxes every instance of its classes. Open Images boxes are only
+exhaustive for the classes a human verified on that image, so an OI image picked for a cat or a box
+can still hold an unboxed person or car of a class nobody verified there (#120); see
+data/oi_coverage.py.
 """
 import csv, gzip, json, os, random, sys
 from collections import defaultdict
@@ -20,9 +23,14 @@ CLASSES = ['person', 'pet', 'package', 'vehicle']
 PERSON, PET, PACKAGE, VEHICLE = range(4)
 COCO_MAP = {1: PERSON, 17: PET, 18: PET,                               # person, cat, dog
             3: VEHICLE, 4: VEHICLE, 6: VEHICLE, 8: VEHICLE}            # car, motorcycle, bus, truck
-OI_MAP = {'/m/01g317': PERSON, '/m/01yrx': PET, '/m/0bt9lr': PET, '/m/025dyy': PACKAGE,
-          '/m/0k4j': VEHICLE, '/m/07r04': VEHICLE, '/m/01bjv': VEHICLE, '/m/0h2r6': VEHICLE,
-          '/m/04_sv': VEHICLE}                                         # Car, Truck, Bus, Van, Motorcycle
+# Open Images LabelName -> our class. OI annotators often box a person as one of Person's subcategories
+# (Man, Woman, Boy, Girl) instead of Person, so the map holds every subcategory of each class in
+# bbox_labels_600_hierarchy.json, not only the parent (#120). Van is itself a subcategory of Car.
+OI_MAP = {'/m/01g317': PERSON, '/m/04yx4': PERSON, '/m/03bt1vf': PERSON,  # Person, Man, Woman
+          '/m/01bl7v': PERSON, '/m/05r655': PERSON,                       # Boy, Girl
+          '/m/01yrx': PET, '/m/0bt9lr': PET, '/m/025dyy': PACKAGE,         # Cat, Dog, Box
+          '/m/0k4j': VEHICLE, '/m/01lcw4': VEHICLE, '/m/0h2r6': VEHICLE,   # Car, Limousine, Van
+          '/m/07r04': VEHICLE, '/m/01bjv': VEHICLE, '/m/04_sv': VEHICLE}   # Truck, Bus, Motorcycle
 # how many images to take per group (train); val takes all of COCO val that has a class + a sample of OI
 QUOTA = dict(coco_pet=10 ** 9, coco_vehicle=14000, coco_person=15000, coco_neg=4000,
              oi_package=10 ** 9, oi_pet=12000, oi_vehicle=6000)
@@ -67,6 +75,23 @@ def coco(src, split, quota, rng):
     return [('coco_%d' % i, fmt(boxes.get(i, []))) for i in sorted(set(chosen))]
 
 
+def iou(a, b):
+    w = min(a[3], b[3]) - max(a[1], b[1]); h = min(a[4], b[4]) - max(a[2], b[2])
+    if w <= 0 or h <= 0:
+        return 0.
+    i = w * h
+    return i / ((a[3] - a[1]) * (a[4] - a[2]) + (b[3] - b[1]) * (b[4] - b[2]) - i)
+
+
+def dedupe(bs):
+    # a parent and a subcategory box (Person + Man) on the same object: keep one
+    out = []
+    for b in bs:
+        if not any(o[0] == b[0] and iou(o, b) > 0.9 for o in out):
+            out.append(b)
+    return out
+
+
 def oi(src, split, quota, rng):
     boxes, has, bad = defaultdict(list), defaultdict(set), set()
     with open('%s/oi/%s-bbox.csv' % (src, split)) as f:
@@ -78,6 +103,8 @@ def oi(src, split, quota, rng):
                 bad.add(r['ImageID']); continue          # group boxes / drawings: skip the whole image
             boxes[r['ImageID']].append((c, float(r['XMin']), float(r['YMin']), float(r['XMax']), float(r['YMax'])))
             has[r['ImageID']].add(c)
+    for i in boxes:
+        boxes[i] = dedupe(boxes[i])
     ok = [i for i in has if i not in bad]
     groups = dict(package=[i for i in ok if PACKAGE in has[i]],
                   pet=[i for i in ok if PET in has[i] and PACKAGE not in has[i]],
@@ -109,8 +136,8 @@ def main(a):
         stats[split] = dict(images=len(rows), boxes=dict(zip(CLASSES, n)), images_with=dict(zip(CLASSES, imgs)))
         print(split, json.dumps(stats[split]))
     json.dump(dict(version=2, classes=CLASSES,
-                   class_sources={'person': 'COCO person, OI Person', 'pet': 'COCO cat+dog, OI Cat+Dog',
-                                  'package': 'OI Box', 'vehicle': 'COCO car/truck/bus/motorcycle, OI Car/Truck/Bus/Van/Motorcycle'},
+                   class_sources={'person': 'COCO person, OI Person/Man/Woman/Boy/Girl', 'pet': 'COCO cat+dog, OI Cat+Dog',
+                                  'package': 'OI Box', 'vehicle': 'COCO car/truck/bus/motorcycle, OI Car/Limousine/Van/Truck/Bus/Motorcycle'},
                    stats=stats), open(os.path.join(out, 'classes.json'), 'w'), indent=1)
 
 
