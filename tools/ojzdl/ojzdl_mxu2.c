@@ -697,6 +697,34 @@ size_t ojzdl_nv12_rgb_mxu2(const uint8_t *y, const uint8_t *uv, size_t w, uint8_
 /* four blocks interleaved, so the in-order core doesn't wait on each chain: block i reads its
  * window at GPR 8 + i into v(2i), v(2i + 1), its table into v(8 + 3i) .. v(10 + 3i), gathers
  * into v(20 + i); the sums reuse the window registers */
+/* One NV12 row -> interleaved Y, U, V bytes, every chroma pair used for its two pixels: a pure byte
+ * interleave, 16 pixels per pass. SHUFV selectors for output bytes 0..15, 16..31, 32..47: byte n of
+ * the luma (t) is 2n, byte n of the chroma (s) is 2n + 1. */
+static const uint8_t yuv_k[3][16] __attribute__((aligned(16))) = {
+	{ 0x00, 0x01, 0x03, 0x02, 0x01, 0x03, 0x04, 0x05, 0x07, 0x06, 0x05, 0x07, 0x08, 0x09, 0x0b, 0x0a },
+	{ 0x09, 0x0b, 0x0c, 0x0d, 0x0f, 0x0e, 0x0d, 0x0f, 0x10, 0x11, 0x13, 0x12, 0x11, 0x13, 0x14, 0x15 },
+	{ 0x17, 0x16, 0x15, 0x17, 0x18, 0x19, 0x1b, 0x1a, 0x19, 0x1b, 0x1c, 0x1d, 0x1f, 0x1e, 0x1d, 0x1f },
+};
+
+size_t ojzdl_nv12_yuv_mxu2(const uint8_t *y, const uint8_t *uv, size_t w, uint8_t *yuv)
+{
+	size_t g;
+	{
+		register const void *k __asm__("$8") = yuv_k;
+		__asm__ volatile(LU1Q(16, 0, GP0) LU1Q(17, 16, GP0) LU1Q(18, 32, GP0) : : "r"(k), "m"(yuv_k) : "memory");
+	}
+	for (g = 0; g + 16 <= w; g += 16) {
+		register const uint8_t *py __asm__("$8") = y + g;
+		register const uint8_t *pc __asm__("$9") = uv + g;
+		register uint8_t *o __asm__("$10") = yuv + 3 * g;
+		__asm__ volatile(LU1Q(0, 0, GP0) LU1Q(1, 0, GP1)
+		                 SHUFV(2, 1, 0, 16) SHUFV(3, 1, 0, 17) SHUFV(4, 1, 0, 18)
+		                 SU1Q(2, 0, GP2) SU1Q(3, 16, GP2) SU1Q(4, 32, GP2)
+		                 : : "r"(py), "r"(pc), "r"(o) : "memory");
+	}
+	return g;
+}
+
 #define HRS_LD(i) LU1Q(2 * (i), 0, GP0 + (i)) LU1Q(2 * (i) + 1, 16, GP0 + (i)) \
 	LU1Q(8 + 3 * (i), 48 * (i), GP4) LU1Q(9 + 3 * (i), 48 * (i) + 16, GP4) LU1Q(10 + 3 * (i), 48 * (i) + 32, GP4)
 #define HRS_G(i) SHUFV(20 + (i), 2 * (i) + 1, 2 * (i), 8 + 3 * (i))

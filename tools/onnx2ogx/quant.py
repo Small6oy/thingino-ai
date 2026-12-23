@@ -21,13 +21,23 @@ import onnxruntime as ort
 
 SIZE = 320
 SIZE_WH = (SIZE, SIZE)      # (width, height) of the model input; set_input() changes it for a non-square model
+YUV_IN = False              # the model's input is called yuv: images are fed as Y, U, V bytes (set_input())
 
 
 def set_input(m):
-    """take the image size from the model's input (NCHW)"""
-    global SIZE_WH
+    """take the image size from the model's input (NCHW), and whether it wants YUV"""
+    global SIZE_WH, YUV_IN
+    YUV_IN = m.graph.input[0].name == 'yuv'
     d = m.graph.input[0].type.tensor_type.shape.dim
     SIZE_WH = (d[3].dim_value, d[2].dim_value)
+
+
+def to_yuv(rgb):
+    """RGB image -> Y, U, V bytes (full range BT.601), one chroma value per 2x2 pixels, as an NV12 frame of this size"""
+    f = rgb.astype(np.float32) @ np.array([[.299, .587, .114], [-.168736, -.331264, .5], [.5, -.418688, -.081312]], np.float32).T
+    h, w = rgb.shape[:2]
+    f[..., 1:] = (f[..., 1:] + 128).reshape(h // 2, 2, w // 2, 2, 2).mean((1, 3)).repeat(2, 0).repeat(2, 1)
+    return np.clip(np.rint(f), 0, 255).astype(np.uint8)
 
 
 def load_dir(dirs):
@@ -43,7 +53,8 @@ def load_dir(dirs):
         im = Image.open(f).convert('RGB')
         if i % 4 == 3 and not os.environ.get('OGX_NOGRAY'):	# OGX_NOGRAY=1: real camera frames, as captured
             im = im.convert('L').convert('RGB')
-        out.append(np.asarray(im.resize(SIZE_WH, Image.BILINEAR)))
+        a = np.asarray(im.resize(SIZE_WH, Image.BILINEAR))
+        out.append(to_yuv(a) if YUV_IN else a)
     return out
 
 

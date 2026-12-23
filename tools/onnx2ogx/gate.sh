@@ -144,6 +144,9 @@ stage_synth() {
 	need_images
 	build_ogx ogx
 	python3 "$HERE/synth_test.py" "$CAL" "$EVAL" "$OGX/ogx" "$(echo "$ENGINES" | tr ' ' ',' | sed 's/mxu2-ref,\{0,1\}//; s/,$//')" | tail -n 18
+	make -s -C "$OGX" ogxdec
+	python3 "$HERE/decl_test.py" "$OGX/ogxdec" | tail -n 2
+	python3 "$HERE/rv_test.py" "$OGX/ogx" | tail -n 2
 }
 
 stage_mx2test() {

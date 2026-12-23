@@ -4,7 +4,9 @@
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE		/* MAP_ANONYMOUS (the model blob is an anonymous mapping: see ogx_alloc_blob) */
+#endif
 #define _DARWIN_C_SOURCE	/* the same on a macOS host build */
 #include <stdio.h>
 #include <stdlib.h>

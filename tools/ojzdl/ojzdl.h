@@ -80,6 +80,9 @@ int ojzdl_resize_rows(ojzdl_resize *r, const uint8_t *(*get_row)(void *ctx, int 
  * u, v = chroma - 128, each clamped to 0..255. Identical bytes to converting
  * the frame row by row and calling ojzdl_resize_rows. */
 int ojzdl_resize_nv12(ojzdl_resize *r, const uint8_t *nv12, uint8_t *dst);
+/* The same resize without the colour conversion, for a model whose input is YUV: dst is Y, U, V
+ * interleaved, one triple per pixel (an NV12 chroma pair serves its 2x2 pixels before the resize). */
+int ojzdl_resize_nv12_yuv(ojzdl_resize *r, const uint8_t *nv12, uint8_t *dst);
 
 #ifdef __cplusplus
 }
