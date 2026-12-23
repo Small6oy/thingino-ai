@@ -352,13 +352,16 @@ def convert(path, until, size, scales, act='pwl', qmax=255, i16_budget=False):
             if n.act in ('relu', 'lin'):
                 # QSUM: integer T per channel with 4 s_acc / T = s_out / ... : pick T = floor(4 s_out / (s_in sw)), widen sw to match
                 T = np.maximum(np.floor(4 * s_out / (s_in * sw)), 1).astype(np.int64)
+                # a dense 3x3 needs the budget per kernel row only: the T31 kernel keeps one 16-bit sum per
+                # row and widens it to int32 before the next (conv_mxu2.c, nseg 3)
+                k3rows = (not n.dw) and kh == 3 and kw == 3
                 if i16_budget and x_span <= 127:
                     w_budget = 65535 // max(x_span, 1)
                     for ch in range(oc):
                         while T[ch] > 1:
                             sw_c = 4.0 * s_out / (s_in * T[ch])
                             wq_c = np.clip(np.rint(W[ch] / sw_c), -127, 127).astype(np.int64)
-                            s_abs = int(np.abs(wq_c).sum())
+                            s_abs = int(np.abs(wq_c).sum((0, 2)).max()) if k3rows else int(np.abs(wq_c).sum())
                             if s_abs <= w_budget:
                                 break
                             need = max(1, int(np.floor(T[ch] * w_budget / s_abs)))
@@ -383,8 +386,9 @@ def convert(path, until, size, scales, act='pwl', qmax=255, i16_budget=False):
                 if i16_budget:
                     _, oh_w = shp[n.out][2], shp[n.out][3]
                     macs = int(oh_w * shp[n.out][2] * oc * (ic // (oc if n.dw else 1)) * kh * kw)
-                    max_sabs = int(np.abs(wq.astype(np.int64)).reshape(oc, -1).sum(1).max())
-                    fits_i16 = (x_hi <= 127) and (x_span * max_sabs <= 65535)
+                    wabs = np.abs(wq.astype(np.int64))
+                    max_sabs = int(wabs.sum((1, 3)).max()) if k3rows else int(wabs.reshape(oc, -1).sum(1).max())
+                    fits_i16 = (not k3rows or (ic % 16 == 0 and oc % 32 == 0)) and (x_hi <= 127) and (x_span * max_sabs <= 65535)
                     I16REPORT.append((n.name, macs, fits_i16, x_hi, x_span * max_sabs))
                 QREPORT.append((n.name, int(T.min()), int(T.max()), zp_out, post is not None))
                 if n.dw:

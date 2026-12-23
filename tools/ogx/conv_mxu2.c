@@ -391,6 +391,47 @@ static void fill_3x3_row(int8_t *dst, const uint8_t *x, int H, int W, int ic, in
 		memset(dst + min_valid, 0, rs - min_valid);
 }
 
+#if CONV_HAVE_MXU2
+/* Dense 3x3 through ojzdl_k3_dadds_qs_mxu2 (modular int16 DADDS.h, 4 px x 32 outputs): bands of
+ * output rows whose raw input rows (padding included) fit K3_BAND bytes, so every output group
+ * sweeps a band from L1. Rows too long for three in a band take one output row at a time from the
+ * heap. Not inlined: its band and conv_3x3_ring's need not be on the stack together. 0 done,
+ * -1 not taken (no memory). */
+#define K3_BAND 16384
+static __attribute__((noinline)) int conv_3x3_dadds(const struct mx2qs *qs, int stride, int pad, int pad_x, int padval, int oc, int ic,
+						    const uint8_t *x, int H, int W, uint8_t *q, int qstride)
+{
+	int OH = (H + 2 * pad + pad_x - 3) / stride + 1, OW = (W + 2 * pad + pad_x - 3) / stride + 1;
+	int max_ix = (OW - 1) * stride + 2 - pad, pad_l = pad, pad_r = max_ix >= W ? max_ix - (W - 1) : 0;
+	size_t rs = (size_t)(W + pad_l + pad_r) * (size_t)ic;
+	int rows = (int)(K3_BAND / rs), R = rows >= 3 ? (rows - 3) / stride + 1 : 1;
+	uint8_t sbuf[K3_BAND], *heap = rows >= 3 ? NULL : malloc(3 * rs), *band = heap ? heap : sbuf;
+
+	if (rows < 3 && !heap)
+		return -1;
+	for (int oy0 = 0; oy0 < OH; oy0 += R) {
+		int r = OH - oy0 < R ? OH - oy0 : R, nin = (r - 1) * stride + 3, iy0 = oy0 * stride - pad;
+
+		for (int k = 0; k < nin; k++) {
+			uint8_t *d = band + (size_t)k * rs;
+			int iy = iy0 + k;
+
+			if (iy < 0 || iy >= H) {
+				memset(d, padval, rs);
+				continue;
+			}
+			memset(d, padval, (size_t)pad_l * (size_t)ic);
+			memcpy(d + (size_t)pad_l * (size_t)ic, x + (size_t)iy * (size_t)W * (size_t)ic, (size_t)W * (size_t)ic);
+			memset(d + (size_t)(pad_l + W) * (size_t)ic, padval, (size_t)pad_r * (size_t)ic);
+		}
+		ojzdl_k3_dadds_qs_mxu2(band, rs, r, OW, stride, ic, qs->wp16, oc, qs->nseg, qs->mid16, qs->bfp_mid, qs->rcpp, qs->lo, qs->hi,
+				       q + (size_t)oy0 * (size_t)OW * (size_t)qstride, (size_t)qstride);
+	}
+	free(heap);
+	return 0;
+}
+#endif
+
 static void conv_3x3_ring(const struct mx2conv *c, int stride, int pad, int pad_x, int padval, int oc, int ic,
 			  const uint8_t *x, int H, int W, int32_t *S, int8_t *xs, int32_t *acc,
 			  const int32_t *bf, const float *rcp, const struct mx2rq *rq, uint8_t *q, int qps)
@@ -623,6 +664,11 @@ static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int p
 		for (int o = 0; o < oc; o++)
 			bf[o] = (int32_t)((uint32_t)rq->B[o] + (uint32_t)c->fold[o]);
 	}
+#if CONV_HAVE_MXU2
+	if (kh == 3 && kw == 3 && ps == ic && rq && rq->qsum && rq->qs && rq->qs->dadds_ok && rq->qs->taps == 9 && (qstride & 15) == 0 &&
+	    ((uintptr_t)q & 15) == 0 && use_dadds() && conv_3x3_dadds(rq->qs, stride, pad, pad_x, padval, oc, ic, x, H, W, q, qstride) == 0)
+		return;
+#endif
 	if (kh == 3 && kw == 3 && ps == ic) {
 		conv_3x3_ring(c, stride, pad, pad_x, padval, oc, ic, x, H, W, S, xs, acc, bf, rcp_use, rq, q, qps);
 		return;
@@ -630,7 +676,7 @@ static void conv_impl(const struct mx2conv *c, int kh, int kw, int stride, int p
 	long p0_start = 0;
 
 #if CONV_HAVE_MXU2
-	if (direct && rq && rq->qsum && rq->qs && rq->qs->dadds_ok && npx >= 4 && use_dadds()) {
+	if (direct && rq && rq->qsum && rq->qs && rq->qs->dadds_ok && rq->qs->taps == 1 && npx >= 4 && use_dadds()) {
 		long n4 = (long)ojzdl_pw_dadds_qs_mxu2(x, (size_t)npx, ic, rq->qs->wp16, oc,
 						       rq->qs->mid16, rq->qs->bfp_mid, rq->qs->rcpp,
 						       rq->qs->lo, rq->qs->hi, q, (size_t)qstride);
@@ -1364,12 +1410,13 @@ static int qs_fit_rcp(int32_t T, int hi, float *out_rcp)
 }
 
 /* Exact accumulation range [smin, smax] of one output channel over n = taps*ic int8 weights with x in [x_lo, x_hi]. */
-static void qs_chan_span(const int8_t *w, int o, int n, int x_lo, int x_hi, int64_t *smin, int64_t *smax)
+#define QS_W(o, k) w[((long)((k) / ic) * oc + (o)) * ic + (k) % ic]
+static void qs_chan_span(const int8_t *w, int o, int oc, int ic, int k0, int n, int x_lo, int x_hi, int64_t *smin, int64_t *smax)
 {
 	int64_t lo = 0, hi = 0;
 
-	for (int i = 0; i < n; i++) {
-		int64_t wv = w[(long)o * n + i];
+	for (int i = k0; i < k0 + n; i++) {
+		int64_t wv = QS_W(o, i);
 
 		if (wv >= 0)
 			lo += wv * x_lo, hi += wv * x_hi;
@@ -1403,50 +1450,66 @@ int mx2_qsum_prepare(struct mx2qs *qs, const int8_t *w, int taps, int oc, int ic
 	}
 	qs->fit = 1;
 	qs->x_lo = x_lo, qs->x_hi = x_hi;
-	if (taps == 1 && (ic & 15) == 0 && (oc & 15) == 0 && x_lo >= 0 && x_hi <= 127 && x_lo <= x_hi) {
-		int64_t *mid = malloc(sizeof(int64_t) * (size_t)oc);
-		int fit16 = mid != NULL;
+	/* 1x1 (K = ic) or dense 3x3 (K = 9 ic, (ky, kx, ci) order; w is [tap][oc][ic]). A dense 3x3 whose
+	 * whole sum does not fit 16 bits may still fit per kernel row: nseg 3 keeps one mid per row and
+	 * the kernel widens each row into int32 before the next. */
+	if ((taps == 1 || (taps == 9 && (oc & 31) == 0)) && (ic & 15) == 0 && (oc & 15) == 0 && x_lo >= 0 && x_hi <= 127 &&
+	    x_lo <= x_hi) {
+		int64_t *mid = malloc(sizeof(int64_t) * 3 * (size_t)oc);
+		int fit16 = 0, K = taps * ic, nseg = 1;
 
-		for (int o = 0; fit16 && o < oc; o++) {
-			int64_t smin, smax;
+		for (nseg = 1; mid && !fit16 && nseg <= (taps == 9 ? 3 : 1); nseg += 2) {
+			int L = K / nseg;
 
-			qs_chan_span(w, o, ic, x_lo, x_hi, &smin, &smax);
-			if (smax - smin > 65535)
-				fit16 = 0;
-			else
-				mid[o] = (smin + smax + 1) >> 1;
+			fit16 = 1;
+			for (int o = 0; fit16 && o < oc; o++)
+				for (int sg = 0; fit16 && sg < nseg; sg++) {
+					int64_t smin, smax;
+
+					qs_chan_span(w, o, oc, ic, sg * L, L, x_lo, x_hi, &smin, &smax);
+					if (smax - smin > 65535)
+						fit16 = 0;
+					else
+						mid[(size_t)sg * oc + o] = (smin + smax + 1) >> 1;
+				}
 		}
+		nseg -= 2;
 		if (fit16) {
 			void *wp = NULL;
 
-			if (posix_memalign(&wp, 16, (size_t)oc * (size_t)ic))
+			if (posix_memalign(&wp, 16, (size_t)oc * (size_t)K))
 				return free(mid), mx2_qsum_free(qs), -1;
 			qs->wp16 = wp;
-			qs->mid16 = malloc(sizeof(int16_t) * (size_t)oc);
+			qs->mid16 = malloc(sizeof(int16_t) * (size_t)nseg * (size_t)oc);
 			qs->bfp_mid = malloc(sizeof(int32_t) * (size_t)oc);
 			qs->rcpp = malloc(sizeof(float) * (size_t)oc);
 			if (!qs->mid16 || !qs->bfp_mid || !qs->rcpp)
 				return free(mid), mx2_qsum_free(qs), -1;
 			for (int og = 0; og < oc / 16; og++)
-				for (int p = 0; p < ic / 2; p++)
+				for (int p = 0; p < K / 2; p++)
 					for (int h = 0; h < 2; h++)
 						for (int k = 0; k < 8; k++) {
 							int co = og * 16 + h * 8 + k;
-							int8_t *dst = qs->wp16 + ((size_t)og * (size_t)(ic / 2) + (size_t)p) * 32 + h * 16 + k * 2;
+							int8_t *dst = qs->wp16 + ((size_t)og * (size_t)(K / 2) + (size_t)p) * 32 + h * 16 + k * 2;
 
-							dst[0] = w[(long)co * ic + 2 * p];
-							dst[1] = w[(long)co * ic + 2 * p + 1];
+							dst[0] = QS_W(co, 2 * p);
+							dst[1] = QS_W(co, 2 * p + 1);
 						}
-			for (int o = 0; o < oc; o++)
-				qs->mid16[o] = (int16_t)mid[o];
+			for (int i = 0; i < nseg * oc; i++)
+				qs->mid16[i] = (int16_t)mid[i];
 			for (int og = 0; og < oc / 16; og++)
 				for (int k = 0; k < 16; k++) {
 					int co = og * 16 + perm[k];
+					int64_t msum = 0;
 
-					qs->bfp_mid[og * 16 + k] = (int32_t)((int64_t)B[co] + 128LL * T[co] + 4LL * mid[co]);
+					for (int sg = 0; sg < nseg; sg++)
+						msum += mid[(size_t)sg * oc + co];
+					qs->bfp_mid[og * 16 + k] = (int32_t)((int64_t)B[co] + 128LL * T[co] + 4LL * msum);
 					qs->rcpp[og * 16 + k] = qs->rcp[co];
 				}
 			qs->dadds_ok = 1;
+			qs->taps = taps;
+			qs->nseg = nseg;
 		}
 		free(mid);
 	}

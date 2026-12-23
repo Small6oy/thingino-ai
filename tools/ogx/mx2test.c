@@ -157,6 +157,110 @@ static int dadds_dw_case(int oc, int st, int pad, int padx, int H, int W, int lo
 	return nbad;
 }
 
+/* dense 3x3 through ojzdl_k3_dadds_qs_mxu2: nseg 1 spends the whole int16 span over the 9 ic taps, nseg 3 spends it
+ * in every kernel row (so the whole sum does not fit and only the per-row kernel can take it); sums from the int32
+ * mx2_conv path, requant by nna_requant_qsum_ref. A third of the pixels follow the signs of one output's weights, 3 x 3
+ * pixels in step with its taps, so some windows reach the ends of the span (sums that wrap around int16) */
+static int dadds_k3_case(int ic, int oc, int st, int pad, int padx, int padval, int H, int W, int x_lo, int x_hi, int lo, int hi,
+			 int qps, int nseg)
+{
+	int OH = (H + 2 * pad + padx - 3) / st + 1, OW = (W + 2 * pad + padx - 3) / st + 1, npx = OH * OW;
+	int ch_off = qps ? 16 : 0, out_s = qps ? qps : oc, nbad, K = 9 * ic, span = x_hi - x_lo;
+	int8_t *w = malloc((size_t)K * oc);
+	uint8_t *x = malloc((size_t)H * W * ic), *qa = malloc((size_t)npx * oc), *qb0 = malloc((size_t)npx * out_s + GUARD + 16);
+	uint8_t *qb = (uint8_t *)(((uintptr_t)qb0 + 15) & ~(uintptr_t)15), post[256];
+	int32_t *S = malloc(sizeof(int32_t) * (size_t)npx * oc), *B = malloc(sizeof(int32_t) * (size_t)oc), *T = malloc(sizeof(int32_t) * (size_t)oc);
+	const uint8_t *pt = clamp_post(post, lo, hi);
+	struct mx2conv mc;
+	struct mx2qs qs;
+	char what[128];
+
+	for (int o = 0; o < oc; o++) {
+		int wsum = 0, L = K / nseg;
+
+		for (int sg = 0; sg < nseg; sg++) {
+			int rem = 65535 / span - (int)(rnd() % 8);	/* spend each segment's span (up to 65535) */
+
+			for (int k = 0; k < L; k++) {
+				int max_a = rem / (L - k), mag, neg, kk = sg * L + k;
+				int8_t v = 0;
+
+				if (max_a > 0) {
+					mag = 1 + (int)(rnd() % (unsigned)(max_a > 127 ? 127 : max_a));
+					neg = (o & 1) ? (kk % 5 != 0) : (kk % 7 == 0);
+					v = (int8_t)(neg ? -mag : mag);
+				}
+				w[((long)(kk / ic) * oc + o) * ic + kk % ic] = v;
+				rem -= v < 0 ? -v : v;
+				wsum += v;
+			}
+		}
+		T[o] = (600 + (int32_t)(rnd() % 1200)) * nseg;
+		B[o] = -2 * wsum * (x_lo + x_hi) + ((int32_t)(rnd() % 96) - 16) * T[o];	/* codes around -16..79 at mid-span */
+	}
+	for (long i = 0; i < (long)H * W * ic; i++)
+		x[i] = (uint8_t)(rnd() % 4 == 0 ? (rnd() & 1 ? x_lo : x_hi) : x_lo + (int)(rnd() % (unsigned)(span + 1)));
+	for (int py = 0; py < H; py++)
+		for (int px = 0; px < W; px++) {
+			int o = (py / 3 * 7 + px / 3) % oc, tap = py % 3 * 3 + px % 3;
+
+			for (int i = 0; (py / 3 + px / 3) % 3 == 0 && i < ic; i++)
+				x[((long)py * W + px) * ic + i] = (uint8_t)((w[((long)tap * oc + o) * ic + i] < 0) != (px / 3 % 2) ? x_lo : x_hi);
+		}
+	snprintf(what, sizeof(what), "dadds k3 ic %d oc %d st %d pad %d+%d (%d) %dx%d x [%d, %d] out [%d, %d] qps %d nseg %d", ic, oc, st,
+		 pad, padx, padval, H, W, x_lo, x_hi, lo, hi, qps, nseg);
+	if (mx2_prepare(&mc, w, 3, 3, oc, ic) || !mx2_qsum_safe(w, 9, oc, ic, B, T) ||
+	    mx2_qsum_prepare(&qs, w, 9, oc, ic, B, T, pt, x_lo, x_hi) || !qs.fit || !qs.dadds_ok || qs.taps != 9 || qs.nseg != nseg) {
+		printf("%s: not on the DADDS.h path (fit %d dadds %d nseg %d)\n", what, qs.fit, qs.dadds_ok, qs.nseg);
+		exit(1);
+	}
+	void *sc = malloc(mx2_scratch_bytes(&mc, oc));
+	struct mx2rq rq = { B, NULL, NULL, 1, T, pt, 0.0f, 0, NULL, &qs, 0 };
+
+	mx2_conv(&mc, 3, 3, st, pad, padx, x_lo, oc, ic, x, H, W, ic, S, sc);
+	nna_requant_qsum_ref(S, npx, oc, B, T, pt, qa);
+	memset(qb, 0xa5, (size_t)npx * out_s + GUARD);
+	mx2_conv_lut(&mc, 3, 3, st, pad, padx, x_lo, oc, ic, x, H, W, ic, &rq, qb + ch_off, qps, sc);
+	nbad = out_check(what, qb, qa, npx, oc, qps, ch_off);
+	mx2_qsum_free(&qs), mx2_free(&mc);
+	free(sc), free(w), free(x), free(qa), free(qb0), free(S), free(B), free(T);
+	return nbad;
+}
+
+/* where the 16-bit fit ends: x in [0, 127], so a channel spans 127 * sum|w|: 516 * 127 = 65532 fits, 517 * 127 does not. The whole
+ * sum decides between nseg 1 and 3, the largest kernel row between nseg 3 and not taken */
+static int dadds_k3_limit(void)
+{
+	static const struct { int row[3], ok, nseg; } c[] = {
+		{ { 172, 172, 172 }, 1, 1 }, { { 172, 172, 173 }, 1, 3 }, { { 516, 516, 516 }, 1, 3 },
+		{ { 517, 0, 0 }, 0, 0 }, { { 0, 517, 0 }, 0, 0 }, { { 0, 0, 517 }, 0, 0 },
+	};
+	enum { IC = 16, OC = 32 };
+	int bad = 0;
+
+	for (size_t k = 0; k < sizeof(c) / sizeof(*c); k++) {
+		int8_t w[9 * OC * IC] = { 0 };
+		int32_t B[OC] = { 0 }, T[OC];
+		struct mx2qs qs;
+
+		for (int o = 0; o < OC; o++)
+			T[o] = 1000;
+		for (int r = 0; r < 3; r++)		/* only output 17 is near the limit */
+			for (int left = c[k].row[r], i = 0; left > 0; i++) {
+				int m = left > 100 ? 100 : left, tap = r * 3 + i % 3;
+
+				w[(tap * OC + 17) * IC + i / 3] = (int8_t)(i & 1 ? -m : m), left -= m;
+			}
+		if (mx2_qsum_prepare(&qs, w, 9, OC, IC, B, T, NULL, 0, 127) || !qs.fit || qs.dadds_ok != c[k].ok || (c[k].ok && qs.nseg != c[k].nseg)) {
+			printf("dadds k3 limit, rows %d %d %d: taken %d nseg %d, want %d %d\n", c[k].row[0], c[k].row[1], c[k].row[2], qs.dadds_ok, qs.nseg,
+			       c[k].ok, c[k].nseg);
+			bad++;
+		}
+		mx2_qsum_free(&qs);
+	}
+	return bad;
+}
+
 static int dadds_shapes_test(int *ncases)
 {
 	/* output ranges: full, lo > 0, hi = 0 (rcp 0: every output 0) */
@@ -202,6 +306,31 @@ static int dadds_shapes_test(int *ncases)
 		for (int st = 1; st <= 2; st++)
 			for (int r = 0; r < 3; r++, n++)
 				nbad += dadds_dw_case(dw_more[a][0], st, 1, 0, 4, dw_more[a][1], los[r], his[r], r == 2 ? dw_more[a][0] + 40 : 0);
+	/* dense 3x3: ic, oc (32-output pairs: 1..4), both strides, symmetric and bottom/right padding, pixel tails
+	 * (npx % 4 != 0, also blocks that straddle output rows), bands of several rows and of one (rows over 16 KB:
+	 * ic 128 x W 140), both segment modes, a padding code inside the range (x_lo 5), aligned channel offsets */
+	static const int k3_ics[] = { 16, 32, 64, 128 }, k3_ocs[] = { 32, 64, 96, 128 };
+	static const int k3_hw[][2] = { { 5, 7 }, { 9, 13 }, { 14, 24 }, { 3, 140 } };
+	for (size_t a = 0; a < sizeof(k3_ics) / sizeof(*k3_ics); a++)
+		for (size_t b = 0; b < sizeof(k3_ocs) / sizeof(*k3_ocs); b++)
+			for (int st = 1; st <= 2; st++)
+				for (size_t c = 0; c < sizeof(k3_hw) / sizeof(*k3_hw); c++)
+					for (int sg = 1; sg <= 3; sg += 2, n++) {
+						int r = n % 3, pad = (n % 5) ? 1 : 0, padx = pad ? 0 : 1, x_lo = (n % 7 == 3) ? 5 : 0;
+
+						nbad += dadds_k3_case(k3_ics[a], k3_ocs[b], st, pad, padx, x_lo, k3_hw[c][0], k3_hw[c][1], x_lo,
+								      x_lo ? 70 : 63, los[r], his[r], (n % 4 == 3) ? k3_ocs[b] + 32 : 0, sg);
+					}
+	/* fewer than 4 output pixels, one column, padding 2, on both sides and more below / right, none; a padding code inside the
+	 * range; an output stride the kernel does not take (the int32 path must do it) */
+	static const struct { int st, pad, padx, H, W, qx; } odd[] = {
+		{ 1, 0, 0, 3, 3, 0 }, { 1, 0, 0, 5, 3, 0 }, { 1, 0, 0, 3, 5, 32 }, { 1, 1, 0, 1, 1, 0 }, { 1, 1, 0, 7, 1, 0 }, { 2, 1, 1, 6, 6, 0 },
+		{ 1, 2, 0, 5, 6, 32 }, { 2, 2, 0, 7, 5, 0 }, { 1, 0, 0, 9, 11, 0 }, { 2, 0, 0, 9, 11, 0 }, { 1, 1, 0, 6, 7, 40 },
+	};
+	for (size_t k = 0; k < sizeof(odd) / sizeof(*odd); k++)
+		for (int sg = 1; sg <= 3; sg += 2, n++)
+			nbad += dadds_k3_case(32, 64, odd[k].st, odd[k].pad, odd[k].padx, 9, odd[k].H, odd[k].W, 3, 66, 0, 63, odd[k].qx ? 64 + odd[k].qx : 0, sg);
+	nbad += dadds_k3_limit(), n += 6;
 	*ncases = n;
 	return nbad;
 }
