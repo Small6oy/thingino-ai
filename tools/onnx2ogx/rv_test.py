@@ -5,7 +5,8 @@
   rv_test.py ogx_binary
 1. the exported ONNX equals the net it was made from (convs, bilinear x2 and all, written out in NumPy), for the RGB and the YUV input: exactly at
    the first conv, and at the heads away from the border ring where the x2 differs;
-2. both convert --strict with --target t31, and `ogx -e cpu` and `-e mxu2-ref` give the NumPy golden's bytes."""
+2. both convert --strict with --target t31, and `ogx -e cpu` and `-e mxu2-ref` give the NumPy golden's bytes;
+3. the runtime refuses that model at load, by name, when an op's own fields or shapes are wrong (a file is not trusted)."""
 import os, subprocess, sys, tempfile
 import numpy as np
 import onnx, onnxruntime as ort
@@ -64,6 +65,24 @@ def direct(g, w, planes):
     return [t[1]] + [t[o] for o in g['outputs']]
 
 
+def damaged(exe, t):
+    up = next(i for i, o in enumerate(ogx.read(t + '/m.ogx').ops) if o.type == ogx.T_RESIZE)
+    P = lambda i, **k: lambda m: m.ops[i].__dict__.update(k)
+    for name, edit, want in (
+            ('one-input add', P(up, type=ogx.T_ADD, attr=[1, 1, 0, 1]), 'add'), ('avgpool stride 0', P(up, type=ogx.T_AVGPOOL, stride=0, attr=[0] * 4), 'avgpool'),
+            ('slice past the end', P(up, type=ogx.T_SLICE, attr=[0x7ffffff0, 32, 0, 0]), 'slice range'), ('resize x3', P(up, attr=[3, 0, 0, 0]), 'resize'),
+            ('conv extra padding', P(1, attr=[1 << 30, 0, 0, 0]), 'conv padding'), ('conv pad value', P(1, padval=-5), 'conv padding'),
+            ('conv output height', lambda m: m.tensors[m.ops[1].out[0]].dims.__setitem__(1, 7), 'conv shape'),
+            ('concat channels', lambda m: m.tensors[m.ops[up + 2].out[0]].dims.__setitem__(3, 65), 'concat channels')):
+        m = ogx.read(t + '/m.ogx')
+        assert m.ops[up + 2].type == ogx.T_CONCAT
+        edit(m)
+        ogx.write(m, t + '/bad.ogx')
+        r = subprocess.run([exe, t + '/bad.ogx', t + '/in', t + '/o'], capture_output=True, text=True)
+        assert r.returncode > 0 and want in r.stderr.splitlines()[0], (name, r.returncode, r.stderr[:200])
+    print('8 damaged models refused at load')
+
+
 def main():
     exe = os.path.abspath(sys.argv[1])
     g, w = net()
@@ -99,6 +118,7 @@ def main():
                     if q.flags & 2:
                         assert open(t + '/o.%d' % i, 'rb').read() == np.asarray(gold[i], '<f4').tobytes(), (e, q.name)
             print('%s input: ONNX = the net (largest difference %.1e), cpu and mxu2-ref = golden' % ('YUV' if yuv else 'RGB', max(d[0].max(), d[2].max())))
+        damaged(exe, t)
     print('ok')
 
 
