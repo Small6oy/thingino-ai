@@ -9,7 +9,7 @@ and the host. Overview: [docs/ogx.md](../../docs/ogx.md); format: [ogx-format.md
 | `quant.py`, `silu_table.py`, `ogx.py` | calibration and activation tables; blob writer/reader and the NumPy golden executor |
 | `mkpackage.py` | `build` / `verify` a model package |
 | `inventory.py` | op histogram, MACs and ops outside the supported set, for a model you have not converted yet |
-| `rv_onnx.py`, `rv_test.py`, `decl_test.py` | RV net (graph + weights) -> float ONNX with RGB or YUV input and nearest x2 + blur; tests of that and of the anchor-free C decode (no model needed; `gate.sh synth`) |
+| `rv_onnx.py`, `rv_test.py`, `decl_test.py` | RV net (graph + weights) -> float ONNX with RGB input and nearest x2 + blur; tests of that and of the anchor-free C decode (no model needed; `gate.sh synth`) |
 | `gate.sh` | the regression gate, in named stages (`gate.sh list`): `quick` needs no models or datasets, `full` runs everything on the real models and image sets |
 | `fetch_inputs.sh`, `requirements.txt` | downloads (sha256-checked) the models, the QEMU oracle source and the COCO image sets; pinned Python packages |
 | `synth_test.py`, `dec_test.py`, `dec5_test.py`, `yolox_dec.py`, `ogx_cmp.py`, `silu_cmp.*`, `evalsim.py`, `fetch_eval.py` | what the gate imports or runs |

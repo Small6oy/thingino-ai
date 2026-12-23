@@ -700,19 +700,7 @@
      "mean": 0.836
     }
    },
-   "alternates": [
-    {
-     "path": "ogx/detect-rv_e90-person-pet-vehicle-384x224/v1/runs/yuv",
-     "md5": "fe91ae1612967cd0a386a0453c2e1b1d",
-     "machine": "the same weights with a YUV input (input tensor named yuv), for a runtime that feeds NV12 directly; same time",
-     "ap50": {
-      "person": 0.751,
-      "pet": 0.509,
-      "vehicle": 0.829,
-      "mean": 0.696
-     }
-    }
-   ]
+   "alternates": []
   },
   {
    "id": "ogx/detect-rv_e90-person-pet-vehicle-224x128/v1",
@@ -759,19 +747,7 @@
      "mean": 0.836
     }
    },
-   "alternates": [
-    {
-     "path": "ogx/detect-rv_e90-person-pet-vehicle-224x128/v1/runs/yuv",
-     "md5": "170ca1c128f0029680b764503a0ae1d6",
-     "machine": "the same weights with a YUV input (input tensor named yuv), for a runtime that feeds NV12 directly; same time",
-     "ap50": {
-      "person": 0.751,
-      "pet": 0.509,
-      "vehicle": 0.829,
-      "mean": 0.696
-     }
-    }
-   ]
+   "alternates": []
   }
  ]
 }

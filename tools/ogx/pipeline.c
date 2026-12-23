@@ -205,7 +205,6 @@ int main(int argc, char **argv)
 	}
 
 	uint8_t *rgb = alloc64(in.bytes);
-	int yuv = !strcmp(in.name, "yuv");	/* a model that takes YUV says so in its input's name */
 
 	if (!rgb)
 		return fprintf(stderr, "out of memory\n"), 1;
@@ -220,7 +219,7 @@ int main(int argc, char **argv)
 		double t0 = now_ms(), t1, t2, t3;
 		const void *inp[1] = { rgb };
 
-		if ((yuv ? ojzdl_resize_nv12_yuv : ojzdl_resize_nv12)(rs, fr + (size_t)(f % K) * fsz, rgb))
+		if (ojzdl_resize_nv12(rs, fr + (size_t)(f % K) * fsz, rgb))
 			return fprintf(stderr, "resize failed\n"), 1;
 		t1 = now_ms();
 		if (nn_run(h, inp, outs))
@@ -270,7 +269,7 @@ int main(int argc, char **argv)
 		}
 	}
 	int n = nfr - 1;
-	static const char *nm[NSTAGE] = { "preprocess (NV12 -> input, resize)", "nn_run", "decode + NMS", "total" };
+	static const char *nm[NSTAGE] = { "preprocess (NV12 -> RGB, resize)", "nn_run", "decode + NMS", "total" };
 	if (ltrb)
 		printf("ltrb decode: %d levels from stride %d, %d classes (conf %.2f, iou 0.45)\n", no, stride[0], nc, conf);
 	else

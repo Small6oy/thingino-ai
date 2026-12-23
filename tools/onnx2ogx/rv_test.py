@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: MIT
 """rv_onnx.py on a small random net, no model or dataset needed:
   rv_test.py ogx_binary
-1. the exported ONNX equals the net it was made from (convs, bilinear x2 and all, written out in NumPy), for the RGB and the YUV input: exactly at
-   the first conv, and at the heads away from the border ring where the x2 differs;
-2. both convert --strict with --target t31, and `ogx -e cpu` and `-e mxu2-ref` give the NumPy golden's bytes;
+1. the exported ONNX equals the net it was made from (convs, bilinear x2 and all, written out in NumPy): exactly at the first conv, and at the heads
+   away from the border ring where the x2 differs;
+2. it converts --strict with --target t31, and `ogx -e cpu` and `-e mxu2-ref` give the NumPy golden's bytes;
 3. the runtime refuses that model at load, by name, when an op's own fields or shapes are wrong (a file is not trusted)."""
 import os, subprocess, sys, tempfile
 import numpy as np
@@ -95,29 +95,27 @@ def main():
         os.mkdir(t + '/cal')
         for i in range(8):
             Image.fromarray(np.roll(img, 13 * i, 1)).save(t + '/cal/%d.png' % i)
-        for yuv in (False, True):
-            m = rv_onnx.build(g, w, W, H, True, yuv)
-            onnx.save(m, t + '/m.onnx')
-            m.graph.output.append(onnx.ValueInfoProto(name='t1'))
-            x = (f if yuv else img.astype(np.float64)) / 255
-            got = ort.InferenceSession(m.SerializeToString()).run(['t1', 'ltrb16', 'ltrb32'], {m.graph.input[0].name: x.transpose(2, 0, 1)[None].astype(np.float32)})
-            d = [np.abs(a[0] - b) for a, b in zip(got, want)]
-            assert d[0].max() < 1e-4 and d[2].max() < 1e-3 and d[1][:, 1:-1, 1:-1].max() < 1e-3, [float(v.max()) for v in d]
-            r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'convert.py'), t + '/m.onnx', t + '/m.ogx', '--cal', t + '/cal',
-                                '--eval', t + '/cal', '--check', '1', '--strict', '--target', 't31'], capture_output=True, text=True)
-            assert r.returncode == 0, r.stdout + r.stderr
-            quant.set_input(m)
-            code = quant.load_dir(t + '/cal')[1]
-            assert quant.YUV_IN == yuv
-            code.tofile(t + '/in')
-            model = ogx.read(t + '/m.ogx')
-            gold = ogx.run(model, {0: code})
-            for e in ('cpu', 'mxu2-ref'):
-                subprocess.run([exe, '-e', e, t + '/m.ogx', t + '/in', t + '/o'], check=True, capture_output=True)
-                for i, q in enumerate(model.tensors):
-                    if q.flags & 2:
-                        assert open(t + '/o.%d' % i, 'rb').read() == np.asarray(gold[i], '<f4').tobytes(), (e, q.name)
-            print('%s input: ONNX = the net (largest difference %.1e), cpu and mxu2-ref = golden' % ('YUV' if yuv else 'RGB', max(d[0].max(), d[2].max())))
+        m = rv_onnx.build(g, w, W, H)
+        onnx.save(m, t + '/m.onnx')
+        m.graph.output.append(onnx.ValueInfoProto(name='t1'))
+        x = img.astype(np.float64) / 255
+        got = ort.InferenceSession(m.SerializeToString()).run(['t1', 'ltrb16', 'ltrb32'], {m.graph.input[0].name: x.transpose(2, 0, 1)[None].astype(np.float32)})
+        d = [np.abs(a[0] - b) for a, b in zip(got, want)]
+        assert d[0].max() < 1e-4 and d[2].max() < 1e-3 and d[1][:, 1:-1, 1:-1].max() < 1e-3, [float(v.max()) for v in d]
+        r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'convert.py'), t + '/m.onnx', t + '/m.ogx', '--cal', t + '/cal',
+                            '--eval', t + '/cal', '--check', '1', '--strict', '--target', 't31'], capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout + r.stderr
+        quant.set_input(m)
+        code = quant.load_dir(t + '/cal')[1]
+        code.tofile(t + '/in')
+        model = ogx.read(t + '/m.ogx')
+        gold = ogx.run(model, {0: code})
+        for e in ('cpu', 'mxu2-ref'):
+            subprocess.run([exe, '-e', e, t + '/m.ogx', t + '/in', t + '/o'], check=True, capture_output=True)
+            for i, q in enumerate(model.tensors):
+                if q.flags & 2:
+                    assert open(t + '/o.%d' % i, 'rb').read() == np.asarray(gold[i], '<f4').tobytes(), (e, q.name)
+        print('ONNX = the net (largest difference %.1e), cpu and mxu2-ref = golden' % max(d[0].max(), d[2].max()))
         damaged(exe, t)
     print('ok')
 

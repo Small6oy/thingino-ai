@@ -49,27 +49,12 @@ static int verbose;
 ojzdl_resize *ref_resize_create(int src_w, int src_h, int dst_w, int dst_h);
 void ref_resize_free(ojzdl_resize *r);
 int ref_resize_nv12(ojzdl_resize *r, const uint8_t *nv12, uint8_t *dst);
-int ref_resize_nv12_yuv(ojzdl_resize *r, const uint8_t *nv12, uint8_t *dst);
 
 struct ctx {
 	const uint8_t *nv12;
 	uint8_t *row;
 	int w, h;
 };
-
-/* the per-pixel form of ojzdl_resize_nv12_yuv's rows */
-static const uint8_t *get_yuv_row(void *p, int y)
-{
-	struct ctx *c = p;
-	const uint8_t *yp = c->nv12 + (size_t)y * c->w, *uvp = c->nv12 + (size_t)c->w * c->h + (size_t)(y / 2) * c->w;
-	int col;
-	for (col = 0; col < c->w; col++) {
-		c->row[col * 3 + 0] = yp[col];
-		c->row[col * 3 + 1] = uvp[col & ~1];
-		c->row[col * 3 + 2] = uvp[col | 1];
-	}
-	return c->row;
-}
 
 static const uint8_t *get_row(void *p, int y)
 {
@@ -113,8 +98,6 @@ static int same(int w, int h, int dw, int dh, int kind, uint32_t seed)
 		c.h = h;
 		ok = !ojzdl_resize_rows(r, get_row, &c, o1) && !ojzdl_resize_nv12(r, f, o2) &&
 		     !ref_resize_nv12(rr, f, o3) && !memcmp(o1, o2, osz) && !memcmp(o2, o3, osz);
-		ok = ok && !ojzdl_resize_rows(r, get_yuv_row, &c, o1) && !ojzdl_resize_nv12_yuv(r, f, o3) && !memcmp(o1, o3, osz) &&
-		     !ref_resize_nv12_yuv(rr, f, o3) && !memcmp(o1, o3, osz);
 		if (verbose) {
 			uint32_t hsh = 2166136261u;
 			size_t k;
@@ -143,7 +126,7 @@ int main(int argc, char **argv)
 		{641, 361, 416, 320}, {639, 359, 383, 223}, {2, 2, 1, 1}, {3, 5, 7, 9}, {1920, 1080, 416, 320},
 	};
 	int z, s, i, w, h, dw, dh, runs, cases = 0, bad = 0;
-	double t0, a, t_rows = 1e9, t_nv12 = 1e9, t_yuv = 1e9, *tv;
+	double t0, a, t_rows = 1e9, t_nv12 = 1e9, *tv;
 	size_t fsz;
 	uint8_t *f, *out;
 	ojzdl_resize *r;
@@ -180,7 +163,7 @@ int main(int argc, char **argv)
 				printf("DIFFERENT: %dx%d -> %dx%d, frame %d\n", sz[z][0], sz[z][1], sz[z][2], sz[z][3], s);
 			}
 		}
-	printf("ojzdl_resize_nv12 and _nv12_yuv == per-pixel NV12 + ojzdl_resize_rows == the C path: %d/%d cases\n", cases - bad, cases);
+	printf("ojzdl_resize_nv12 == per-pixel NV12 + ojzdl_resize_rows == the C path: %d/%d cases\n", cases - bad, cases);
 
 	f = malloc(fsz);
 	out = malloc((size_t)dw * dh * 3);
@@ -203,10 +186,6 @@ int main(int argc, char **argv)
 		a = now_ms() - t0;
 		t_nv12 = a < t_nv12 ? a : t_nv12;
 		tv[i] = a;
-		t0 = now_ms();
-		ojzdl_resize_nv12_yuv(r, f, out);
-		a = now_ms() - t0;
-		t_yuv = a < t_yuv ? a : t_yuv;
 	}
 	if (tv && runs > 1) {		/* steady state of ojzdl_resize_nv12: median, 95th percentile, worst */
 		int j;
@@ -217,8 +196,8 @@ int main(int argc, char **argv)
 		printf("ojzdl_resize_nv12 over %d runs: median %.2f ms, p95 %.2f, worst %.2f\n", runs, tv[runs / 2], tv[runs * 95 / 100], tv[runs - 1]);
 	}
 	free(tv);
-	printf("%dx%d -> %dx%d, best of %d: per-pixel rows %.2f ms, ojzdl_resize_nv12 %.2f ms, _nv12_yuv %.2f ms\n", w, h, dw,
-	       dh, runs, t_rows, t_nv12, t_yuv);
+	printf("%dx%d -> %dx%d, best of %d: per-pixel rows %.2f ms, ojzdl_resize_nv12 %.2f ms\n", w, h, dw,
+	       dh, runs, t_rows, t_nv12);
 	ojzdl_resize_free(r);
 	free(f);
 	free(out);

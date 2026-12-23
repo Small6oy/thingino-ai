@@ -10,5 +10,4 @@
 #define ojzdl_resize_rgb ref_resize_rgb
 #define ojzdl_resize_rows ref_resize_rows
 #define ojzdl_resize_nv12 ref_resize_nv12
-#define ojzdl_resize_nv12_yuv ref_resize_nv12_yuv
 #include "ojzdl_resize.c"

@@ -694,29 +694,3 @@ int ojzdl_resize_nv12(ojzdl_resize *r, const uint8_t *nv12, uint8_t *dst)
 	struct nv12_src s = { r, nv12 };
 	return ojzdl_resize_rows(r, nv12_row, &s, dst);
 }
-
-/* One NV12 row as Y, U, V triples (an odd last column reads uv[col | 1] past the row, as nv12_row) */
-static const uint8_t *nv12_yuv_row(void *ctx, int y)
-{
-	const struct nv12_src *s = ctx;
-	const ojzdl_resize *r = s->r;
-	const int w = r->sw;
-	const uint8_t *yp = s->p + (size_t)y * w;
-	const uint8_t *uvp = s->p + (size_t)w * r->sh + (size_t)(y / 2) * w;
-	int col = 0;
-#if OJZDL_HAVE_MXU2
-	col = (int)ojzdl_nv12_yuv_mxu2(yp, uvp, (size_t)w, r->rgb);
-#endif
-	for (; col < w; col++) {
-		r->rgb[3 * col] = yp[col];
-		r->rgb[3 * col + 1] = uvp[col & ~1];
-		r->rgb[3 * col + 2] = uvp[col | 1];
-	}
-	return r->rgb;
-}
-
-int ojzdl_resize_nv12_yuv(ojzdl_resize *r, const uint8_t *nv12, uint8_t *dst)
-{
-	struct nv12_src s = { r, nv12 };
-	return ojzdl_resize_rows(r, nv12_yuv_row, &s, dst);
-}

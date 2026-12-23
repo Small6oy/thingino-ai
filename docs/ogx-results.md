@@ -47,7 +47,7 @@ Repeat: `ogx-t31.mips -e mxu2 -T -n 12 model.ogx input.rgb out` (`-TT` per op) a
 | yolov9t r4 (distilled, 384x224, 0.80 GMAC) | `pwl` **271–273 ms mean** (three runs, interleaved with r3 `pwl` 429–432); `lut` **299–300 ms** (r2 `lut` 471–472, `yoloxn` 139–140, same session) | not measured | **1.95x** `yoloxn` (`pwl`), so no yolov9t reaches 100 ms on the T31 |
 | yolov9-t 208-op fixture (SiLU; kernel benchmark, not a Thingino model) | **280.9–284.1 ms mean** (A/B concat alias `282.7–284.1` vs `280.7–282.8 ms`; concat `5.17 -> 4.08 ms`, arena `800 -> 772 KB`) | not measured (whether ojzdl can run it is unverified) | |
 | yolov9n r1 / r2 QAT (native ReLU, 384x224, `--target t31` 6-bit; r1 and r2 are the same graph) | **92.5–93.9 ms mean** (`-n 12`, 4 and 12 runs; conv 92 %, concat 3.1 ms; arena 672 KB); with the dense 3x3 kernel of 2026-12-23 **81.1 ms median** on a T31N with the streamer running, 102.3 before ([ogx-kernels.md](experiments/ogx-kernels.md)) | not applicable (no `.bin`) | |
-| rv_e90 v1 (ReLU, 384x224, `--target t31` 6-bit) | **55.9 ms median**, 50.5 min (90 runs, **streamer running**, not stopped as in the rows above); 98.0 median before the dense 3x3 kernel; `pipeline -d ltrb` 60.3 ms median from NV12 to boxes, 59.5 with the YUV file | not applicable (no `.bin`) | |
+| rv_e90 v1 (ReLU, 384x224, `--target t31` 6-bit) | **55.9 ms median**, 50.5 min (90 runs, **streamer running**, not stopped as in the rows above); 98.0 median before the dense 3x3 kernel; `pipeline -d ltrb` 60.3 ms median from NV12 to boxes | not applicable (no `.bin`) | |
 | rv_e90 v1 at 224x128 | **20.4 ms median**, 15.5 min (120 runs, streamer running) | not applicable (no `.bin`) | |
 
 *(Unvectorized QSUM ran 350–400 ms before `qs_fit_rcp`.)*

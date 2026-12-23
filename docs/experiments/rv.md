@@ -15,11 +15,10 @@ cameras), one run. No teacher, no pretrained weights.
 A camera is meant to look twice: at the whole frame (384x224), and at a close-up of whatever moved (224x128, cut from the full-size frame).
 
 ## What you have to do differently
-- **Input: nothing.** RGB, HWC, 8 bits, the 16:9 frame resized to the input, as for the other models. The net itself was trained on YUV; the conversion is folded into its first conv. A camera
-  has YUV already, so there is a second file whose input is Y, U, V per pixel (`rv_onnx.py --yuv`, `ojzdl_resize_nv12_yuv`). It names its input `yuv`, so
-  `pipeline` and `rvd` tell the two apart by themselves. It saves 0.6 ms of the 3.3 ms input step.
+- **Input: nothing.** RGB, HWC, 8 bits, the 16:9 frame resized to the input, as for the other models. The net itself was trained on YUV; the conversion is folded
+  into its first conv. Feeding YUV directly was tried: it saves 0.6 ms of the 3.3 ms input step and scores the same, so it is left out.
 - **Decode: yes.** The heads are not the YOLOv9 or the anchor kind. Each output (`ltrb16`, `ltrb32`) has 8 channels per cell: objectness, left, top, right, bottom, 3 class
-  scores. Use `ogx_decode_ltrb_nms` (`tools/ogx/ogxdec5.h`), `ogxdec -m ltrb`, or `pipeline -d ltrb`. `rvd` needs a raptor-hal with the OGX backend and this decode (`OJZDL=1 OGX=1`): branch `nn-ogx` of cristianchelu/raptor-hal.
+  scores. Use `ogx_decode_ltrb_nms` (`tools/ogx/ogxdec5.h`), `ogxdec -m ltrb`, or `pipeline -d ltrb`. `rvd` needs a raptor-hal with the OGX backend and this decode (`OJZDL=1 OGX=1`).
 - **Threshold: high.** Start at 0.73: there, 1 in 100 close-ups with nothing in them raises an alarm on our own validation pictures.
 - **T31 only.** The T41's `-e nna` refuses the 4x4 first conv (`conv 4x4 with 1 planes does not fit`).
 
@@ -43,7 +42,6 @@ the numbers are a little flattering, and they do not compare with the 6,223-fram
 | float, RGB input, nearest + blur | 0.759 | 0.514 | 0.838 | 0.704 | 0.842 |
 | OGX 8-bit (not shipped) | 0.757 | 0.517 | 0.838 | 0.704 | 0.842 |
 | **OGX, 6-bit activations** | 0.750 | 0.514 | 0.827 | **0.697** | **0.836** |
-| OGX, 6-bit, YUV input | 0.751 | 0.509 | 0.829 | 0.696 | 0.835 |
 
 Upright frames and close-ups were scored with 224x384 and 128x224 conversions of the same weights, which are not in the catalog. Host numbers (`ogx -e cpu`); no AP50 on a camera.
 
@@ -55,14 +53,15 @@ Xiaomi MJSXJ03HL (T31N), video running, nothing stopped:
 | 384x224 | 55.9 ms | 50.5 | 90 |
 | 224x128 | 20.4 ms | 15.5 | 120 |
 
-The YUV files take the same time (55.2 and 19.1 ms). `pipeline -e mxu2 -d ltrb`, from a 640x360 NV12 frame to boxes, median: **60.3 ms** with the RGB file
-(input 3.3, net 56.6, decode 0.2), **59.5 ms** with the YUV one (input 2.7). Peak memory 5.7 MB. Without the dense 3x3 kernel the net takes 98 ms.
+`pipeline -e mxu2 -d ltrb`, from a 640x360 NV12 frame to boxes, median: **60.3 ms**
+(input 3.3, net 56.6, decode 0.2). Peak memory 5.7 MB. Without the dense 3x3 kernel the net takes 98 ms.
 
 Both heads are bit-identical to `ogx -e cpu` on the camera (one frame per size) and under MXU2 emulation (three frames per size, every op checked with `-c`).
 
 ## In rvd
-Raptor's `rvd` with raptor-hal branch `nn-ogx` runs the YUV file live on the same camera (`[motion] algorithm = yolo`, `num_classes = 3`): the boxes it reported for a saved
-frame are the ones an offline run gives on that frame. By its own clock an inference takes 65 to 72 ms once settled, with the encoders and the other daemons taking
-their share of the one core; 12.9 MB resident.
+Raptor's `rvd` runs the 384x224 file live on the same camera, with a raptor-hal that has the OGX backend (`OJZDL=1 OGX=1`; `[motion] algorithm = yolo`,
+`num_classes = 3`): it reports the objects an offline run finds on the frames saved at that moment, with corners at most 5 pixels apart (the scene moves
+between the two). The detector call itself, run on the camera over 10 test frames, gives the offline run's boxes exactly. About 82 % of the one core with no pause
+between inferences, 12.6 MB resident.
 
 Not measured: other T31 boards, AP50 on the camera.
