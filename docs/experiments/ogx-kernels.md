@@ -84,9 +84,9 @@ T31N, streamer running, medians, old and new binary interleaved in one session, 
 
 | Model | before | after | runs each |
 |---|---|---|---|
-| rv_e90 v1 (384x224, dense 3x3 only) | 98.0 ms | **56.0 ms** | 30 / 90 |
-| yolov9n r2 (384x224) | 101.8 ms | **81.0 ms** | 40 |
-| yoloxn v1 `--target t31` (no dense 3x3 that qualifies) | 102.7 ms | 100.9 ms (within noise) | 40 |
+| rv_e90 v1 (384x224, dense 3x3 only) | 97.7 ms | **56.0 ms** | 40 |
+| yolov9n r2 (384x224) | 102.3 ms | **81.1 ms** | 40 |
+| yoloxn v1 `--target t31` (no dense 3x3 that qualifies) | 101.1 ms | 101.5 ms | 40 |
 
 Same bytes: `mx2test` adds 284 dense 3x3 cases (both segment modes, the exact fit limits, sums that wrap, strides, paddings, tails, one-row bands), 0 differ on the board; heads and every `-c` op of rv_e90, yolov9n,
 yoloxn (6 and 8 bits) and yolov9-t equal the CPU executor's. `yoloxn --target t31` converts to the same blob as before.
