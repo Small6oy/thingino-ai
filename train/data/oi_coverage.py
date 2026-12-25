@@ -12,6 +12,7 @@ image unboxed. Needs, besides build_manifest.py's inputs:
 """
 import csv, json, os, sys
 from collections import Counter, defaultdict
+from operator import itemgetter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from build_manifest import CLASSES, OI_MAP, PACKAGE, PET, VEHICLE, arg  # noqa: E402
@@ -20,7 +21,12 @@ ROOTS = {'/m/01g317': 'Person', '/m/01yrx': 'Cat', '/m/0bt9lr': 'Dog', '/m/025dy
          '/m/07r04': 'Truck', '/m/01bjv': 'Bus', '/m/0h2r6': 'Van', '/m/04_sv': 'Motorcycle'}
 
 
-ROOT_CLASS = {r: OI_MAP[r] for r in ROOTS}       # Person -> person, Cat/Dog -> pet, ...
+def columns(path, *names):
+    """The named columns of a CSV as tuples (csv.DictReader is several times slower on these files)."""
+    with open(path) as f:
+        r = csv.reader(f)
+        head = next(r)
+        yield from map(itemgetter(*[head.index(n) for n in names]), r)
 
 
 def scan(src, split):
@@ -46,31 +52,25 @@ def scan(src, split):
         raise SystemExit('subcategories missing from OI_MAP: %s' % missing)
 
     has, boxed, bad = defaultdict(set), defaultdict(set), set()
-    with open('%s/oi/%s-bbox.csv' % (src, split)) as f:
-        for r in csv.DictReader(f):
-            c = OI_MAP.get(r['LabelName'])
-            if c is None:
-                continue
-            if r['IsGroupOf'] == '1' or r['IsDepiction'] == '1':
-                bad.add(r['ImageID']); continue
-            has[r['ImageID']].add(c); boxed[r['ImageID']] |= up(r['LabelName'])
+    ups = {l: up(l) for l in OI_MAP}
+    for i, l, group, depiction in columns('%s/oi/%s-bbox.csv' % (src, split),
+                                          'ImageID', 'LabelName', 'IsGroupOf', 'IsDepiction'):
+        c = OI_MAP.get(l)
+        if c is None:
+            continue
+        if group == '1' or depiction == '1':
+            bad.add(i); continue
+        has[i].add(c); boxed[i] |= ups[l]
     cand = set(has) - bad
     rel = set().union(*(up(r) for r in ROOTS))
     absent = defaultdict(set)
-    with open('%s/oi/%s-imagelabels.csv' % (src, split)) as f:
-        for r in csv.DictReader(f):
-            if r['Confidence'] == '0' and r['LabelName'] in rel and r['ImageID'] in cand:
-                absent[r['ImageID']].add(r['LabelName'])
+    for i, l, conf in columns('%s/oi/%s-imagelabels.csv' % (src, split), 'ImageID', 'LabelName', 'Confidence'):
+        if conf == '0' and l in rel and i in cand:
+            absent[i].add(l)
 
     def unknown(i):
         return [n for r, n in ROOTS.items() if r not in boxed[i] and not up(r) & absent[i]]
     return cand, has, unknown
-
-
-def unknown_classes(unknown, i):
-    """Our classes with at least one OI class that may sit unboxed in image i."""
-    names = set(unknown(i))
-    return {c for r, c in ROOT_CLASS.items() if ROOTS[r] in names}
 
 
 def main(a):

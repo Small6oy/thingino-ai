@@ -2,7 +2,7 @@
 """Fill the classes nobody verified on the manifest's Open Images images, with a COCO detector (#120).
 
   python3 data/fill_oi.py detect WORK [--threads 4] [--jobs 16] [--limit N] [--min-size 800]
-  python3 data/fill_oi.py apply SRC WORK [--conf 0.7] [--iou 0.3]
+  python3 data/fill_oi.py apply SRC WORK [--conf 0.7] [--iou 0.3] [--inside 0.7]
 
 Open Images boxes are exhaustive only for the classes a human verified on an image, so an image
 picked for a cat can hold an unboxed person (data/oi_coverage.py counts them).
@@ -11,10 +11,12 @@ detect: downloads every oi_ row of manifest/{train,val}.tsv.gz into WORK/<split>
   resize as build_model.py; a build_model.py data folder works as WORK) and runs torchvision's
   Faster R-CNN (ResNet-50 FPN v2, COCO, BSD-3) on it. Raw detections (score >= 0.5, our classes
   only) go to WORK/<split>/oi_dets.jsonl; re-running resumes. CPU is fine: ~2-3 s an image.
-apply: for each OI image, the classes that are neither boxed nor verified absent there (SRC as
-  for oi_coverage.py) get the detector's boxes at --conf, unless a box of that class already
-  covers the spot (IoU > --iou). OI's own boxes are never touched; package isn't a COCO class, so
-  it's never filled. Rewrites manifest/{train,val}.tsv.gz in place (run it on a manifest straight
+apply: adds the detector's boxes at --conf where their OI class is neither boxed nor verified absent
+  on the image (SRC as for oi_coverage.py). Person, cat and dog go by their own OI class. The
+  vehicle types get mixed up (van / car / truck), so any vehicle may be added while one of the OI
+  vehicle classes is open. A box is skipped when one of the same class already covers the spot: IoU >
+  --iou, or an OI box and it overlap by more than --inside of the smaller one (a dog's head in the
+  dog's box). OI's own boxes are never touched; package isn't a COCO class, so it's never filled. Rewrites manifest/{train,val}.tsv.gz in place (run it on a manifest straight
   from build_manifest.py + the bundle rows), updates the stats in classes.json and writes
   manifest/oi_fill.json. Copy WORK/<split>/oi_dets.jsonl to data/oi_dets/<split>.jsonl.gz to keep
   the run reproducible without the detector.
@@ -26,9 +28,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TRAIN = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, TRAIN)
-from build_manifest import CLASSES, PACKAGE, PERSON, PET, VEHICLE, arg, fmt, iou  # noqa: E402
+from build_manifest import CLASSES, PERSON, PET, VEHICLE, arg, fmt, iou  # noqa: E402
 
 COCO_TO_OURS = {1: PERSON, 17: PET, 18: PET, 3: VEHICLE, 4: VEHICLE, 6: VEHICLE, 8: VEHICLE}  # torchvision ids
+VEHICLES = {'Car', 'Truck', 'Bus', 'Van', 'Motorcycle'}
+NEEDS = {1: {'Person'}, 17: {'Cat'}, 18: {'Dog'}, 3: VEHICLES, 4: VEHICLES, 6: VEHICLES, 8: VEHICLES}  # one of these open
 MODEL = 'torchvision fasterrcnn_resnet50_fpn_v2 COCO_V1'
 MANIFEST = os.path.join(TRAIN, 'manifest')
 DETS = os.path.join(HERE, 'oi_dets')
@@ -37,6 +41,13 @@ DETS = os.path.join(HERE, 'oi_dets')
 def rows(split):
     with gzip.open(os.path.join(MANIFEST, split + '.tsv.gz'), 'rt') as f:
         return [tuple(l.rstrip('\n').split('\t', 1)) for l in f if l.strip()]
+
+
+def inside(a, b):
+    """Overlap of two (class, x0, y0, x1, y1) boxes as a share of the smaller one."""
+    w, h = min(a[3], b[3]) - max(a[1], b[1]), min(a[4], b[4]) - max(a[2], b[2])
+    small = min((a[3] - a[1]) * (a[4] - a[2]), (b[3] - b[1]) * (b[4] - b[2]))
+    return w * h / small if w > 0 and h > 0 and small > 0 else 0.0
 
 
 def detect(a):
@@ -95,10 +106,10 @@ def load_dets(work, split):
 
 
 def apply(a):
-    from oi_coverage import scan, unknown_classes
+    from oi_coverage import scan
     src, work = a[2], a[3]
-    conf, thr = arg(a, '--conf', 0.7), arg(a, '--iou', 0.3)
-    report = dict(model=MODEL, score_threshold=conf, overlap_iou=thr, splits={})
+    conf, thr, ins = arg(a, '--conf', 0.7), arg(a, '--iou', 0.3), arg(a, '--inside', 0.7)
+    report = dict(model=MODEL, score_threshold=conf, overlap_iou=thr, overlap_inside=ins, splits={})
     stats = {}
     for split in ('train', 'val'):
         dets = load_dets(work, split)
@@ -109,7 +120,7 @@ def apply(a):
                 if name not in dets:
                     nodet += 1
                 else:
-                    fill = unknown_classes(unknown, name[3:]) - {PACKAGE}
+                    open_ = set(unknown(name[3:]))
                     have = []
                     for b in lab.split('|') if lab else []:
                         c, cx, cy, w, h = b.split(); c, cx, cy, w, h = int(c), float(cx), float(cy), float(w), float(h)
@@ -117,8 +128,12 @@ def apply(a):
                     new = []
                     for cc, s, x0, y0, x1, y1 in dets[name]:
                         b = (COCO_TO_OURS[cc], x0, y0, x1, y1)
-                        if s >= conf and b[0] in fill and not any(o[0] == b[0] and iou(o, b) > thr for o in have + new):
-                            new.append(b)
+                        if s < conf or not NEEDS[cc] & open_:
+                            continue
+                        if any(o[0] == b[0] and iou(o, b) > thr for o in have + new) or \
+                                any(o[0] == b[0] and inside(o, b) > ins for o in have):
+                            continue
+                        new.append(b)
                     nb = fmt(new)
                     if nb:
                         lab = lab + '|' + nb if lab else nb
