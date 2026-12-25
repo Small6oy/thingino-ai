@@ -90,6 +90,18 @@ size_t ojzdl_pw_dadds_qs_mxu2(const uint8_t *x, size_t npx, int ci, const int8_t
                               const int16_t *mid16, const int32_t *bfp, const float *rcpp,
                               int lo, int hi, uint8_t *dst, size_t dst_stride);
 
+/* Modular int16 DADDS.h dense 3x3 + exact qs_fit epilogue, 4 px x 32 output blocks, every
+ * output group sweeping all oh x ow pixels (the caller sizes the band so its rows stay in L1).
+ * band: raw u8 rows (padding included) at pitch rs; output pixel (oy, ox) reads rows
+ * oy * stride .. + 2 from column ox * stride. Needs ci % 16 == 0, co % 32 == 0, weights wp
+ * blocked as the 1x1 ones with K = 9 ci in (ky, kx, ci) order, values in [x_lo, x_hi] <= 127,
+ * every rcp >= 0 and 0 <= lo <= hi, dst and dst_stride 16-byte aligned. nseg 1: S_max - S_min
+ * <= 65535 per channel, mid16 [co], bfp with 4 mid; nseg 3: the same per kernel row, mid16
+ * [3][co] (row ry at ry * co) and bfp with 4 (mid0 + mid1 + mid2). Output pixel p = oy * ow + ox at dst + p * dst_stride. */
+void ojzdl_k3_dadds_qs_mxu2(const uint8_t *band, size_t rs, int oh, int ow, int stride, int ci,
+                            const int8_t *wp, int co, int nseg, const int16_t *mid16, const int32_t *bfp,
+                            const float *rcpp, int lo, int hi, uint8_t *dst, size_t dst_stride);
+
 /* Modular int16 DADDS.h 3x3 depthwise row + exact qs_fit epilogue (stride 1 or 2), two output
  * pixels per block; rows over 16 KB go in column chunks.
  * Needs c % 16 == 0, pad-slot weight 0, raw u8 rows in [x_lo, x_hi] <= 127 of at least

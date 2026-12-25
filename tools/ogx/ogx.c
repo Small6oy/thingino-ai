@@ -4,7 +4,9 @@
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE		/* MAP_ANONYMOUS (the model blob is an anonymous mapping: see ogx_alloc_blob) */
+#endif
 #define _DARWIN_C_SOURCE	/* the same on a macOS host build */
 #include <stdio.h>
 #include <stdlib.h>
@@ -347,6 +349,73 @@ struct ogx *ogx_load(const uint8_t *f, long size)
 	return ogx_load_owned(b, size);
 }
 
+/* The shape rules of the ops that are not convs, at load: a file that breaks one is refused here instead of failing (or reading out of
+ * bounds) at the first run. NULL when they hold, else what is wrong. */
+static const char *copy_op_error(const struct ogx *m, const struct oop *o)
+{
+	const struct otensor *y = &m->t[o->out[0]], *x = &m->t[o->in[0]];
+	int YC = (int)y->dims[y->rank - 1], XC = (int)x->dims[x->rank - 1];
+	int YH = (int)y->dims[y->rank - 3], YW = (int)y->dims[y->rank - 2], XH = (int)x->dims[x->rank - 3], XW = (int)x->dims[x->rank - 2];
+	long sum = 0;
+
+	if (y->dtype != 0)
+		return "output is not u8";
+	for (uint32_t k = 0; k < o->nin; k++) {
+		if (m->t[o->in[k]].dtype != 0)
+			return "input is not u8";
+		if (o->in[k] == o->out[0])
+			return "input is its own output";
+	}
+	switch (o->type) {
+	case T_CONCAT:
+		for (uint32_t k = 0; k < o->nin; k++) {
+			const struct otensor *a = &m->t[o->in[k]];
+
+			if (tpx(a) != tpx(y))
+				return "concat of different sizes";
+			sum += (long)a->dims[a->rank - 1];
+		}
+		return sum == YC ? NULL : "concat channels";
+	case T_ADD:
+		return o->nin == 2 && x->bytes == y->bytes && m->t[o->in[1]].bytes == y->bytes && o->attr[3] > 0 ? NULL : "add";
+	default:
+		break;
+	}
+	if (o->nin != 1)
+		return "one input expected";
+	switch (o->type) {
+	case T_SLICE:
+		return tpx(x) == tpx(y) && o->attr[1] == YC && YC <= XC && o->attr[0] >= 0 && o->attr[0] <= XC - YC ? NULL : "slice range";
+	case T_MAXPOOL:
+		return o->kh == 5 && o->kw == 5 && o->stride == 1 && o->pad == 2 && XH == YH && XW == YW && XC == YC ? NULL : "maxpool (only 5x5/1 pad 2)";
+	case T_RESIZE:
+		return o->attr[0] == 2 && XC == YC && YH == 2 * XH && YW == 2 * XW ? NULL : "resize (only x2)";
+	default:	/* T_AVGPOOL */
+		return o->kh >= 1 && o->kh <= 15 && o->kw >= 1 && o->kw <= 15 && o->stride >= 1 && o->stride <= 8 && !o->pad && XC == YC &&
+			       XH >= (int)o->kh && XW >= (int)o->kw && (XH - (int)o->kh) / (int)o->stride + 1 == YH &&
+			       (XW - (int)o->kw) / (int)o->stride + 1 == YW ? NULL : "avgpool";
+	}
+}
+
+/* the same for a conv whose own fields are in range already: run_conv's shape rule, and the fields only the file limits */
+static const char *conv_error(const struct ogx *m, const struct oop *o)
+{
+	const struct otensor *y = &m->t[o->out[0]], *x = &m->t[o->in[0]];
+	long XH = (long)x->dims[x->rank - 3], XW = (long)x->dims[x->rank - 2], add = 2 * (long)o->pad + o->attr[0], OH, OW;
+
+	if (o->attr[0] < 0 || o->attr[0] > 15 || o->padval < 0 || o->padval > 255)
+		return "conv padding";
+	if (x->dtype != 0 || y->dtype != (o->act == A_HEAD ? 3 : 0) || o->in[0] == o->out[0])
+		return "conv tensor types";
+	if (XH + add < (long)o->kh || XW + add < (long)o->kw)
+		return "conv kernel larger than its input";
+	OH = (XH + add - (long)o->kh) / (long)o->stride + 1, OW = (XW + add - (long)o->kw) / (long)o->stride + 1;
+	if (x->dims[x->rank - 1] != (o->groups > 1 ? o->oc : o->ic) || y->dims[y->rank - 1] != o->oc || (long)y->dims[y->rank - 3] != OH ||
+	    (long)y->dims[y->rank - 2] != OW || y->bytes != OH * OW * (long)o->oc * (o->act == A_HEAD ? 4 : 1))
+		return "conv shape";
+	return NULL;
+}
+
 static int add_bound(int32_t wa, int32_t wb, int32_t B, int32_t T, int a, int b)
 {
 	int64_t num = 64LL * ((int64_t)wa * a + (int64_t)wb * b) + B;
@@ -578,6 +647,10 @@ struct ogx *ogx_load_owned(uint8_t *f, long size)
 					if (o->T[c] < 1 || o->T[c] >= (1 << 26))
 						ERR("op %d: QSUM divisor %d out of range", i, (int)o->T[c]);
 			}
+			const char *e = conv_error(m, o);
+
+			if (e)
+				ERR("op %d: %s", i, e);
 			if (o->act == A_SILU)
 				nna_silu_load(&o->tb, bp[3]);
 			else if (o->act == A_SILU_LUT)
@@ -615,6 +688,11 @@ struct ogx *ogx_load_owned(uint8_t *f, long size)
 		} else if (o->type != T_SLICE && o->type != T_CONCAT && o->type != T_AVGPOOL && o->type != T_ADD &&
 			   o->type != T_MAXPOOL && o->type != T_RESIZE) {
 			ERR("op %d: type %u", i, o->type);
+		} else {
+			const char *e = copy_op_error(m, o);
+
+			if (e)
+				ERR("op %d: %s", i, e);
 		}
 	}
 	if (!(m->lut = malloc(NNA_SILU_LUT)))

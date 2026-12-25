@@ -25,6 +25,7 @@ preprocess = stretch
 | `class_thresholds` | suggested per-class score thresholds in % (person and vehicle 40, others 30, from the live tests) |
 | `anchors_<stride>` | (w, h) x 3 in model-input pixels, one line per head stride (persondet-type: 16 and 32; YOLO-type: 8, 16 and 32). A venus `.bin` carries no anchors, so they must come from here |
 | `decode`, `reg_max`, `strides` | for anchor-free DFL models (`--arch yolov9t`): `decode = dfl`, `reg_max = 16`, `strides = 8,16,32` (replaces `anchors_<stride>`) |
+| `decode`, `strides` | for the anchor-free RV nets: `decode = ltrb`, `strides = 16,32`. One box per cell: objectness, then the distances left / top / right / bottom (softplus, in strides), then the class scores; `ogx_decode_ltrb_nms` in `tools/ogx/ogxdec5.h`. The outputs are named `ltrb<stride>`, which is how a runtime tells them from anchor heads |
 | `input` | the model's input size, W x H |
 | `preprocess` | how a frame becomes the input: `stretch` (the 16:9 frame resized to the input, as in training) |
 

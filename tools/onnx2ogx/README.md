@@ -9,6 +9,7 @@ and the host. Overview: [docs/ogx.md](../../docs/ogx.md); format: [ogx-format.md
 | `quant.py`, `silu_table.py`, `ogx.py` | calibration and activation tables; blob writer/reader and the NumPy golden executor |
 | `mkpackage.py` | `build` / `verify` a model package |
 | `inventory.py` | op histogram, MACs and ops outside the supported set, for a model you have not converted yet |
+| `rv_onnx.py`, `rv_test.py`, `decl_test.py` | RV net (graph + weights) -> float ONNX with RGB input and nearest x2 + blur; tests of that and of the anchor-free C decode (no model needed; `gate.sh synth`) |
 | `gate.sh` | the regression gate, in named stages (`gate.sh list`): `quick` needs no models or datasets, `full` runs everything on the real models and image sets |
 | `fetch_inputs.sh`, `requirements.txt` | downloads (sha256-checked) the models, the QEMU oracle source and the COCO image sets; pinned Python packages |
 | `synth_test.py`, `dec_test.py`, `dec5_test.py`, `yolox_dec.py`, `ogx_cmp.py`, `silu_cmp.*`, `evalsim.py`, `fetch_eval.py` | what the gate imports or runs |
@@ -27,7 +28,7 @@ environment variables (see the header of `gate.sh`): `YOLOV9`, `YOLOX` + `YOLOX_
 GPL-licensed QEMU source that is never committed (`fetch_inputs.sh` fetches only `hw/misc/ingenic-nna.c` at a pinned commit); without it the
 oracle engine is skipped and the gate says so. CI (`.github/workflows/ogx.yml`) runs `quick` on every pull request that touches the OGX code and `full` nightly and on demand.
 `--scales FILE` of `convert.py` is read if present (its key hashes the model, input size, calibration files, kmax and zp), else calibrated and written.
-`--target t31` (or `--abits N`) selects 6-bit `[0, 63]` PTQ activations with per-channel L1 weight clipping (`floor(65535 / x_span)`) so `ogx -e mxu2` on T31 can use wrapping modular `int16` (`DADDS.h`) accumulation while keeping `-e cpu`, `-e mxu2-ref`, and `-e nna` bit-exact.
+`--target t31` (or `--abits N`) selects 6-bit `[0, 63]` PTQ activations with per-channel L1 weight clipping (`floor(65535 / x_span)`; per kernel row for a dense 3x3) so `ogx -e mxu2` on T31 can use wrapping modular `int16` (`DADDS.h`) accumulation while keeping `-e cpu`, `-e mxu2-ref`, and `-e nna` bit-exact.
 
 ## Running on a camera
 Build with `make -C tools/ogx ogx-nna.mips` (T41) or `ogx-t31.mips` (T31) and use `tools/ogx/ogxrun.sh` / `yoloxrun.sh`. Stop the camera's own NN user first

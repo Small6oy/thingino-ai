@@ -74,6 +74,24 @@ Full chain (`pipeline-t31.mips -e mxu2 -n 20 -d dfl`, NV12 input): nn_run median
 86.9 -> **85.0 ms**, p95 92-107 -> 90-92 ms. Per-op category totals: conv 77.2 ms (93.2%), concat 2.6, avgpool 1.4,
 slice 0.7, add 0.7, resize 0.2, maxpool 0.1.
 
+## T31: dense 3x3 of `--target t31` on `DADDS.h` (2026-12-23)
+Dense 3x3 convs (`ic % 16 == 0`, `oc % 32 == 0`, activations up to 7 bits) now run on modular `int16` sums too: `ojzdl_k3_dadds_qs_mxu2` takes 4 pixels x 32 outputs per
+block, the layout of the 1x1 kernel with K = 9 ic, and sweeps a band of input rows that fits 16 KB. A channel whose whole sum spans more than 65535 may still fit per
+kernel row: then one 16-bit sum per row is widened to `int32` before the next row. That is the way around "a 9-tap x ic dot exceeds uint16" below. `--target t31` now
+budgets dense 3x3 weights per kernel row accordingly; 1x1 and depthwise keep the whole-sum budget.
+
+T31N, streamer running, medians, old and new binary interleaved in one session, same model files:
+
+| Model | before | after | runs each |
+|---|---|---|---|
+| rv_e90 v1 (384x224, dense 3x3 only) | 97.7 ms | **56.0 ms** | 40 |
+| yolov9n r2 (384x224) | 102.3 ms | **81.1 ms** | 40 |
+| yoloxn v1 `--target t31` (no dense 3x3 that qualifies) | 101.1 ms | 101.5 ms | 40 |
+
+Same bytes: `mx2test` adds 284 dense 3x3 cases (both segment modes, the exact fit limits, sums that wrap, strides, paddings, tails, one-row bands), 0 differ on the board; heads and every `-c` op of rv_e90, yolov9n,
+yoloxn (6 and 8 bits) and yolov9-t equal the CPU executor's. `yoloxn --target t31` converts to the same blob as before.
+Cost: each such layer keeps a second, blocked copy of its weights (1.4 MB for rv_e90).
+
 ## Decoder: threshold before decode (2026-12-13)
 `ogxdec5.c` and `ogxdec.c` now compare in the logit domain first, so an anchor that cannot reach the threshold costs no
 `expf`; detections are unchanged. Wyze Cam v3, `pipeline-t31.mips -e mxu2`,

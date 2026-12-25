@@ -4,7 +4,9 @@
  * Copyright (C) 2026 Thingino Project
  * SPDX-License-Identifier: MIT
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE	/* sched_setaffinity for the nna engine */
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>

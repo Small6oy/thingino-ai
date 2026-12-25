@@ -3,7 +3,8 @@
  * nn_run (OGX yoloxn), anchor decode + NMS (ogxdec5). The first real consumer of nn.h.
  *   pipeline [-e cpu|nna|oracle] [-n frames] [-r fps] [-p secs] [-u] [--conf c] model.ogx frames.nv12 anchors8 anchors16 anchors32
  *   pipeline ... -d dfl [--conf c] model.ogx frames.nv12      the YOLOv9 DFL heads (box8 cls8 box16 cls16 box32 cls32, ogxdec.c)
- * --conf: score threshold of either decode (default 0.2).
+ *   pipeline ... -d ltrb [--conf c] model.ogx frames.nv12     the anchor-free RV heads (one per stride, 1 to 3 of them, ogxdec5.c)
+ * --conf: score threshold of any decode (default 0.2).
  * -r paces the frames (a detector's rate, as a detector daemon would run it; default: back to back); -p prints a report every
  * secs seconds: frames, per-stage median / worst over that interval, VmRSS / VmHWM, detections (a soak).
  * The class count comes from the heads: 3 anchors x (5 + classes) channels. -u unlinks model and frames once they are
@@ -65,7 +66,7 @@ static void *alloc64(size_t n)
 int main(int argc, char **argv)
 {
 	const char *eng = "cpu";
-	int ai = 1, nfr = 60, unl = 0, dfl = 0;
+	int ai = 1, nfr = 60, unl = 0, dfl = 0, ltrb = 0;
 	float conf = 0.2f;
 	double fps = 0, every = 0;
 
@@ -83,19 +84,19 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[ai], "-d") && ai + 1 < argc) {
 			const char *m = argv[++ai];
 
-			if (strcmp(m, "dfl") && strcmp(m, "anchor"))
-				return fprintf(stderr, "pipeline: -d wants anchor or dfl\n"), 2;
-			dfl = m[0] == 'd';
+			if (strcmp(m, "dfl") && strcmp(m, "anchor") && strcmp(m, "ltrb"))
+				return fprintf(stderr, "pipeline: -d wants anchor, dfl or ltrb\n"), 2;
+			dfl = m[0] == 'd', ltrb = m[0] == 'l';
 		}
 		else if (!strcmp(argv[ai], "--conf") && ai + 1 < argc)
 			conf = (float)atof(argv[++ai]);
 		else
 			break;
 	if (nfr < 2 || nn_engine_open(eng))
-		return fprintf(stderr, "usage: pipeline [-e engine] [-n frames] [-r fps] [-p secs] [-u] [-d anchor|dfl] [--conf float] model.ogx frames.nv12 [a8 a16 a32]\n"), 2;
-	if (dfl) {
+		return fprintf(stderr, "usage: pipeline [-e engine] [-n frames] [-r fps] [-p secs] [-u] [-d anchor|dfl|ltrb] [--conf float] model.ogx frames.nv12 [a8 a16 a32]\n"), 2;
+	if (dfl || ltrb) {
 		if (argc - ai != 2)
-			return fprintf(stderr, "usage: pipeline [-e engine] [-n frames] [-r fps] [-p secs] [-u] [-d dfl] [--conf float] model.ogx frames.nv12\n"), 2;
+			return fprintf(stderr, "usage: pipeline [-e engine] [-n frames] [-r fps] [-p secs] [-u] [-d dfl|ltrb] [--conf float] model.ogx frames.nv12\n"), 2;
 	} else if (argc - ai != 5)
 		return fprintf(stderr, "usage: pipeline [-e engine] [-n frames] [-r fps] [-p secs] [-u] [-d anchor] [--conf float] model.ogx frames.nv12 a8 a16 a32\n"), 2;
 	struct nn *h = nn_load(argv[ai]);
@@ -108,15 +109,15 @@ int main(int argc, char **argv)
 		return fprintf(stderr, "cannot load model or frames\n"), 1;
 	int no = nn_outputs(h, out, 8), W = in.dims[in.rank - 2], H = in.dims[in.rank - 3];
 
-	if (no != 3 && no != 6)
-		return fprintf(stderr, "need 3 anchor heads (anchor mode) or 6 DFL head outputs (dfl mode)\n"), 1;
-	if (!dfl) {
+	if (ltrb ? no < 1 || no > 3 : no != 3 && no != 6)
+		return fprintf(stderr, "need 3 anchor heads (anchor mode), 6 DFL head outputs (dfl mode) or 1 to 3 heads (ltrb mode)\n"), 1;
+	if (!dfl && !ltrb) {
 		if (no != 3)
 			return fprintf(stderr, "anchor mode: need 3 head outputs\n"), 1;
 		for (int l = 0; l < 3; l++)
 			if (sscanf(argv[ai + 2 + l], "%f,%f,%f,%f,%f,%f", &anc[l][0], &anc[l][1], &anc[l][2], &anc[l][3], &anc[l][4], &anc[l][5]) != 6)
 				return 2;
-	} else {
+	} else if (dfl) {
 		if (no != 6)
 			return fprintf(stderr, "dfl mode: need 6 outputs (box8 cls8 box16 cls16 box32 cls32)\n"), 1;
 	}
@@ -136,7 +137,19 @@ int main(int argc, char **argv)
 	void *outs[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
 	int hw[3][2] = { { 0, 0 }, { 0, 0 }, { 0, 0 } }, stride[3] = { 8, 16, 32 }, nc = 0;
 
-	if (!dfl) {
+	if (ltrb) {		/* the stride of a head is the input's width over its own */
+		for (int i = 0; i < no; i++) {
+			const struct nn_tensor *t = &out[i];
+			int C = t->dims[t->rank - 1];
+
+			hw[i][0] = t->dims[t->rank - 3], hw[i][1] = t->dims[t->rank - 2], stride[i] = W / hw[i][1];
+			if (t->dtype != NN_F32 || C < 6 || (nc && nc != C - 5) || hw[i][1] * stride[i] != W || hw[i][0] * stride[i] != H)
+				return fprintf(stderr, "ltrb mode: output %d is %dx%dx%d: not a float (5 + classes) head of a %dx%d input\n", i, hw[i][0], hw[i][1], C, H, W), 1;
+			nc = C - 5;
+			if (!(outs[i] = heads[i] = alloc64(t->bytes)))
+				return fprintf(stderr, "out of memory\n"), 1;
+		}
+	} else if (!dfl) {
 		/* heads by grid size, large to small = strides 8, 16, 32 */
 		int ord[3] = { 0, 1, 2 };
 
@@ -148,6 +161,8 @@ int main(int argc, char **argv)
 		for (int i = 0; i < 3; i++) {
 			const struct nn_tensor *t = &out[ord[i]];
 
+			if (t->dtype != NN_F32)
+				return fprintf(stderr, "anchor mode: output %s is not float\n", t->name), 1;
 			if (!(outs[ord[i]] = heads[i] = alloc64(t->bytes)))
 				return fprintf(stderr, "out of memory\n"), 1;
 			hw[i][0] = t->dims[t->rank - 3], hw[i][1] = t->dims[t->rank - 2];
@@ -210,7 +225,9 @@ int main(int argc, char **argv)
 		if (nn_run(h, inp, outs))
 			return fprintf(stderr, "nn_run failed\n"), 1;
 		t2 = now_ms();
-		if (!dfl)
+		if (ltrb)
+			nd = ogx_decode_ltrb_nms((const float *const *)heads, hw, stride, no, nc, conf, 0.45f, 100, dets, 1000);
+		else if (!dfl)
 			nd = ogx_decode5_nms((const float *const *)heads, hw, (const float (*)[6])anc, 3, nc, W, H, conf, 0.45f, 100, dets, 1000);
 		else {
 			const float *const *box = (const float *const *)heads;
@@ -253,7 +270,10 @@ int main(int argc, char **argv)
 	}
 	int n = nfr - 1;
 	static const char *nm[NSTAGE] = { "preprocess (NV12 -> RGB, resize)", "nn_run", "decode + NMS", "total" };
-	printf("%s decode: 3 levels stride 8/16/32, %d classes (conf %.2f, iou 0.45)\n", dfl ? "dfl" : "anchor", nc, conf);
+	if (ltrb)
+		printf("ltrb decode: %d levels from stride %d, %d classes (conf %.2f, iou 0.45)\n", no, stride[0], nc, conf);
+	else
+		printf("%s decode: 3 levels stride 8/16/32, %d classes (conf %.2f, iou 0.45)\n", dfl ? "dfl" : "anchor", nc, conf);
 
 	long rss, hwm;
 

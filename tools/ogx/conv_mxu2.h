@@ -59,11 +59,13 @@ struct mx2qs {
 	int lo, hi;		/* post clamp bounds [lo, hi] (0..255) */
 	int fit;		/* 1: every channel has exact zero-correction rcp */
 	int clamp_only;		/* 1: post is clamp(lo, hi) (NULL -> [0, 255]) */
-	int8_t *wp16;		/* ojzdl-blocked 1x1 weights when modular DADDS.h qualifies */
-	int16_t *mid16;		/* [oc] (smin + smax + 1) >> 1 midpoint offset per channel */
+	int8_t *wp16;		/* ojzdl-blocked 1x1 / dense 3x3 weights when modular DADDS.h qualifies */
+	int16_t *mid16;		/* [nseg][oc] (smin + smax + 1) >> 1 midpoint offset per channel (and segment) */
 	int32_t *bfp_mid;	/* [oc] permuted B + 128 * T + 4 * mid */
 	float *rcpp;		/* [oc] permuted exact zero-correction rcp */
 	int dadds_ok, x_lo, x_hi;
+	int taps;		/* wp16 holds 1x1 (1) or dense 3x3 (9, K = 9 ic) weights */
+	int nseg;		/* 16-bit segments of K: 1, or 3 (one per kernel row of a dense 3x3; mid16 is [3][oc]) */
 };
 int mx2_qsum_prepare(struct mx2qs *qs, const int8_t *w, int taps, int oc, int ic, const int32_t *B, const int32_t *T, const uint8_t *post,
 		     int x_lo, int x_hi);

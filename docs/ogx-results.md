@@ -12,6 +12,7 @@ come from the PR #105 test runs on a T110 board and on Wyze Cam v3 (T31) and v4 
 | yoloxt v1 | `model-yoloxt-t41-v1` (float ONNX, ReLU) | not checked here | converts as is with `--strict` (84 convs) |
 | yolov9-t (208-op fixture) | `dbro/frigate-detector-edgetpu-yolo9` v2.2, 320x320 (SiLU, DFL decode) | unverified | test model for the SiLU path and the kernel history below (the "yolov9-t" 281 ms / 95.7% recall figures); not shipped, not a Thingino model, replaced by the trained yolov9t rows |
 | yolov9t r2 / r3 / r4 | our trained `--arch yolov9t`, person / pet / vehicle, 280 ops, 7.4 MB (`lut`) or 2.2 MB (`pwl`); r2 / r3 at 416x320, r3 and r4 distilled from YOLOv9-M, r4 at 384x224 (0.80 GMAC) ([pretrained.md](pretrained.md)) | MIT | `ogx/detect-yolov9t-person-pet-vehicle-416x320/v1` (r2), `/v2` (r3), `ogx/detect-yolov9t-person-pet-vehicle-384x224/v1` (r4) |
+| rv_e90 v1 | dense 3x3 ReLU net with two anchor-free heads, trained outside this repository; 384x224 and 224x128, 1.41M weights, 301 MMAC at 384x224, 31 ops, 1.4 MB ([experiments/rv.md](experiments/rv.md)) | CC BY-NC-SA 4.0 | T31 only: `-e nna` refuses the 4x4 first conv |
 
 ## T41 (NNA), network time
 Repeat: `tools/ogx/ogxrun.sh` / `yoloxrun.sh` (`ogx-nna.mips -e nna -T -n 20`; `-c` checks every fused requant against the CPU one); the whole chain in one process with `pipeline.mips -e nna -d dfl` (DFL heads) or `-d anchor` (yoloxn heads), `--conf` for the score threshold.
@@ -45,7 +46,9 @@ Repeat: `ogx-t31.mips -e mxu2 -T -n 12 model.ogx input.rgb out` (`-TT` per op) a
 | yolov9t r3 / r2, `lut` (trained, 416x320, 280 ops) | **469–471 ms mean** (r3 470.3–479.1, r2 469.1–471.8; `pwl` 431–435) | not measured | **3.5x** `yoloxn` QSUM (133.0–133.8 ms, same minute) |
 | yolov9t r4 (distilled, 384x224, 0.80 GMAC) | `pwl` **271–273 ms mean** (three runs, interleaved with r3 `pwl` 429–432); `lut` **299–300 ms** (r2 `lut` 471–472, `yoloxn` 139–140, same session) | not measured | **1.95x** `yoloxn` (`pwl`), so no yolov9t reaches 100 ms on the T31 |
 | yolov9-t 208-op fixture (SiLU; kernel benchmark, not a Thingino model) | **280.9–284.1 ms mean** (A/B concat alias `282.7–284.1` vs `280.7–282.8 ms`; concat `5.17 -> 4.08 ms`, arena `800 -> 772 KB`) | not measured (whether ojzdl can run it is unverified) | |
-| yolov9n r1 / r2 QAT (native ReLU, 384x224, `--target t31` 6-bit; r1 and r2 are the same graph) | **92.5–93.9 ms mean** (`-n 12`, 4 and 12 runs; conv 92 %, concat 3.1 ms; arena 672 KB) | not applicable (no `.bin`) | |
+| yolov9n r1 / r2 QAT (native ReLU, 384x224, `--target t31` 6-bit; r1 and r2 are the same graph) | **92.5–93.9 ms mean** (`-n 12`, 4 and 12 runs; conv 92 %, concat 3.1 ms; arena 672 KB); with the dense 3x3 kernel of 2026-12-23 **81.1 ms median** on a T31N with the streamer running, 102.3 before ([ogx-kernels.md](experiments/ogx-kernels.md)) | not applicable (no `.bin`) | |
+| rv_e90 v1 (ReLU, 384x224, `--target t31` 6-bit) | **55.9 ms median**, 50.5 min (90 runs, **streamer running**, not stopped as in the rows above); 98.0 median before the dense 3x3 kernel; `pipeline -d ltrb` 60.3 ms median from NV12 to boxes | not applicable (no `.bin`) | |
+| rv_e90 v1 at 224x128 | **20.4 ms median**, 15.5 min (120 runs, streamer running) | not applicable (no `.bin`) | |
 
 *(Unvectorized QSUM ran 350–400 ms before `qs_fit_rcp`.)*
 

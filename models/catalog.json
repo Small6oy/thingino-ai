@@ -654,6 +654,100 @@
     }
    },
    "alternates": []
+  },
+  {
+   "id": "ogx/detect-rv_e90-person-pet-vehicle-384x224/v1",
+   "name": "Person / pet / vehicle detector, RV-E90 384x224 (dense 3x3 ReLU net, trained from scratch; weights CC BY-NC-SA 4.0; OGX int8 with 6-bit activations, T31 only; ~56 ms on T31 with the streamer running)",
+   "task": "detect",
+   "classes": [
+    "person",
+    "pet",
+    "vehicle"
+   ],
+   "status": "candidate",
+   "soc": [
+    "T31"
+   ],
+   "runtime": "ogx",
+   "input": "384x224",
+   "file": "ogx/detect-rv_e90-person-pet-vehicle-384x224/v1/model.ogx",
+   "bytes": 1443072,
+   "md5": "3bf2e2c157825a8c43260975fd9a7ef2",
+   "ap50_note": "own validation half (2,181 fixed-camera frames + 7,843 close-up windows), both input sizes together, labels at least 25 px; not comparable with the 6,223-frame val of the other entries",
+   "ap50": {
+    "float_own_val": {
+     "person": 0.757,
+     "pet": 0.512,
+     "vehicle": 0.842,
+     "mean": 0.704
+    },
+    "ogx_int8_own_val": {
+     "person": 0.75,
+     "pet": 0.514,
+     "vehicle": 0.827,
+     "mean": 0.697
+    },
+    "float_own_val_64px_up": {
+     "person": 0.891,
+     "pet": 0.718,
+     "vehicle": 0.911,
+     "mean": 0.84
+    },
+    "ogx_int8_own_val_64px_up": {
+     "person": 0.888,
+     "pet": 0.717,
+     "vehicle": 0.904,
+     "mean": 0.836
+    }
+   },
+   "alternates": []
+  },
+  {
+   "id": "ogx/detect-rv_e90-person-pet-vehicle-224x128/v1",
+   "name": "Person / pet / vehicle detector, RV-E90 224x128 (dense 3x3 ReLU net, trained from scratch; weights CC BY-NC-SA 4.0; OGX int8 with 6-bit activations, T31 only; ~20 ms on T31 with the streamer running)",
+   "task": "detect",
+   "classes": [
+    "person",
+    "pet",
+    "vehicle"
+   ],
+   "status": "candidate",
+   "soc": [
+    "T31"
+   ],
+   "runtime": "ogx",
+   "input": "224x128",
+   "file": "ogx/detect-rv_e90-person-pet-vehicle-224x128/v1/model.ogx",
+   "bytes": 1443072,
+   "md5": "efdb0eef40695e606a0f80322bb474a7",
+   "ap50_note": "own validation half (2,181 fixed-camera frames + 7,843 close-up windows), both input sizes together, labels at least 25 px; not comparable with the 6,223-frame val of the other entries",
+   "ap50": {
+    "float_own_val": {
+     "person": 0.757,
+     "pet": 0.512,
+     "vehicle": 0.842,
+     "mean": 0.704
+    },
+    "ogx_int8_own_val": {
+     "person": 0.75,
+     "pet": 0.514,
+     "vehicle": 0.827,
+     "mean": 0.697
+    },
+    "float_own_val_64px_up": {
+     "person": 0.891,
+     "pet": 0.718,
+     "vehicle": 0.911,
+     "mean": 0.84
+    },
+    "ogx_int8_own_val_64px_up": {
+     "person": 0.888,
+     "pet": 0.717,
+     "vehicle": 0.904,
+     "mean": 0.836
+    }
+   },
+   "alternates": []
   }
  ]
 }
