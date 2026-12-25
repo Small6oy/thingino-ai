@@ -377,8 +377,14 @@ On silicon, `tools/onna/nnabench.c` puts each NN instruction at a few nanosecond
 packing F.
 
 Upstream QEMU modelled the slicing in `ae58bace25`. Its model reproduces the silicon probe
-address for address. Writing F with no WFCW program (`0x5a = 0`) still differs from silicon:
-[gtxaspec/qemu#63](https://github.com/gtxaspec/qemu/issues/63).
+address for address.
+
+`0x5a = 0` doesn't mean "no F write program". The WFCW RAM has 8 words per port and `0x5a` holds a
+3-bit length, so 0 runs all 8 words, whatever they held before (random after power-on). gtxaspec
+measured this on a T41LQ and modelled it in ingenic-0.7.45
+([gtxaspec/qemu#63](https://github.com/gtxaspec/qemu/issues/63)). F also takes 128 bytes at a time:
+a lone NNDWR 0x20 writes nothing until the second one, and with `0x5a = 0` it can hang the NN unit.
+onna always sets a one-word program and writes F in pairs.
 
 Also needed on silicon, as venus does it:
 - the F write program (WFCW) set explicitly, even when it's the default;

@@ -4,7 +4,9 @@
  *   fprobe [mactl pitch plane word fy fx taps]   (defaults: the generic 1x1 setup)
  *   env NO_WFCW=1: no F write program (0x5a = 0); NO_60=1: skip NNCMD 0x60
  *   env F_LINE=n: 0x50 before the writes (default 0); NWR=n: number of NNDWR 0x20 (default 2048)
- *   env F58=x F59=x: 0x58/0x59 written with NO_WFCW (default: left as the clear pass set them)
+ *   env F58=x F59=x[,x...]: 0x58/0x59 written with NO_WFCW (default: left as the clear pass set
+ *   them). 0x5a = 0 runs all 8 words of the port, so give 8 (F58=0 F59=0x801,0x801,...) for a
+ *   result that doesn't depend on what the words held before
  *   F RAM is first cleared to zero with the explicit program, so short runs show only their writes
  *   On silicon, isp_fw_process is pinned to CPU0 first (the T41 NN/ISP deadlock; ONNA_NO_ISP_PIN=1 skips) 
  *
@@ -74,8 +76,16 @@ int main(int argc, char **argv)
 	if (getenv("NO_WFCW")) {
 		if (getenv("F58"))
 			be.rwr(be.ctx, 0x58, strtoul(getenv("F58"), 0, 0));
-		if (getenv("F59"))
-			be.rwr(be.ctx, 0x59, strtoul(getenv("F59"), 0, 0));
+		if (getenv("F59")) {
+			char *e = getenv("F59");
+
+			for (;;) {	/* each 0x59 write fills the next program word */
+				be.rwr(be.ctx, 0x59, strtoul(e, &e, 0));
+				if (*e != ',')
+					break;
+				e++;
+			}
+		}
 		be.rwr(be.ctx, 0x5a, 0);
 	}
 	if (!getenv("NO_60"))
