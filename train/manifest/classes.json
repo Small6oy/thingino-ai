@@ -16,35 +16,36 @@
   "train": {
    "images": 61114,
    "boxes": {
-    "person": 103422,
-    "pet": 25384,
+    "person": 111992,
+    "pet": 25478,
     "package": 4109,
-    "vehicle": 65948
+    "vehicle": 69606
    },
    "images_with": {
-    "person": 30986,
-    "pet": 20258,
+    "person": 33870,
+    "pet": 20322,
     "package": 1936,
-    "vehicle": 20974
+    "vehicle": 21332
    }
   },
   "val": {
    "images": 4501,
    "boxes": {
-    "person": 8079,
-    "pet": 1112,
+    "person": 8557,
+    "pet": 1113,
     "package": 106,
-    "vehicle": 3250
+    "vehicle": 3374
    },
    "images_with": {
-    "person": 2571,
-    "pet": 943,
+    "person": 2714,
+    "pet": 944,
     "package": 64,
-    "vehicle": 1121
+    "vehicle": 1126
    }
   }
  },
  "bundles": [
   "roboflow"
- ]
+ ],
+ "oi_fill": "unverified classes on OI images filled by torchvision fasterrcnn_resnet50_fpn_v2 COCO_V1 at 0.70 (data/fill_oi.py, manifest/oi_fill.json)"
 }

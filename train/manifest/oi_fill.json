@@ -1,0 +1,28 @@
+{
+ "model": "torchvision fasterrcnn_resnet50_fpn_v2 COCO_V1",
+ "score_threshold": 0.7,
+ "overlap_iou": 0.3,
+ "overlap_inside": 0.7,
+ "splits": {
+  "train": {
+   "images_with_added": 4248,
+   "added_boxes": {
+    "person": 8570,
+    "pet": 94,
+    "package": 0,
+    "vehicle": 3658
+   },
+   "no_detections": 0
+  },
+  "val": {
+   "images_with_added": 185,
+   "added_boxes": {
+    "person": 478,
+    "pet": 1,
+    "package": 0,
+    "vehicle": 124
+   },
+   "no_detections": 0
+  }
+ }
+}

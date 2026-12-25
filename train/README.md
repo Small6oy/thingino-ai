@@ -204,7 +204,7 @@ persondet weights.
 |---|---|
 | `build_model.py` | the end-to-end build described above |
 | `sources.json` | public download URLs and the persondet md5 |
-| `manifest/{train,val}.tsv.gz` | the dataset: image id + YOLO boxes; `classes.json` lists the classes (v2: 0 person (Open Images Person and its subcategories Man, Woman, Boy, Girl), 1 pet = cat/dog, 2 package = Open Images "Box", 3 vehicle = car/truck/bus/van/motorcycle, plus OI Limousine). Built by `data/build_manifest.py` |
+| `manifest/{train,val}.tsv.gz` | the dataset: image id + YOLO boxes; `classes.json` lists the classes (v2: 0 person (Open Images Person and its subcategories Man, Woman, Boy, Girl), 1 pet = cat/dog, 2 package = Open Images "Box", 3 vehicle = car/truck/bus/van/motorcycle, plus OI Limousine). Built by `data/build_manifest.py` and `data/fill_oi.py` |
 | `qat/net.py` | the persondet graph in PyTorch, with fake quantisation that matches libjzdl's integer arithmetic exactly |
 | `qat/train.py` | data loading, YOLO loss, AP50 evaluation, the training loop |
 | `qat/export.py` | T31 export: trained model → JZDL `.bin` |
@@ -235,6 +235,7 @@ them.
 |---|---|
 | `data/build_manifest.py SRC` | COCO + Open Images rows for every class, from the public annotation files |
 | `data/oi_coverage.py SRC` | how many Open Images candidates have every class we train boxed or verified absent (OI boxes are only exhaustive for the classes a human verified on the image, #120); also checks that `OI_MAP` holds every subcategory in the OI class hierarchy |
+| `data/fill_oi.py apply SRC WORK` | run after `build_manifest.py`: adds people, pets and vehicles that nobody verified on an Open Images image, from torchvision's COCO Faster R-CNN at 0.7 (#120). OI's own boxes stay as they are. The detections are in `data/oi_dets/`, so no detector run is needed; `fill_oi.py detect WORK` remakes them for a changed manifest. Counts are in `manifest/oi_fill.json` |
 | `data/fetch_roboflow.py OUT` | downloads the Roboflow Universe sets in its list. It needs a Roboflow API key (in `~/.config/roboflow/key`), checks each licence live, and keeps only public domain, CC0, CC BY or MIT. It maps class names and writes `ATTRIBUTION.md`. |
 | `data/fill_labels.py OUT` | fills in the classes a Roboflow set doesn't annotate, using torchvision's COCO Faster R-CNN |
 
